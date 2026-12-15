@@ -498,6 +498,34 @@ async function s9_ws_clarify() {
   dom.window.close();
 }
 
+async function s10_telegram_session_stays_old_path() {
+  console.log("\n10. телеграмная сессия: ход уходит старым путём (в тг не эхо)");
+  const srv = makeServer();
+  srv.addSession("tg1", "Телеграмный чат", { source: "telegram" });
+  srv.onRun = (run) => {
+    run.frames = [{ event: "run.completed", run_id: run.id, seq: 1, output: "ок" }];
+    run.status = "running"; setTimeout(() => { run.status = "completed"; }, 60);
+  };
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, {
+    url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_sess: "tg1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install,
+  });
+  const win = W(dom), doc = win.document;
+  await sleep(400);
+  await ev(dom, "loadSession('tg1')");
+  await sleep(400);
+  doc.getElementById("input").textContent = "проверка";
+  doc.getElementById("input").dispatchEvent(new win.Event("input", { bubbles: true }));
+  ev(dom, "send()");
+  await sleep(900);
+  check(!gw.sent.some(m => m.method === "prompt.submit"), "в сокет prompt.submit не пошёл");
+  check(srv.requests.some(r => r.path === "/v1/runs" && r.method === "POST"), "ушло через REST /v1/runs (api_server)");
+  check(win.eval("JSON.stringify(SRC)").includes('"tg1":"telegram"'), "источник сессии запомнен", win.eval("JSON.stringify(SRC)"));
+  dom.window.close();
+}
+
 (async () => {
   await s1_boot_and_chips();
   await s2_run_and_steer();
@@ -508,6 +536,7 @@ async function s9_ws_clarify() {
   await s7_busy_after_finish();
   await s8_ws_run();
   await s9_ws_clarify();
+  await s10_telegram_session_stays_old_path();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

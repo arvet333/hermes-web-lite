@@ -280,7 +280,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 55";
+const BUILD = "ver: 56";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -314,6 +314,13 @@ function authHeaders(extra){ return Object.assign({ "Authorization": "Bearer " +
 const WS_API = qs.get("api") !== "1" && typeof WebSocket !== "undefined";
 /* версия клиента для гейтвея: только [A-Za-z0-9._-], без пробелов (иначе session.create -> 4001) */
 const WS_VER = String(BUILD || "1").replace(/[^0-9A-Za-z._-]/g, "") || "1";
+/* «Дом» сессии. У телеграмной сессии дом — тг-чат: ход через сокет гейтвей
+   доставляет туда, откуда чат родом. Поэтому в такие сессии (как и раньше в
+   старом клиенте) пишем старым путём через api_server — ответ только к нам. */
+const SRC = {};
+const SRC_LOCAL = new Set(["local", "gui", "webapp", "desktop", "tui", "cli", "api_server"]);
+function rememberSrc(id, src){ if (id && src) SRC[String(id)] = String(src).toLowerCase(); }
+function srcAllowsWs(id){ const s = SRC[String(id)]; return !s || SRC_LOCAL.has(s); }
 const WST = {
   ws: null, gen: 0, up: false, tries: 0, timer: null, off: false,
   nid: 0, pend: new Map(),
@@ -629,12 +636,14 @@ async function wsApi(path, method, opts){
       client: { name: "hermes-lite", version: WS_VER, kind: "desktop" } }, 30000);
     const sid = r.stored_session_id || r.session_id;
     WST.subs.add(sid);
+    rememberSrc(sid, "local");
     return jres({ session: { id: sid, title: (r.info && r.info.title) || null, message_count: 0, source: "local" } }, 201);
   }
 
   if (p === "/v1/runs" && method === "POST"){
     const sid = body && body.session_id;
     if (!sid) throw Object.assign(new Error("нет session_id"), { fallback: true });
+    if (!srcAllowsWs(sid)) throw Object.assign(new Error("сессия чужой платформы — старым путём"), { fallback: true });
     if (wsHasImage(body.input)) toast("Картинки через сокет пока не отправляются — текст ушёл без неё", 5000);
     await wsSub(sid);
     const r = await rpc("prompt.submit", { session_id: sid, text: wsInputText(body.input),
@@ -1881,7 +1890,7 @@ async function loadSessionNow(id, opts){
       api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${pageSize}&order=latest`, { headers: authHeaders() }).catch(() => null)
     ]);
     if (meta && meta.ok){
-      try { const d = await meta.json(); const s = d.session || d; if (s) setTitle(s.title || "Новый чат"); } catch {}
+      try { const d = await meta.json(); const s = d.session || d; if (s){ setTitle(s.title || "Новый чат"); rememberSrc(id, s.source); } } catch {}
     }
     if (!r){
       finished = true; clearTimeout(spinT); dropBar();
@@ -2116,6 +2125,7 @@ async function loadSessionList(){
         || ((b.last_active || b.started_at || 0) - (a.last_active || a.started_at || 0)))
       .slice(0, 60);
     lastRows = rows;
+    for (const r of rows) rememberSrc(r.id, r.source);
     for (const [id, ts] of localUserTs){
       const row = rows.find(r => r.id === id);
       if (!row || (row.last_user_at || 0) >= ts) localUserTs.delete(id);
