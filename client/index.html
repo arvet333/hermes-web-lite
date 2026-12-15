@@ -280,7 +280,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 54";
+const BUILD = "ver: 55";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -302,7 +302,418 @@ function toast(msg, ms = 3800){
   clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("on"), ms);
 }
 function authHeaders(extra){ return Object.assign({ "Authorization": "Bearer " + S.key }, extra || {}); }
-function api(path, opts){ return fetch(S.srv.replace(/\/$/, "") + path, opts); }
+/* ═══════════ WS-транспорт к гейтвею (JSON-RPC hermes-gateway-v1) ═══════════
+   Зачем: api_server — это REST+SSE. Текст ответа он стримит, но всё остальное
+   (кто занят, кто что написал, статус прогона) приходится опрашивать, а сессии
+   заводит только свои (api_*) — в общий гейтвей они не годятся. Штатный сокет
+   гейтвея /api/ws отдаёт поток событий и общую очередь: ход идёт в той же
+   сессии, что видит вебапп/десктоп. Тикет одноразовый (30 с) и живёт только
+   на 127.0.0.1, поэтому сокет открывает serve.py на нашем же /ws.
+   Старое поведение никуда не делось: ?api=1 — принудительно REST, а чужие
+   (api_*) сессии и любой сбой сокета тихо уходят в api_server, как раньше. */
+const WS_API = qs.get("api") !== "1" && typeof WebSocket !== "undefined";
+const WST = {
+  ws: null, gen: 0, up: false, tries: 0, timer: null, off: false,
+  nid: 0, pend: new Map(),
+  subs: new Set(),          /* session_id, к которым привязано это соединение */
+  runs: new Map(),          /* runId (admission_id) -> прогон */
+  bySid: new Map(),         /* session_id -> runId */
+  sreq: new Map(),          /* id серверного запроса -> {id, kind, sid, qid, questions} */
+};
+
+function wsUrl(){
+  return (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws";
+}
+function wsSend(o){
+  try { if (WST.ws && WST.ws.readyState === 1) WST.ws.send(JSON.stringify(o)); } catch {}
+}
+function wsConnect(){
+  if (!WS_API || WST.off) return;
+  if (WST.ws && (WST.ws.readyState === 0 || WST.ws.readyState === 1)) return;
+  let ws;
+  try { ws = new WebSocket(wsUrl()); } catch { wsRetry(); return; }
+  const gen = ++WST.gen;
+  WST.ws = ws;
+  ws.onmessage = (e) => { if (gen === WST.gen) wsOnMessage(e.data); };
+  ws.onclose = () => { if (gen !== WST.gen) return; wsDown(); };
+  ws.onerror = () => { try { ws.close(); } catch {} };
+}
+function wsDown(){
+  const wasUp = WST.up;
+  WST.up = false; WST.ws = null;
+  for (const [, p] of WST.pend) p.rej(Object.assign(new Error("ws closed"), { wsClosed: true }));
+  WST.pend.clear();
+  WST.subs.clear();   /* подписка живёт только в пределах соединения */
+  WST.sreq.clear();
+  if (wasUp) wsRetry(); else WST.triesInRow = (WST.triesInRow || 0) + 1;
+  /* ни разу не поднялись за две попытки — сокета тут нет, работаем старым путём */
+  if (!wasUp && (WST.triesInRow || 0) >= 2) WST.off = true;
+}
+function wsRetry(){
+  if (WST.off || WST.timer) return;
+  WST.tries = Math.min(WST.tries + 1, 6);
+  WST.timer = setTimeout(() => { WST.timer = null; wsConnect(); }, Math.min(400 * WST.tries, 4000));
+}
+function wsUpP(){
+  if (WST.up && WST.ws && WST.ws.readyState === 1) return Promise.resolve();
+  if (!WS_API || WST.off) return Promise.reject(Object.assign(new Error("ws off"), { fallback: true }));
+  wsConnect();
+  return new Promise((res, rej) => {
+    const t0 = Date.now();
+    const tick = () => {
+      if (WST.up && WST.ws && WST.ws.readyState === 1) return res();
+      if (WST.off || Date.now() - t0 > 2500) return rej(Object.assign(new Error("ws timeout"), { fallback: true }));
+      setTimeout(tick, 50);
+    };
+    tick();
+  });
+}
+function rpc(method, params, timeoutMs){
+  return new Promise((res, rej) => {
+    const go = () => {
+      const ws = WST.ws;
+      if (!ws || ws.readyState !== 1 || !WST.up) return rej(Object.assign(new Error("ws not ready"), { fallback: true }));
+      const id = ++WST.nid;
+      const t = setTimeout(() => { WST.pend.delete(id); rej(new Error("timeout: " + method)); }, timeoutMs || 60000);
+      WST.pend.set(id, {
+        res: (v) => { clearTimeout(t); res(v); },
+        rej: (e) => { clearTimeout(t); rej(e); },
+      });
+      wsSend({ jsonrpc: "2.0", id, method, params: params || {} });
+    };
+    if (WST.up && WST.ws && WST.ws.readyState === 1) go();
+    else wsUpP().then(go, rej);
+  });
+}
+
+function wsOnMessage(raw){
+  let m; try { m = JSON.parse(raw); } catch { return; }
+  if (m.method === "event"){
+    const ev = m.params || {};
+    if (ev.type === "gateway.ready"){
+      WST.up = true; WST.tries = 0; WST.triesInRow = 0;
+      /* говорим гейтвею, что умеем отвечать на его запросы (approval/clarify) */
+      rpc("client.capabilities", { server_requests: true,
+        client: { name: "hermes-lite", version: String(BUILD || "1").slice(-12), kind: "desktop" } }, 15000).catch(() => {});
+      wsOnReady();
+      return;
+    }
+    wsOnEvent(ev);
+    return;
+  }
+  if (m.method && m.id != null){ wsOnServerRequest(m); return; }
+  if (m.id != null){
+    const p = WST.pend.get(m.id);
+    if (!p) return;
+    WST.pend.delete(m.id);
+    if (m.error) p.rej(Object.assign(new Error(m.error.message || "rpc error"), { code: m.error.code, data: m.error.data }));
+    else p.res(m.result);
+  }
+}
+
+/* ---- прогоны: событие гейтвея -> тот же кадр, что читал SSE-цикл клиента ---- */
+function mkRun(sid, runId){
+  const old = WST.bySid.get(sid);
+  if (old && WST.runs.get(old) && !WST.runs.get(old).done) runFinish(WST.runs.get(old), "completed", WST.runs.get(old).text);
+  const run = { runId, sid, frames: [], seq: 0, gwSeq: 0, done: false, status: "running",
+                text: "", wakers: new Set(), startedAt: Date.now() };
+  WST.runs.set(runId, run);
+  WST.bySid.set(sid, runId);
+  return run;
+}
+function wakeRun(run){
+  for (const w of [...run.wakers]) { run.wakers.delete(w); try { w(); } catch {} }
+}
+function frame(run, event, fields){
+  run.seq += 1;
+  run.frames.push(Object.assign({ seq: run.seq, event }, fields || {}));
+  if (run.frames.length > 6000) run.frames.splice(0, run.frames.length - 6000);
+  wakeRun(run);
+}
+function runFinish(run, status, output, extra){
+  if (run.done) return;
+  run.done = true; run.status = status;
+  const name = status === "failed" ? "run.failed" : status === "cancelled" ? "run.cancelled" : "run.completed";
+  frame(run, name, Object.assign({ output: output || run.text || "" }, extra || {}));
+  if (WST.bySid.get(run.sid) === run.runId) WST.bySid.delete(run.sid);
+}
+function termOf(outcome){
+  const o = String(outcome || "").toLowerCase();
+  if (o.includes("cancel") || o.includes("interrupt")) return "cancelled";
+  if (o.includes("fail") || o.includes("error")) return "failed";
+  return "completed";
+}
+function wsOnEvent(ev){
+  const t = ev.type;
+  if (t === "sessions.changed" || t === "platforms.changed") return;   /* список и так опрашивается */
+  const sid = ev.session_id || "";
+  const rid = WST.bySid.get(sid);
+  const run = rid ? WST.runs.get(rid) : null;
+  if (!run || run.done) return;
+  const s = typeof ev.seq === "number" ? ev.seq : 0;
+  if (s && s <= run.gwSeq) return;
+  if (s) run.gwSeq = s;
+  const p = ev.payload || {};
+  if (t === "message.delta"){
+    if (p.text == null) return;
+    run.text += p.text;
+    frame(run, "message.delta", { delta: p.text });
+  } else if (t === "tool.start"){
+    frame(run, "tool.started", { tool: p.name || "tool", preview: p.preview || p.args_text || "" });
+  } else if (t === "tool.complete"){
+    frame(run, p.error ? "tool.failed" : "tool.completed", { tool: p.name, error: p.error || null });
+  } else if (t === "message.complete"){
+    const st = p.status || "complete";
+    const out = typeof p.text === "string" ? p.text : (typeof p.content === "string" ? p.content : run.text);
+    if (st === "complete") runFinish(run, "completed", out);
+    else if (st === "error") runFinish(run, "failed", out, { error: p.error || p.failure_reason || "" });
+    else runFinish(run, "cancelled", out);
+  } else if (t === "session.info"){
+    /* message.complete мог не дойти (обрыв) — тогда финал виден по running:false */
+    if (p.running === false && Array.isArray(p.pending) && p.pending.length === 0 && !run.done){
+      runFinish(run, "completed", run.text);
+    }
+  }
+}
+function wsOnServerRequest(m){
+  const p = m.params || {};
+  const sid = p.session_id || "";
+  const rid = WST.bySid.get(sid);
+  const run = rid ? WST.runs.get(rid) : null;
+  if (m.method === "approval"){
+    WST.sreq.set(m.id, { id: m.id, kind: "approval", sid });
+    if (run) frame(run, "approval.request", { prompt_id: m.id, command: p.command || p.description || "",
+      description: p.description || "", choices: p.choices || ["once", "deny"], kind: "approval" });
+    return;
+  }
+  if (m.method === "clarify"){
+    const q = (p.questions || [])[0] || {};
+    WST.sreq.set(m.id, { id: m.id, kind: "clarify", sid, qid: q.qid, questions: p.questions || [] });
+    if (run) frame(run, "clarify.request", { prompt_id: m.id, question: q.question || "",
+      choices: Array.isArray(q.choices) ? q.choices : [], multi_select: !!q.multi_select, kind: "clarify" });
+    return;
+  }
+  /* прочие вопросы клиента (sudo/secret/device) этот клиент не умеет — вежливо отказываем */
+  wsSend({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "not supported by hermes-lite" } });
+}
+
+/* ---- SSE-подделка: клиент читает поток как раньше, но кадры берутся из WS ---- */
+function sseFromRun(run, lastSeq, signal){
+  const enc = new TextEncoder();
+  const stream = new ReadableStream({
+    start(ctrl){
+      let alive = true, cursor = Number(lastSeq) || 0;
+      const close = () => { if (!alive) return; alive = false; wakeRun(run); try { ctrl.close(); } catch {} };
+      if (signal){
+        if (signal.aborted) return close();
+        signal.addEventListener("abort", close, { once: true });
+      }
+      (async () => {
+        while (alive){
+          const pend = run.frames.filter(f => f.seq > cursor);
+          if (pend.length){
+            for (const f of pend){
+              cursor = f.seq;
+              if (!alive) break;
+              try { ctrl.enqueue(enc.encode("data: " + JSON.stringify(f) + "\n\n")); } catch { alive = false; }
+            }
+            continue;
+          }
+          if (run.done) break;
+          await new Promise(res => {
+            const w = () => { run.wakers.delete(w); clearTimeout(t); res(); };
+            const t = setTimeout(w, 350);
+            run.wakers.add(w);
+          });
+        }
+        close();
+      })();
+    },
+  });
+  return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+}
+
+async function wsSub(sid){
+  if (WST.subs.has(sid)) return;
+  try {
+    const r = await rpc("session.resume", { session_id: sid, omit_messages: true, defer_history: true }, 30000);
+    WST.subs.add((r && r.session_id) || sid);
+  } catch (e){
+    /* старые api_* сессии канонический гейтвей не знает — им родной api_server */
+    if (e && (e.code === 4001 || /not_found|permission_denied|resume required/i.test(e.message || ""))){
+      throw Object.assign(new Error("fallback to api_server"), { fallback: true });
+    }
+    throw e;
+  }
+}
+function wsSidOfRun(runId){
+  const run = WST.runs.get(runId);
+  if (run) return run.sid;
+  try {
+    const all = savedRuns();   /* после перезагрузки страницы runId -> sid живёт только тут */
+    for (const [sid, v] of Object.entries(all)) if (v && v.runId === runId) return sid;
+  } catch {}
+  return "";
+}
+async function wsAdopt(runId){
+  const sid = wsSidOfRun(runId);
+  if (!sid) return null;
+  try {
+    await wsSub(sid);
+    const rec = await rpc("prompt.receipt", { session_id: sid, admission_id: runId }, 15000);
+    if (!rec || rec.status === "terminal" || rec.status === "unknown") return null;
+    const run = mkRun(sid, runId);
+    const since = await rpc("session.events.since", { session_id: sid, last_seen: 0 }, 15000).catch(() => null);
+    if (since && Array.isArray(since.events)) for (const ev of since.events) wsOnEvent(ev);
+    return run;
+  } catch { return null; }
+}
+async function wsOnReady(){
+  /* переподключились посреди прогона: заново привязаться и догнать события */
+  const active = [...WST.runs.values()].filter(r => !r.done);
+  for (const run of active){
+    try {
+      await wsSub(run.sid);
+      const since = await rpc("session.events.since", { session_id: run.sid, last_seen: run.gwSeq }, 15000);
+      if (since && Array.isArray(since.events)) for (const ev of since.events) wsOnEvent(ev);
+      if (since && since.truncated && !run.done){
+        const rec = await rpc("prompt.receipt", { session_id: run.sid, admission_id: run.runId }, 15000).catch(() => null);
+        if (rec && rec.status === "terminal") runFinish(run, termOf(rec.outcome), run.text);
+      }
+    } catch {}
+  }
+}
+
+function jres(obj, status){
+  return new Response(JSON.stringify(obj), { status: status || 200, headers: { "Content-Type": "application/json" } });
+}
+function wsNewId(){
+  return (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + "-" + Math.random()).replace(/[^a-zA-Z0-9]/g, "").slice(0, 32) + String(Date.now()).slice(-6);
+}
+function wsInputText(input){
+  if (typeof input === "string") return input;
+  if (Array.isArray(input)){
+    const parts = [];
+    for (const m of input){
+      const c = m && m.content;
+      if (typeof c === "string") parts.push(c);
+      else if (Array.isArray(c)) for (const x of c) if (x && x.type === "text" && x.text) parts.push(x.text);
+    }
+    return parts.join("\n");
+  }
+  return "";
+}
+function wsHasImage(input){
+  const s = JSON.stringify(input || "");
+  return s.includes("image_url") || s.includes("data:image/");
+}
+function wsIntercept(path, method){
+  if (!WS_API || WST.off) return false;
+  const p = path.split("?")[0];
+  if (p === "/api/sessions" && method === "POST") return true;
+  if (p === "/v1/runs" && method === "POST") return true;
+  if (/^\/v1\/runs\/[^/]+\/events$/.test(p) && method === "GET") return true;
+  if (/^\/v1\/runs\/[^/]+$/.test(p) && method === "GET") return true;
+  if (/^\/v1\/runs\/[^/]+\/(stop|steer|clarify|approval)$/.test(p) && method === "POST") return true;
+  return false;
+}
+async function wsApi(path, method, opts){
+  const p = path.split("?")[0];
+  let body = null;
+  if (opts && opts.body){ try { body = JSON.parse(opts.body); } catch { body = null; } }
+
+  if (p === "/api/sessions" && method === "POST"){
+    const r = await rpc("session.create", { source: "gui",
+      client: { name: "hermes-lite", version: String(BUILD || "1").slice(-12), kind: "desktop" } }, 30000);
+    const sid = r.stored_session_id || r.session_id;
+    WST.subs.add(sid);
+    return jres({ session: { id: sid, title: (r.info && r.info.title) || null, message_count: 0, source: "local" } }, 201);
+  }
+
+  if (p === "/v1/runs" && method === "POST"){
+    const sid = body && body.session_id;
+    if (!sid) throw Object.assign(new Error("нет session_id"), { fallback: true });
+    if (wsHasImage(body.input)) toast("Картинки через сокет пока не отправляются — текст ушёл без неё", 5000);
+    await wsSub(sid);
+    const r = await rpc("prompt.submit", { session_id: sid, text: wsInputText(body.input),
+      submission_id: wsNewId() }, 45000);
+    const rid = r.admission_id || (r.receipt && r.receipt.admission_id);
+    mkRun(sid, rid);
+    return jres({ run_id: rid, session_id: sid, status: "queued" }, 201);
+  }
+
+  let m = p.match(/^\/v1\/runs\/([^/]+)\/events$/);
+  if (m && method === "GET"){
+    const rid = decodeURIComponent(m[1]);
+    let run = WST.runs.get(rid);
+    if (!run) run = await wsAdopt(rid);
+    if (!run) return new Response("", { status: 404 });
+    const hdrs = (opts && opts.headers) || {};
+    const lastId = Number(hdrs["Last-Event-ID"] || hdrs["last-event-id"] || 0) || 0;
+    return sseFromRun(run, lastId, opts && opts.signal);
+  }
+
+  m = p.match(/^\/v1\/runs\/([^/]+)$/);
+  if (m && method === "GET"){
+    const rid = decodeURIComponent(m[1]);
+    const run = WST.runs.get(rid);
+    if (run) return jres({ id: rid, status: run.done ? run.status : "running" });
+    const sid = wsSidOfRun(rid);
+    if (!sid) return new Response("", { status: 404 });
+    try {
+      const rec = await rpc("prompt.receipt", { session_id: sid, admission_id: rid }, 15000);
+      if (!rec || rec.status === "unknown") return new Response("", { status: 404 });
+      if (rec.status === "terminal") return jres({ id: rid, status: termOf(rec.outcome) });
+      return jres({ id: rid, status: rec.status === "queued" ? "queued" : "running" });
+    } catch { return new Response("", { status: 404 }); }
+  }
+
+  m = p.match(/^\/v1\/runs\/([^/]+)\/(stop|steer|clarify|approval)$/);
+  if (m && method === "POST"){
+    const rid = decodeURIComponent(m[1]);
+    const act = m[2];
+    const sid = wsSidOfRun(rid);
+    if (act === "clarify" || act === "approval"){
+      const reqId = body && body.request_id;
+      const req = WST.sreq.get(reqId);
+      if (!req) return jres({ ok: false }, 404);
+      let result;
+      if (act === "clarify"){
+        const answers = {};
+        for (const q of (req.questions || [])) answers[q.qid] = null;
+        if (req.qid != null) answers[req.qid] = (body && body.answer != null) ? body.answer : null;
+        result = { answers, outcome: "submitted" };
+      } else {
+        result = { choice: body && body.choice };
+      }
+      wsSend({ jsonrpc: "2.0", id: req.id, result });
+      WST.sreq.delete(reqId);
+      return jres({ ok: true });
+    }
+    if (!sid) return jres({ error: "run not found" }, 404);
+    if (act === "stop"){
+      const r = await rpc("session.interrupt", { session_id: sid }, 20000).catch(() => null);
+      return jres({ status: (r && r.status) || "interrupted" });
+    }
+    const r = await rpc("session.steer", { session_id: sid, text: (body && body.input) || "" }, 20000).catch((e) => e);
+    if (r instanceof Error) return jres({ accepted: false, error: String(r.message || r) }, 409);
+    return jres({ accepted: true });
+  }
+  throw Object.assign(new Error("ws route not found"), { fallback: true });
+}
+
+function api(path, opts){
+  opts = opts || {};
+  const method = String(opts.method || "GET").toUpperCase();
+  if (wsIntercept(path, method)){
+    return wsApi(path, method, opts).catch((e) => {
+      if (e && e.fallback) return fetch(S.srv.replace(/\/$/, "") + path, opts);
+      return new Response(JSON.stringify({ error: String((e && e.message) || e) }),
+        { status: 503, headers: { "Content-Type": "application/json" } });
+    });
+  }
+  return fetch(S.srv.replace(/\/$/, "") + path, opts);
+}
 function escapeHtml(s){
   return String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
 }
@@ -1996,6 +2407,7 @@ async function boot(){
   else await newSession();
   booting = false;
 
+  if (WS_API) wsConnect();   /* сокет гейтвея — параллельно с первым рендером */
   restoreRuns();
   syncLive();
   loadSessionList();

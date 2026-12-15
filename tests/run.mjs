@@ -110,10 +110,73 @@ function makeServer() {
   return S;
 }
 
+/* ---------- фейковый гейтвей (/ws, JSON-RPC hermes-gateway-v1) ---------- */
+function makeGateway(srv) {
+  const G = { sent: [], clients: [], adm: 0, lastSubmit: null, afterPrompt: null, reqId: 900, resps: [], receipt: { status: "started", outcome: null } };
+  G.emit = (ev) => {
+    const frame = JSON.stringify({ jsonrpc: "2.0", method: "event", params: ev });
+    for (const c of G.clients) c._deliver(frame);
+  };
+  G.request = (method, params) => {
+    const id = ++G.reqId;
+    const frame = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+    for (const c of G.clients) c._deliver(frame);
+    return id;
+  };
+  class FakeWS {
+    constructor(url) {
+      this.url = url; this.readyState = 0; G.clients.push(this);
+      setTimeout(() => {
+        this.readyState = 1;
+        this._deliver(JSON.stringify({ jsonrpc: "2.0", method: "event",
+          params: { type: "gateway.ready", payload: { skin: {} }, session_id: null } }));
+      }, 5);
+    }
+    _deliver(text) { setTimeout(() => { if (this.onmessage) this.onmessage({ data: text }); }, 5); }
+    _reply(id, result) { this._deliver(JSON.stringify({ jsonrpc: "2.0", id, result })); }
+    send(text) {
+      const m = JSON.parse(text);
+      G.sent.push(m);
+      if (m.result !== undefined || m.error !== undefined) { G.resps.push(m); return; }   /* ответ на запрос сервера */
+      if (m.method === "client.capabilities") return this._reply(m.id, { server_requests: ["clarify", "approval"] });
+      if (m.method === "session.create") {
+        const sid = "local-ws" + (G.adm + 1);
+        if (srv) srv.addSession(sid, null, { started_at: Date.now() / 1000, last_active: Date.now() / 1000 });
+        return this._reply(m.id, { session_id: sid, stored_session_id: sid, message_count: 0, messages: [], info: {} });
+      }
+      if (m.method === "session.resume") {
+        const sid = m.params.session_id;
+        if (!srv.sessions.some(x => x.id === sid)) return this._deliver(JSON.stringify({ jsonrpc: "2.0", id: m.id,
+          error: { code: 4001, message: "not_found", data: { reason: "not_found" } } }));
+        return this._reply(m.id, { session_id: sid, stored_session_id: sid, messages: [], message_count: 0 });
+      }
+      if (m.method === "prompt.submit") {
+        const aid = "adm" + (++G.adm);
+        G.lastSubmit = { sid: m.params.session_id, text: m.params.text, aid, submission_id: m.params.submission_id };
+        this._reply(m.id, { admission_id: aid, ref: { session_id: m.params.session_id }, status: "queued" });
+        if (G.afterPrompt) setTimeout(() => G.afterPrompt(G.lastSubmit, this), 10);
+        return;
+      }
+      if (m.method === "session.interrupt") return this._reply(m.id, { status: "interrupted" });
+      if (m.method === "session.steer") return this._reply(m.id, { ok: true });
+      if (m.method === "prompt.receipt") return this._reply(m.id, Object.assign({ admission_id: m.params.admission_id }, G.receipt));
+      this._reply(m.id, {});
+    }
+    close() { this.readyState = 3; setTimeout(() => { if (this.onclose) this.onclose({}); }, 0); }
+  }
+  G.install = (window) => {
+    window.WebSocket = FakeWS;
+    window.Response = Response;
+    window.ReadableStream = ReadableStream;
+    window.AbortController = AbortController;
+  };
+  return G;
+}
+
 /* ---------- инстанс клиента ---------- */
-async function boot(server, { prefillLocalStorage = {} } = {}) {
+async function boot(server, { prefillLocalStorage = {}, url = "http://127.0.0.1:8080/?api=1", beforeParse = null } = {}) {
   const dom = new JSDOM(html, {
-    url: "http://127.0.0.1:8080/",
+    url,
     runScripts: "dangerously",
     pretendToBeVisual: true,
     beforeParse(window) {
@@ -129,6 +192,7 @@ async function boot(server, { prefillLocalStorage = {} } = {}) {
         window.crypto = { randomUUID: () => "uuid-" + Math.random().toString(16).slice(2) };
       }
       window.fetch = (url, opts) => server.fetch(url, opts);
+      if (beforeParse) beforeParse(window);
       for (const [k, v] of Object.entries(prefillLocalStorage)) window.localStorage.setItem(k, v);
     },
   });
@@ -349,6 +413,91 @@ async function s7_busy_after_finish() {
   dom.window.close();
 }
 
+async function s8_ws_run() {
+  console.log("\n8. WS: новый чат и прогон через гейтвей (api_server не дёргается)");
+  const srv = makeServer();
+  srv.addSession("old", "Старый чат");
+  srv.addMsg("old", { id: 1, role: "user", content: "старое", timestamp: 1000 });
+  const gw = makeGateway(srv);
+  gw.afterPrompt = (sub) => {
+    const emit = (ev) => gw.emit(Object.assign({ session_id: sub.sid }, ev));
+    emit({ type: "session.info", seq: 1, payload: { stored_session_id: sub.sid, pending: [{ admission_id: sub.aid }] } });
+    emit({ type: "message.start", seq: 2, payload: { turn_id: "t1" } });
+    emit({ type: "tool.start", seq: 3, payload: { tool_id: "c1", name: "terminal", preview: "date" } });
+    emit({ type: "tool.complete", seq: 4, payload: { tool_id: "c1", name: "terminal" } });
+    emit({ type: "message.delta", seq: 5, payload: { text: "готово " } });
+    emit({ type: "message.delta", seq: 6, payload: { text: "из сокета" } });
+    emit({ type: "message.complete", seq: 7, payload: { text: "готово из сокета", status: "complete" } });
+    srv.addMsg(sub.sid, { id: 10, role: "user", content: sub.text, timestamp: 1100 });
+    srv.addMsg(sub.sid, { id: 11, role: "assistant", content: "готово из сокета", timestamp: 1110 });
+  };
+  const dom = await boot(srv, {
+    url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_sess: "old", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install,
+  });
+  const win = W(dom), doc = win.document;
+  await sleep(300);
+  check(win.eval("WST.up") === true, "сокет поднялся (gateway.ready)", win.eval("WST.up"));
+
+  await ev(dom, "newSession()");
+  await sleep(250);
+  check(win.eval("S.sessionId") === "local-ws1", "новый чат создан через сокет", win.eval("S.sessionId"));
+
+  doc.getElementById("input").textContent = "привет";
+  doc.getElementById("input").dispatchEvent(new win.Event("input", { bubbles: true }));
+  await ev(dom, "send()");
+  await sleep(900);
+  check(doc.getElementById("log").textContent.includes("готово из сокета"), "поток из WS дорисован в ленте");
+  check(doc.querySelectorAll("#log .chip").length === 1, "чип инструмента из tool.start", doc.querySelectorAll("#log .chip").length);
+  check(!srv.requests.some(r => r.path === "/v1/runs"), "REST /v1/runs не использовался");
+  check(gw.sent.some(m => m.method === "prompt.submit" && m.params.text === "привет" && m.params.submission_id),
+    "prompt.submit ушёл с submission_id", gw.sent.filter(m => m.method === "prompt.submit"));
+  check(gw.sent.some(m => m.method === "client.capabilities" && m.params.server_requests === true),
+    "client.capabilities объявил server_requests");
+  dom.window.close();
+}
+
+async function s9_ws_clarify() {
+  console.log("\n9. WS: clarify спрашивает гейтвей, ответ уходит в сокет");
+  const srv = makeServer();
+  srv.addSession("c1", "Кларифи");
+  const gw = makeGateway(srv);
+  gw.afterPrompt = (sub) => {
+    const emit = (ev) => gw.emit(Object.assign({ session_id: sub.sid }, ev));
+    emit({ type: "session.info", seq: 1, payload: { stored_session_id: sub.sid, pending: [{ admission_id: sub.aid }] } });
+    emit({ type: "message.start", seq: 2, payload: { turn_id: "t2" } });
+    setTimeout(() => {
+      gw.request("clarify", { session_id: sub.sid, questions: [{ qid: "q1", question: "Какой цвет?", choices: ["красный", "синий"] }] });
+    }, 60);
+  };
+  const dom = await boot(srv, {
+    url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_sess: "c1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install,
+  });
+  const win = W(dom), doc = win.document;
+  await sleep(300);
+  await ev(dom, "loadSession('c1')");
+  await sleep(300);
+  doc.getElementById("input").textContent = "покрась";
+  doc.getElementById("input").dispatchEvent(new win.Event("input", { bubbles: true }));
+  ev(dom, "send()");
+  await sleep(500);
+  const card = doc.querySelector("#log .card");
+  check(!!card && card.textContent.includes("Какой цвет?"), "карточка clarify нарисована", card && card.textContent.slice(0, 40));
+  const opt = card && card.querySelector(".opts button");
+  if (opt) opt.click();
+  await sleep(400);
+  const resp = gw.resps.find(m => m.result && m.result.answers);
+  check(!!resp && resp.result.answers.q1 === "красный" && resp.result.outcome === "submitted",
+    "ответ ушёл в сокет как result.answers.q1", gw.resps);
+  // завершаем ход, иначе send() висит
+  gw.emit({ session_id: "c1", type: "message.complete", seq: 9, payload: { text: "покрашено", status: "complete" } });
+  await sleep(500);
+  dom.window.close();
+}
+
 (async () => {
   await s1_boot_and_chips();
   await s2_run_and_steer();
@@ -357,6 +506,8 @@ async function s7_busy_after_finish() {
   await s5_sorting();
   await s6_midrun_rerender();
   await s7_busy_after_finish();
+  await s8_ws_run();
+  await s9_ws_clarify();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
