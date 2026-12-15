@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""Статика клиента + авто-вход + общий реестр живых прогонов.
+
+Почему так: api_server без API_SERVER_KEY просто не стартует (ядро), поэтому
+ключ остаётся на сервере. Но вводить его руками на телефоне незачем — клиент
+забирает его у себя же (тот же origin). Снаружи (Funnel, чужой адрес) файл
+отдаётся только с 403, поэтому публичный адрес ключ не выдаёт.
+
+/live — зачем: у API есть «статус прогона по id», но нет «какие прогоны идут».
+run_id живёт в localStorage того устройства, где нажали отправить, поэтому
+второе устройство не знает, за чем следить. Здесь маленький общий реестр:
+клиент кладёт run_id после старта (POST /live/claim), любое устройство читает
+список (GET /live) и подключается к тому же потоку событий. Плюс занятые
+сессии из state.db (session_turn_leases) — так видно и ходы из Telegram/TUI,
+у которых run_id не бывает.
+"""
+import http.server
+import ipaddress
+import json
+import os
+import re
+import socketserver
+import sqlite3
+import threading
+import time
+import urllib.error
+import urllib.request
+
+CLIENT = "/root/hermes-lite/client"
+ENV = "/root/.hermes/.env"
+PORT = int(os.environ.get("PORT", "8080"))
+API_PORT = 8642
+API = f"http://127.0.0.1:{API_PORT}"
+STATE_DB = os.environ.get("HERMES_STATE_DB", "/root/.hermes/state.db")
+LIVE_FILE = os.environ.get("LIVE_FILE", "/root/hermes-lite/live_runs.json")
+DEBUG_LOG = os.environ.get("DEBUG_LOG", "/root/hermes-lite/live_debug.log")
+
+# прогон, о котором забыли все устройства, не должен жить в реестре вечно
+LIVE_TTL_S = 2 * 3600
+# свежую запись не выбрасываем по 404: между POST /v1/runs и регистрацией статуса есть окно
+LIVE_GRACE_S = 90
+LIVE_CACHE_S = 1.0
+TERMINAL = {"completed", "failed", "cancelled", "interrupted"}
+# Список сессий: GET /api/sessions стоит 0,7-1,2 с (считает сообщения по каждой
+# строке), поэтому клиент ждать не должен. Тяжёлый запрос делает фон, клиент
+# получает готовый JSON. Обновляем, когда данные старше SESSIONS_FRESH_S.
+SESSIONS_FRESH_S = 2.5
+SESSIONS_WAIT_S = 3.0
+# время последнего сообщения ПОЛЬЗОВАТЕЛЯ по каждой сессии: по нему клиент сортирует
+# список (иначе он прыгает, пока агент работает в нескольких сессиях)
+USER_TS_TTL_S = 30.0
+
+_RUN_ID_RE = re.compile(r"^run_[0-9a-fA-F]{8,64}$")
+_SESSION_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,200}$")
+_PLATFORM_RE = re.compile(r"platform=([a-z_]+)")
+
+_live_lock = threading.Lock()      # только файл реестра: сеть под ним не держим
+_cache_lock = threading.Lock()     # кеш ответа /live на 1 с
+_live_cache = {"at": 0.0, "body": None}
+# .env читается на каждый запрос /live и /session.json — кешируем по mtime
+_key_cache = {"key": "", "mtime": -1.0}
+# опрос идёт каждые 3 с с каждого устройства: в журнал пишем не чаще раза в 15 с
+_live_log_at = {"t": 0.0}
+_sess_lock = threading.Lock()   # кеш списка сессий
+_sess = {"at": 0.0, "body": None, "busy": False, "err": 0.0}
+_user_ts = {"at": 0.0, "map": {}}   # session_id -> время моего последнего сообщения
+
+
+def dbg(msg: str) -> None:
+    """Короткий журнал обращений: видно, доходит ли /live и claim с реальных устройств."""
+    try:
+        with open(DEBUG_LOG, "a", encoding="utf-8") as fh:
+            fh.write(time.strftime("%m-%d %H:%M:%S ") + msg + "\n")
+        if os.path.getsize(DEBUG_LOG) > 300_000:
+            os.replace(DEBUG_LOG, DEBUG_LOG + ".1")
+    except OSError:
+        pass
+
+
+def read_key() -> str:
+    try:
+        mtime = os.path.getmtime(ENV)
+    except OSError:
+        return ""
+    if _key_cache["mtime"] == mtime:
+        return _key_cache["key"]
+    key = ""
+    try:
+        with open(ENV, encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("API_SERVER_KEY="):
+                    key = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    break
+    except OSError:
+        return ""
+    _key_cache.update(key=key, mtime=mtime)
+    return key
+
+
+def is_local(host: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private
+
+
+def _load_live() -> dict:
+    try:
+        with open(LIVE_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): v for k, v in data.items() if isinstance(v, dict)}
+
+
+def _save_live(state: dict) -> None:
+    tmp = LIVE_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        os.replace(tmp, LIVE_FILE)
+    except OSError:
+        pass
+
+
+def run_status(run_id: str, key: str):
+    """(status, session_id) прогона или (None, None), если API не ответил/не знает."""
+    req = urllib.request.Request(
+        f"{API}/v1/runs/{run_id}", headers={"Authorization": "Bearer " + key})
+    try:
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            data = json.loads(resp.read() or b"{}")
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    run = data.get("run") if isinstance(data.get("run"), dict) else {}
+    status = str(data.get("status") or run.get("status") or "") or None
+    sid = str(data.get("session_id") or run.get("session_id") or "") or None
+    return status, sid
+
+
+def busy_sessions() -> list:
+    """Кто сейчас пишет в сессию (аренда хода): платформа, id, до какого времени."""
+    now = time.time()
+    try:
+        conn = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True, timeout=1.5)
+    except sqlite3.Error:
+        return []
+    try:
+        rows = conn.execute(
+            "SELECT conversation_id, holder, expires_at FROM session_turn_leases "
+            "WHERE expires_at > ?", (now,)).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+    out = []
+    for sid, holder, until in rows:
+        match = _PLATFORM_RE.search(holder or "")
+        out.append({"session_id": str(sid or ""),
+                    "platform": match.group(1) if match else "",
+                    "until": float(until or 0)})
+    return [row for row in out if row["session_id"]]
+
+
+def live_payload(key: str) -> dict:
+    """Живые прогоны и занятые сессии.
+
+    Опрос статуса идёт по HTTP к api_server и раньше выполнялся под общим локом: один
+    зависший запрос тормозил всех клиентов и блокировал claim. Теперь под локом только
+    чтение файла, сеть — снаружи, а чистка реестра пишет точечно (чужие записи не теряем).
+    """
+    now = time.time()
+    with _live_lock:
+        state = _load_live()
+    runs: list = []
+    stale: list = []
+    for run_id, info in list(state.items()):
+        started = float(info.get("t") or 0)
+        if now - started > LIVE_TTL_S:
+            stale.append(run_id)
+            continue
+        status, sid = run_status(run_id, key)
+        if status in TERMINAL or (status is None and now - started > LIVE_GRACE_S):
+            stale.append(run_id)
+            continue
+        runs.append({"run_id": run_id,
+                     "session_id": sid or str(info.get("sid") or ""),
+                     "status": status,
+                     "age": round(now - started, 1)})
+    if stale:
+        with _live_lock:
+            disk = _load_live()
+            changed = False
+            for run_id in stale:
+                if run_id in disk:
+                    disk.pop(run_id, None)
+                    changed = True
+            if changed:
+                _save_live(disk)
+    return {"runs": runs, "busy": busy_sessions()}
+
+
+def _fetch_sessions(key: str, limit: int = 120):
+    """Список сессий из api_server или None, если он не ответил."""
+    req = urllib.request.Request(f"{API}/api/sessions?limit={limit}",
+                                 headers={"Authorization": "Bearer " + key})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read() or b"{}")
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _user_times(ids) -> dict:
+    """Время последнего сообщения пользователя по сессиям.
+
+    Один GROUP BY по всей базе идёт 22 с (83 тыс. сообщений, роль в индексе нет),
+    а по запросу на сессию — 0,3 с на 120 штук. Раз в USER_TS_TTL_S этого хватает.
+    """
+    out = {}
+    try:
+        conn = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True, timeout=1.5)
+    except sqlite3.Error:
+        return out
+    try:
+        for sid in ids:
+            try:
+                row = conn.execute(
+                    "SELECT timestamp FROM messages WHERE session_id=? AND role='user' "
+                    "ORDER BY timestamp DESC LIMIT 1", (sid,)).fetchone()
+            except sqlite3.Error:
+                continue
+            if row and row[0] is not None:
+                out[str(sid)] = float(row[0])
+    finally:
+        conn.close()
+    return out
+
+
+def _sessions_refresh_async() -> None:
+    """Один фоновый запрос за раз: клиент не должен ждать медленную ручку."""
+    if not read_key():
+        return
+    with _sess_lock:
+        if _sess["busy"]:
+            return
+        _sess["busy"] = True
+
+    def work():
+        body = _fetch_sessions(read_key())
+        if body is not None and isinstance(body.get("data"), list):
+            # время «моего последнего сообщения» — в том же фоновом потоке, не в запросе
+            now = time.time()
+            if now - _user_ts["at"] > USER_TS_TTL_S:
+                ids = [str(r.get("id")) for r in body["data"] if isinstance(r, dict) and r.get("id")]
+                _user_ts["map"] = _user_times(ids)
+                _user_ts["at"] = now
+            for row in body["data"]:
+                if isinstance(row, dict):
+                    ts = _user_ts["map"].get(str(row.get("id")))
+                    if ts:
+                        row["last_user_at"] = ts
+        with _sess_lock:
+            _sess["busy"] = False
+            if body is not None:
+                _sess["at"] = time.time()
+                _sess["body"] = body
+                _sess["err"] = 0.0
+            else:
+                _sess["err"] = time.time()
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def sessions_payload():
+    """(body, age, error_at). Первый запрос после старта ждём, дальше отдаём кеш."""
+    with _sess_lock:
+        body = _sess["body"]
+        age = time.time() - _sess["at"] if body is not None else None
+        err = _sess["err"]
+    if body is None or (age is not None and age > SESSIONS_FRESH_S):
+        _sessions_refresh_async()
+    if body is None:
+        deadline = time.time() + SESSIONS_WAIT_S
+        while time.time() < deadline:
+            time.sleep(0.05)
+            with _sess_lock:
+                body = _sess["body"]
+                age = time.time() - _sess["at"] if body is not None else None
+                err = _sess["err"]
+            if body is not None:
+                break
+    return body, age, err
+
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=CLIENT, **kwargs)
+
+    def _json(self, obj, code=200) -> None:
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self._cache_done = True
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _local_only(self) -> bool:
+        if is_local(self.client_address[0]):
+            return True
+        self.send_error(403, "local network only")
+        return False
+
+    def do_GET(self):
+        self._cache_done = False
+        path = self.path.split("?")[0]
+        if path in ("/", "/index.html"):
+            dbg(f"page {self.client_address[0]} ua={self._ua()}")
+        if path == "/session.json":
+            dbg(f"session.json {self.client_address[0]} ua={self._ua()}")
+            if not self._local_only():
+                return
+            key = read_key()
+            if not key:
+                self.send_error(503, "API_SERVER_KEY not configured")
+                return
+            self._json({"key": key, "port": API_PORT})
+            return
+        if path == "/sessions":
+            if not self._local_only():
+                return
+            body, age, err = sessions_payload()
+            if body is None:
+                # кеш не наполнился — пусть клиент идёт в API напрямую
+                self._json({"error": "sessions cache is empty"}, 503)
+                return
+            raw = json.dumps(body, ensure_ascii=False).encode()
+            self._cache_done = True
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Sessions-Age", "%.2f" % age if age is not None else "-")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if path == "/live":
+            if not self._local_only():
+                dbg(f"live DENIED {self.client_address[0]} ua={self._ua()}")
+                return
+            key = read_key()
+            if not key:
+                self.send_error(503, "API_SERVER_KEY not configured")
+                return
+            body = None
+            with _cache_lock:
+                if time.time() - _live_cache["at"] < LIVE_CACHE_S:
+                    body = _live_cache["body"]
+            if body is None:
+                body = live_payload(key)
+                with _cache_lock:
+                    _live_cache["at"] = time.time()
+                    _live_cache["body"] = body
+            if time.time() - _live_log_at["t"] > 15:
+                _live_log_at["t"] = time.time()
+                dbg(f"live {self.client_address[0]} ua={self._ua()} "
+                    f"runs={len(body.get('runs', []))} busy={len(body.get('busy', []))}")
+            self._json(body)
+            return
+        super().do_GET()
+
+    def do_POST(self):
+        self._cache_done = False
+        path = self.path.split("?")[0]
+        if path != "/live/claim":
+            self.send_error(404)
+            return
+        if not self._local_only():
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0 or length > 4096:
+                raise ValueError
+            data = json.loads(self.rfile.read(length) or b"{}")
+        except (ValueError, OSError):
+            self._json({"error": "bad body"}, 400)
+            return
+        if not isinstance(data, dict):
+            self._json({"error": "bad body"}, 400)
+            return
+        run_id = str(data.get("run_id") or "").strip()
+        sid = str(data.get("session_id") or "").strip()
+        if not _RUN_ID_RE.match(run_id) or not _SESSION_RE.match(sid):
+            self._json({"error": "invalid run_id/session_id"}, 400)
+            return
+        dbg(f"claim {self.client_address[0]} ua={self._ua()} run={run_id} sid={sid}")
+        with _live_lock:
+            state = _load_live()
+            state[run_id] = {"sid": sid, "t": time.time()}
+            _save_live(state)
+            with _cache_lock:
+                _live_cache["at"] = 0.0  # следующий GET пересоберёт список
+        self._json({"ok": True})
+
+    def end_headers(self):
+        if getattr(self, "_cache_done", False):
+            # ответ уже сам поставил Cache-Control: no-store
+            return super().end_headers()
+        name = self.path.split("?")[0].lower()
+        if name.endswith(".html") or name == "/":
+            self.send_header("Cache-Control", "no-store, must-revalidate")
+        elif name.endswith((".json", ".ico")):
+            self.send_header("Cache-Control", "no-cache")
+        super().end_headers()
+
+    def _ua(self) -> str:
+        return (self.headers.get("User-Agent") or "-")[:60].replace(" ", "_")
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+if __name__ == "__main__":
+    with Server(("0.0.0.0", PORT), Handler) as httpd:
+        print(f"static on :{PORT}, client={CLIENT}", flush=True)
+        # прогреваем кеш: первая страница открывается уже с готовым списком
+        _sessions_refresh_async()
+        httpd.serve_forever()

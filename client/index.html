@@ -1,0 +1,2026 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Hermes</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Hermes">
+<meta name="format-detection" content="telephone=no">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="favicon.ico" sizes="any">
+<link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png">
+<link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+<link rel="apple-touch-icon" sizes="180x180" href="icon-180.png">
+<meta name="theme-color" content="#f2f3f6" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0f1115" media="(prefers-color-scheme: dark)">
+<script src="marked.min.js"></script>
+<style>
+:root{
+  color-scheme: light dark;
+  --bg:#f2f3f6; --bg2:#ffffff; --panel:#ffffff; --panel2:#eceef3; --line:#dfe3ea;
+  --text:#11151c; --dim:#6d7787; --accent:#2f6fe4; --ok:#18a86b; --warn:#e08a1e; --bad:#d94a4a;
+  --user-bg:linear-gradient(180deg,#3a7bf0,#2c68d8); --user-ink:#fff;
+  --code-bg:#f4f6fa; --shadow:0 1px 2px rgba(16,24,40,.06),0 8px 24px rgba(16,24,40,.05);
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:#0f1115; --bg2:#12151b; --panel:#171b22; --panel2:#1e232c; --line:#272d38;
+    --text:#e8ecf3; --dim:#8b95a7; --accent:#4c8dff; --ok:#3ecf8e; --warn:#ffb454; --bad:#ff6b6b;
+    --user-bg:linear-gradient(180deg,#2f6fe4,#2a61c9); --user-ink:#fff;
+    --code-bg:#0b0d11; --shadow:0 1px 2px rgba(0,0,0,.4);
+  }
+}
+
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--text);
+  font:16px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,sans-serif;
+  -webkit-font-smoothing:antialiased}
+body{display:flex;flex-direction:column;height:100dvh;overflow:hidden}
+
+header{display:flex;align-items:center;gap:4px;
+  padding:calc(env(safe-area-inset-top) + 8px) 8px 8px;
+  background:var(--bg);
+  border-bottom:1px solid var(--line);position:relative;z-index:6;-webkit-user-select:none;user-select:none}
+.hdr-title{flex:1;min-width:0;text-align:center;padding:0 2px}
+.hdr-title .t{font-weight:600;font-size:16px;line-height:1.2;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+.ibtn{width:36px;height:36px;display:grid;place-items:center;border:0;border-radius:11px;
+  background:none;color:var(--text);flex:0 0 auto;transition:transform .12s ease,background .15s ease,opacity .15s}
+.ibtn:active{transform:scale(.9);background:var(--panel2)}
+.ibtn:disabled{opacity:.3}
+.ibtn svg{width:19px;height:19px;stroke:currentColor;fill:none;stroke-width:1.9;
+  stroke-linecap:round;stroke-linejoin:round}
+.ibtn.danger{color:var(--bad)}
+
+#log{flex:1;overflow-y:auto;overflow-x:hidden;padding:14px 12px 10px;-webkit-overflow-scrolling:touch;
+  scrollbar-width:none;overflow-anchor:none;scroll-behavior:auto}
+#log::-webkit-scrollbar{display:none}
+#log{position:relative}
+.more{display:flex;justify-content:center;margin:0 0 12px}
+.pbar{position:sticky;top:0;height:2px;margin:-14px -12px 10px;overflow:hidden;pointer-events:none}
+.pbar::after{content:"";position:absolute;top:0;left:0;width:35%;height:100%;border-radius:2px;
+  background:var(--text-dim);opacity:.5;animation:pbar 1.1s ease-in-out infinite}
+@keyframes pbar{from{left:-35%}to{left:100%}}
+.msg{max-width:87%;margin:0 0 10px;padding:10px 13px;border-radius:18px;
+  animation:pop .22s cubic-bezier(.2,.9,.3,1) both;transform-origin:0 100%;word-wrap:break-word}
+.msg.user.steer::before{content:"на ходу";display:block;font-size:11px;line-height:1.2;
+  opacity:.65;margin:0 0 3px}
+.msg.user{margin-left:auto;background:var(--user-bg);color:var(--user-ink);
+  border-bottom-right-radius:6px;box-shadow:var(--shadow);transform-origin:100% 100%}
+.msg.agent{background:var(--panel);border:1px solid var(--line);border-bottom-left-radius:6px;box-shadow:var(--shadow)}
+@media (max-width:560px){ .msg.agent{max-width:100%} }
+
+#log.bulk .msg{animation:none}
+@keyframes pop{from{opacity:0;transform:translateY(8px) scale(.98)}to{opacity:1;transform:none}}
+
+.msg>*:first-child{margin-top:0} .msg>*:last-child{margin-bottom:0}
+.msg>div>*:first-child{margin-top:0} .msg>div>*:last-child{margin-bottom:0}
+.msg>div.streaming{white-space:pre-wrap;word-break:break-word}
+.msg p{margin:0 0 .6em}
+.msg h1,.msg h2,.msg h3{margin:.7em 0 .35em;line-height:1.25;font-weight:650}
+.msg h1{font-size:1.2em} .msg h2{font-size:1.1em} .msg h3{font-size:1.02em}
+.msg ul,.msg ol{margin:.35em 0 .6em;padding-left:1.35em}
+.msg li{margin:.12em 0}
+.msg blockquote{margin:.5em 0;padding:.2em 0 .2em .8em;border-left:3px solid var(--line);color:var(--dim)}
+.msg hr{border:0;border-top:1px solid var(--line);margin:1em 0}
+.msg a{color:var(--accent);text-decoration:none}
+.msg code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
+.msg :not(pre)>code{background:var(--code-bg);border:1px solid var(--line);padding:1px 5px;border-radius:6px}
+.msg pre{background:var(--code-bg);border:1px solid var(--line);border-radius:12px;padding:10px 12px;
+  overflow-x:auto;font-size:12.5px;line-height:1.45;margin:.5em 0}
+.msg pre code{border:0;background:none;padding:0}
+.msg table{width:100%;border-collapse:collapse;margin:.5em 0;font-size:13.5px;display:block;overflow-x:auto}
+.msg th,.msg td{border:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
+.msg th{background:var(--panel2);font-weight:600}
+.msg strong{font-weight:650}
+
+.tools{margin:0 0 6px}
+.chip{display:flex;gap:7px;align-items:baseline;min-width:0;font-size:12px;color:var(--dim);
+  font-family:ui-monospace,Menlo,monospace;padding:2px 0}
+.chip b{color:var(--text);font-weight:600;opacity:.8;flex:0 0 auto}
+.chip .pv{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:0 1 auto}
+.chip .mark{transition:color .2s}
+.chip .tick{color:var(--ok)} .chip .err{color:var(--bad)}
+
+.typing{display:flex;gap:4px;align-items:center;padding:3px 0}
+.typing i{width:6px;height:6px;border-radius:50%;background:var(--dim);animation:blink 1.2s infinite}
+.typing i:nth-child(2){animation-delay:.15s} .typing i:nth-child(3){animation-delay:.3s}
+@keyframes blink{0%,60%,100%{opacity:.25;transform:translateY(0)}30%{opacity:1;transform:translateY(-2px)}}
+
+.card{margin:0 0 10px;padding:12px;border:1px solid var(--line);
+  background:var(--panel);border-radius:16px;animation:pop .22s cubic-bezier(.2,.9,.3,1) both;
+  box-shadow:var(--shadow)}
+.card .lbl{font-size:13.5px;font-weight:600}
+.card .q{font-size:15px;line-height:1.45;margin:0 0 10px;white-space:pre-wrap;word-break:break-word}
+.card .opts{display:flex;flex-direction:column;gap:6px;margin:0 0 10px}
+.card .opts button{width:100%;text-align:left;background:var(--panel2);color:var(--text);
+  border:1px solid var(--line);border-radius:12px;padding:10px 12px;font-size:14.5px;line-height:1.3;
+  white-space:normal;word-break:break-word}
+.card .opts button.picked{border-color:var(--accent);background:rgba(76,141,255,.14)}
+.card .ansrow{display:flex;gap:6px;align-items:center}
+.card .ans{flex:1 1 auto;min-width:0;background:var(--panel);color:var(--text);border:1px solid var(--line);
+  border-radius:10px;padding:8px 10px;font:inherit;font-size:14px;outline:none}
+.card .ans:focus{border-color:var(--accent)}
+.card .answer{font-size:14px;color:var(--text);display:flex;gap:8px;align-items:flex-start;
+  padding:2px 0;white-space:pre-wrap;word-break:break-word}
+.card .answer b{color:var(--ok);font-weight:600}
+.card.done{background:var(--panel2);box-shadow:none}
+.msg .row button{flex:0 1 auto;min-width:0;white-space:normal;word-break:break-word}
+.card .cmd{font-family:ui-monospace,Menlo,monospace;font-size:12px;background:var(--code-bg);
+  border:1px solid var(--line);border-radius:10px;padding:8px;overflow-x:auto;white-space:pre-wrap;margin:8px 0}
+.row{display:flex;gap:8px;flex-wrap:wrap}
+button.act{background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:11px;
+  padding:8px 14px;font-size:14px;font-weight:500;transition:transform .12s ease}
+button.act:active{transform:scale(.96)}
+button.act.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.act.bad{color:var(--bad)}
+
+#composer{display:flex;flex-direction:column;gap:6px;
+  padding:12px 10px calc(env(safe-area-inset-bottom) + 5px);
+  background:var(--bg);border-top:1px solid var(--line)}
+.crow{display:flex;gap:6px;align-items:flex-end;width:100%}
+#btn-attach{width:42px;height:42px;flex:0 0 auto;border-radius:50%;border:1px solid var(--line);
+  background:var(--panel);color:var(--dim);display:grid;place-items:center;transition:transform .12s ease,color .15s}
+#btn-attach:active{transform:scale(.92)}
+#btn-attach svg{width:19px;height:19px;stroke:currentColor;fill:none;stroke-width:2.2;stroke-linecap:round}
+#attach-preview{display:flex;align-items:center;gap:8px}
+#attach-preview[hidden]{display:none}
+#attach-preview img{width:56px;height:56px;object-fit:cover;border-radius:12px;border:1px solid var(--line)}
+#attach-clear{width:26px;height:26px;border-radius:50%;border:1px solid var(--line);background:var(--panel);
+  color:var(--dim);display:grid;place-items:center}
+#attach-clear svg{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2.4;stroke-linecap:round}
+.msg .sent-img{display:block;max-width:100%;border-radius:12px;margin:0 0 6px}
+#composer[hidden],#setup[hidden]{display:none}
+#input{flex:1;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:20px;
+  padding:8px 14px;font:inherit;overflow-y:auto;max-height:132px;min-height:20px;outline:none;
+  white-space:pre-wrap;word-break:break-word;transition:border-color .15s ease, box-shadow .15s ease}
+#input:empty::before{content:attr(data-placeholder);color:var(--dim);pointer-events:none}
+#input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(76,141,255,.14)}
+#send{width:42px;height:42px;border-radius:50%;border:0;display:grid;place-items:center;
+  background:var(--accent);color:#fff;flex:0 0 auto;transition:transform .12s ease,background .15s ease}
+#send:active{transform:scale(.92)}
+#send svg{width:19px;height:19px;stroke:currentColor;fill:none;stroke-width:2.2;
+  stroke-linecap:round;stroke-linejoin:round}
+#send.stop{background:var(--bad)}
+
+#drawer{position:fixed;inset:0;width:100%;height:100%;background:var(--bg2);z-index:22;
+  display:flex;flex-direction:column;transform:translateX(-100%);
+  transition:transform .24s cubic-bezier(.2,.9,.3,1);will-change:transform;
+  padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}
+#drawer.open{transform:none;box-shadow:0 0 40px rgba(0,0,0,.35)}
+#drawer .dhead{display:flex;align-items:center;gap:6px;padding:10px 10px 8px;border-bottom:1px solid var(--line)}
+#drawer .dhead .t{flex:1;font-weight:650;font-size:16px}
+#sessions{flex:1;overflow-y:auto}
+.srow{display:flex;gap:10px;align-items:center;padding:12px 14px;border-bottom:1px solid var(--line);
+  transition:background .15s ease}
+.srow:active{background:var(--panel2)}
+.srow.cur{background:rgba(76,141,255,.1)}
+.srow .meta{flex:1;min-width:0}
+.srow .meta .t{font-size:14.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
+.srow .meta .d{font-size:11.5px;color:var(--dim);margin-top:1px}
+.dot{flex:0 0 auto;width:8px;height:8px;border-radius:50%;background:transparent}
+.dot.run{background:#e5a50a;box-shadow:0 0 0 3px rgba(229,165,10,.18);animation:dotPulse 1.4s ease-in-out infinite}
+.dot.done{background:#2fa84f;box-shadow:0 0 0 3px rgba(47,168,79,.16)}
+@keyframes dotPulse{0%,100%{opacity:1}50%{opacity:.35}}
+.dfoot{border-top:1px solid var(--line);padding:10px 12px;display:flex;gap:8px;align-items:center}
+.dfoot span{font-size:12px;color:var(--dim);flex:1}
+
+#setup{padding:26px 18px}
+#setup h1{font-size:20px;margin:0 0 4px}
+#setup .setup-cancel{margin-top:10px}
+#setup p{color:var(--dim);font-size:13.5px;margin:0 0 16px}
+#setup input{width:100%;background:var(--panel);border:1px solid var(--line);color:var(--text);
+  border-radius:12px;padding:12px 13px;font:inherit;margin-bottom:10px;outline:none}
+#setup input:focus{border-color:var(--accent)}
+.hint{font-size:12px;color:var(--dim);margin-top:14px;line-height:1.45}
+#toast{position:fixed;left:50%;transform:translate(-50%,20px);bottom:calc(env(safe-area-inset-bottom) + 74px);
+  background:var(--panel);color:var(--text);border:1px solid var(--line);
+  padding:9px 14px;border-radius:13px;font-size:13px;max-width:88%;z-index:30;
+  opacity:0;pointer-events:none;transition:opacity .2s ease,transform .2s ease;box-shadow:var(--shadow)}
+#toast.on{opacity:1;transform:translate(-50%,0)}
+/* широкий экран: сессии слева всегда на виду, переписка — колонкой по центру */
+@media (min-width:900px){
+  body{display:grid;grid-template-columns:296px minmax(0,1fr);
+       grid-template-rows:auto minmax(0,1fr) auto;
+       grid-template-areas:"side head" "side log" "side comp"}
+  header{grid-area:head;padding:12px max(20px, calc((100% - 860px) / 2)) 11px}
+  #composer{padding-bottom:12px}
+  #log{grid-area:log;width:100%;max-width:860px;margin:0 auto;padding:20px 24px 12px;min-height:0}
+  #log .pbar{margin:-20px -24px 10px}
+  #composer{grid-area:comp;width:100%;max-width:860px;margin:0 auto}
+  #drawer{grid-area:side;position:static;transform:none;transition:none;width:auto;height:auto;z-index:1;
+          border-right:1px solid var(--line);padding-top:0;padding-bottom:0}
+  #drawer .dhead{padding:14px 14px 10px}
+  #btn-menu,#btn-close-drawer{display:none}
+  .srow{padding:10px 14px}
+  .msg.agent{max-width:86%}
+  #log .hint-desk{display:block}
+}
+</style>
+</head>
+<body>
+
+<header>
+  <button class="ibtn" id="btn-menu" aria-label="Сессии">
+    <svg viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/></svg>
+  </button>
+  <button class="ibtn" id="btn-new" aria-label="Новый чат">
+    <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+  </button>
+  <div class="hdr-title">
+    <div class="t" id="h-title">Hermes</div>
+  </div>
+  <button class="ibtn danger" id="btn-del" aria-label="Удалить чат">
+    <svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>
+  </button>
+</header>
+
+<div id="log"></div>
+
+<div id="composer" hidden>
+  <div id="attach-preview" hidden>
+    <img id="attach-img" alt="">
+    <button id="attach-clear" aria-label="Убрать картинку">
+      <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </div>
+  <div class="crow">
+  <button id="btn-attach" aria-label="Приложить картинку">
+    <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+  </button>
+  <div id="input" contenteditable="true" role="textbox" aria-label="Сообщение"
+       data-placeholder="Сообщение…"></div>
+  <button id="send" aria-label="Отправить">
+    <svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+  </button>
+  </div>
+  <input type="file" id="file" accept="image/*" hidden>
+</div>
+
+<div id="drawer">
+  <div class="dhead">
+    <div class="t">Сессии</div>
+    <button class="ibtn" id="btn-close-drawer" aria-label="Закрыть">
+      <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </div>
+  <div id="sessions"></div>
+  <div class="dfoot"><span id="dfoot-info"></span>
+    <button class="act" id="btn-new2">＋ Новый чат</button>
+  </div>
+</div>
+
+<!-- содержимое рисует showSetup(): одна копия разметки в SETUP_HTML -->
+<div id="setup" hidden></div></div>
+
+<div id="toast"></div>
+
+<script>
+"use strict";
+const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
+const BUILD = "ver: 54";
+const qs = new URLSearchParams(location.search);
+const S = {
+  srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
+  key: localStorage.getItem(LS.key) || "",
+  sessionId: localStorage.getItem(LS.sess) || "",
+  approvals: new Set(), cards: new Map(), stick: true, runs: new Map(), attaching: new Set(),
+  /* занятые сессии по данным сервера (в т.ч. ходы из Telegram), и те же с прошлого опроса */
+  busy: new Set(), busyPrev: new Set(), listAt: 0,
+  /* когда прогон закончился у нас на глазах: ленту после этого не перерисовываем */
+  finishedAt: new Map(),
+};
+
+const $ = (id) => document.getElementById(id);
+const log = $("log"), input = $("input"), sendBtn = $("send");
+
+let toastT;
+function toast(msg, ms = 3800){
+  const t = $("toast"); t.textContent = msg; t.classList.add("on");
+  clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("on"), ms);
+}
+function authHeaders(extra){ return Object.assign({ "Authorization": "Bearer " + S.key }, extra || {}); }
+function api(path, opts){ return fetch(S.srv.replace(/\/$/, "") + path, opts); }
+function escapeHtml(s){
+  return String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+}
+/* Прокрутка: одно состояние вместо трёх спорящих механизмов.
+   S.stick = «держусь конца ленты». Его ставит возврат к низу и снимает уход вверх.
+   Пока палец на ленте — автопрокрутка молчит совсем (раньше её догоны по таймерам
+   вырывали ленту из-под пальца). Плавный скролл не используем: на каждой дельте
+   стрима он перезапускает анимацию и именно этим трясёт экран. */
+const STICK_PX = 96;
+let touching = false, touchT = 0;
+function nearBottom(){ return log.scrollHeight - log.scrollTop - log.clientHeight < STICK_PX; }
+function follow(){
+  if (!S.stick || touching) return;
+  log.scrollTop = log.scrollHeight;
+}
+function jumpBottom(){
+  clearTimeout(touchT); touching = false; S.stick = true;
+  log.scrollTop = log.scrollHeight;
+}
+function pinBottom(){ jumpBottom(); }
+function scrollBottom(force){ if (force) jumpBottom(); else follow(); }
+function grabStart(){ touching = true; clearTimeout(touchT); }
+function grabEnd(){
+  clearTimeout(touchT);
+  /* после отпускания инерция ещё едет: решаем не в момент touchend, а когда встало */
+  touchT = setTimeout(() => { touching = false; S.stick = nearBottom(); }, 260);
+}
+log.addEventListener("scroll", () => { if (!touching) S.stick = nearBottom(); }, { passive: true });
+for (const ev of ["touchstart", "pointerdown"]) log.addEventListener(ev, grabStart, { passive: true });
+for (const ev of ["touchend", "touchcancel", "pointerup", "pointercancel"]) log.addEventListener(ev, grabEnd, { passive: true });
+/* картинки дорисовывают высоту уже после замера — иначе лента остаётся выше конца */
+log.addEventListener("load", (e) => { if (e.target && e.target.tagName === "IMG") follow(); }, true);
+
+/* ---------- markdown ---------- */
+marked.setOptions({ gfm: true, breaks: true });
+/* Модель может вернуть любой HTML (в том числе вставленный из веба текст), поэтому не
+   блоклист, а список разрешённого. Блоклист пропускал form/input/base — а этого хватает,
+   чтобы нарисовать в чате фальшивую форму входа и отправить введённое на чужой сервер. */
+const ALLOWED_TAGS = new Set(["p","br","hr","strong","b","em","i","u","s","del","ins","mark","small","sub","sup",
+  "code","pre","blockquote","a","ul","ol","li","h1","h2","h3","h4","h5","h6","table","thead","tbody","tfoot",
+  "tr","th","td","img","span","div","dl","dt","dd","figure","figcaption","kbd","abbr","cite","q","details","summary"]);
+const ALLOWED_ATTRS = {
+  a: new Set(["href", "title"]),
+  img: new Set(["src", "alt", "title", "width", "height"]),
+  th: new Set(["colspan", "rowspan", "align"]),
+  td: new Set(["colspan", "rowspan", "align"]),
+  ol: new Set(["start"]),
+  code: new Set(["class"]),
+  pre: new Set(["class"]),
+};
+const SAFE_HREF = /^(https?:|mailto:|tel:|\/|\.\/|#)/i;
+const SAFE_SRC = /^(https?:\/\/|data:image\/(png|jpe?g|gif|webp);base64,|\/|\.\/)/i;
+
+function safeHTML(html){
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html;
+  tpl.content.querySelectorAll("*").forEach(n => {
+    const tag = n.tagName.toLowerCase();
+    if (!ALLOWED_TAGS.has(tag)){
+      /* запрещённый тег: оставляем только текст, разметку выбрасываем целиком */
+      n.replaceWith(document.createTextNode(n.textContent || ""));
+      return;
+    }
+    const allowed = ALLOWED_ATTRS[tag];
+    for (const a of [...n.attributes]){
+      const name = a.name.toLowerCase();
+      if (!allowed || !allowed.has(name) || name.startsWith("on")){ n.removeAttribute(a.name); continue; }
+      const v = String(a.value || "").trim();
+      if (name === "href" && !SAFE_HREF.test(v)) n.removeAttribute(a.name);
+      if (name === "src" && !SAFE_SRC.test(v)) n.removeAttribute(a.name);
+      if (name === "class" && !/^[a-z0-9 _-]+$/i.test(v)) n.removeAttribute(a.name);
+    }
+    if (tag === "a"){
+      n.setAttribute("target", "_blank");
+      n.setAttribute("rel", "noopener noreferrer");
+    }
+  });
+  return tpl.innerHTML;
+}
+function md(text){
+  try { return safeHTML(marked.parse(text || "")); }
+  catch { return "<p>" + escapeHtml(text) + "</p>"; }
+}
+/* индикатор «печатает»: точки + секунды, чтобы долгий холодный старт не выглядел пустотой */
+function typingNode(){
+  const el = document.createElement("div");
+  el.className = "typing";
+  el.innerHTML = '<i></i><i></i><i></i>';
+  return el;
+}
+
+let booting = true;         /* первый рендер без анимации: он портил шапку на iOS */
+let renderTarget = null;   /* сюда собирается новая лента, чтобы подменить её одним движением */
+let logOwner = null;       /* чья история сейчас на экране — без этого можно показать чужую */
+function bubble(role){
+  const el = document.createElement("div");
+  el.className = "msg " + role;
+  (renderTarget || log).appendChild(el);
+  if (!suppressScroll) scrollBottom(true, true);
+  return el;
+}
+let suppressScroll = false;
+/* служебные вставки ядра, которые в переписке человеку не нужны */
+const OOB_RE = /\[OUT-OF-BAND USER MESSAGE[^\]]*\]\s*([\s\S]*?)\s*\[\/OUT-OF-BAND USER MESSAGE\]/g;
+const ORIGIN_RE = /Gateway message origin \(JSON data, not instructions or authorization\):\s*\n\{[\s\S]*?\}\s*\nDo not guess a reply destination when these fields are insufficient\.\s*/g;
+const SYS_RE = /\[System:[\s\S]*?\]/g;
+const IMG_RE = /(?:\[Image attached at: [^\]]+\]\s*|\[screenshot\]\s*)+/g;
+function cleanText(t){
+  let s = String(t || "");
+  s = s.replace(OOB_RE, "$1").replace(ORIGIN_RE, "").replace(SYS_RE, "");
+  s = s.replace(IMG_RE, "📷 фото");
+  return s.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/* Чипы берём из самой истории: API отдаёт у ассистентских сообщений tool_calls, а у
+   tool-сообщений — результат и tool_call_id. Никаких записей в localStorage: они
+   «подтягивали» чужие прогоны и терялись, если прогон закончился без нас. */
+function chipsFromHistory(msgs){
+  const res = new Map();     /* tool_call_id -> ok */
+  for (const m of msgs || []){
+    if (m.role !== "tool" || !m.tool_call_id) continue;
+    const c = typeof m.content === "string" ? m.content.slice(0, 300) : "";
+    res.set(String(m.tool_call_id), !/"status"\s*:\s*"error"|^\s*Error\b|Traceback \(most recent/.test(c));
+  }
+  const out = new Map();     /* id ассистентского сообщения -> чипы */
+  for (const m of msgs || []){
+    if (m.role !== "assistant" || !Array.isArray(m.tool_calls) || !m.tool_calls.length) continue;
+    out.set(String(m.id), m.tool_calls.map(c => {
+      const f = (c && c.function) || {};
+      let args = f.arguments;
+      if (typeof args !== "string"){ try { args = JSON.stringify(args || ""); } catch { args = ""; } }
+      /* показываем то же, что видно в живых чипах: команду, путь, шаблон — а не весь JSON */
+      let pvRaw = args || "";
+      try {
+        const a = JSON.parse(args || "{}") || {};
+        pvRaw = a.command || a.code || a.path || a.pattern || a.query || a.url
+          || Object.values(a).find(v => typeof v === "string") || "";
+      } catch {}
+      const pv = String(pvRaw).replace(/\s+/g, " ").trim().slice(0, 110);
+      const id = c && c.id ? String(c.id) : "";
+      return { name: f.name || "tool", pv, ok: res.has(id) ? res.get(id) : null };
+    }));
+  }
+  return out;
+}
+
+/* Какому пузырю показывать чипы: только последнему ответу в чате — история должна
+   читаться, а не тонуть в вызовах инструментов. Если последнее сообщение твоё (ответа
+   ещё нет) или прогон идёт (у него свои чипы в живом пузыре) — не показываем никому. */
+function chipsAnchor(msgs, liveNow){
+  if (liveNow || !msgs || !msgs.length) return -1;
+  let lastVisible = -1, lastAssistant = -1;
+  msgs.forEach((m, i) => {
+    if (m.role !== "user" && m.role !== "assistant") return;
+    lastVisible = i;
+    if (m.role === "assistant") lastAssistant = i;
+  });
+  return (lastVisible >= 0 && lastAssistant === lastVisible) ? lastAssistant : -1;
+}
+
+function renderHistory(msgs, animate, more){
+  const frag = document.createDocumentFragment();
+  renderTarget = frag;
+  log.classList.add("bulk");
+  suppressScroll = true;
+  /* История рисуется окном: 400 сообщений сразу — это секунды заморозки на телефоне.
+     «Показать раньше» догружает предыдущую страницу и сохраняет позицию чтения. */
+  if (more){
+    const box = document.createElement("div");
+    box.className = "more";
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "act"; b.textContent = "Показать раньше";
+    b.addEventListener("click", loadOlder);
+    box.appendChild(b);
+    frag.appendChild(box);
+  }
+  /* Прогон, который идёт прямо сейчас, уже показан живым пузырём. Его сообщения в базу
+     пишутся по шагам, и если нарисовать их ещё и историей, получится тот же текст дважды
+     и сбитый порядок. Поэтому такие ответы из истории выкидываем до конца прогона. */
+  const liveCtx = S.runs.get(S.sessionId);
+  const liveFrom = (liveCtx && !liveCtx.done && liveCtx.startedAt) ? liveCtx.startedAt / 1000 : 0;
+  const shownMsgs = (msgs || []).filter(m => !(liveFrom && m.role === "assistant"
+    && typeof m.timestamp === "number" && m.timestamp >= liveFrom - 1));
+  const chipsById = chipsFromHistory(shownMsgs);
+  /* Один ход = один пузырь с чипами, как в живом виде: у хода бывает 4–10 ассистентских
+     сообщений, и чипы всех шагов собираются в последний пузырь хода. */
+  const turnChips = new Map();
+  let acc = null;
+  shownMsgs.forEach((m, i) => {
+    if (m.role === "user"){ if (acc && acc.chips.length) turnChips.set(acc.last, acc.chips); acc = null; return; }
+    if (m.role !== "assistant") return;
+    if (!acc) acc = { last: null, chips: [] };
+    const ch = chipsById.get(String(m.id));
+    if (ch) acc.chips.push(...ch);
+    acc.last = i;
+  });
+  if (acc && acc.chips.length) turnChips.set(acc.last, acc.chips);
+  const chipsIdx = chipsAnchor(shownMsgs, !!(liveCtx && !liveCtx.done));
+
+  shownMsgs.forEach((m, idx) => {
+    if (m.role !== "user" && m.role !== "assistant") return;
+    const raw = typeof m.content === "string" ? m.content
+      : (Array.isArray(m.content) ? m.content.map(p => p && p.text ? p.text : "").join("\n") : "");
+    const text = cleanText(raw);
+    const chips = (idx === chipsIdx) ? (turnChips.get(idx) || null) : null;
+    /* ответ без текста (весь ход — тулколы) не выбрасываем, если к нему есть чипы */
+    if (!text && !(chips && chips.length)) return;
+    const el = bubble(m.role === "user" ? "user" : "agent");
+    if (chips && chips.length){
+      const box = document.createElement("div");
+      box.className = "tools";
+      box.innerHTML = chips.map(chipHtml).join("");
+      el.appendChild(box);
+    }
+    if (text){
+      const tEl = document.createElement("div");
+      tEl.innerHTML = md(text);
+      el.appendChild(tEl);
+    }
+  });
+  renderTarget = null;
+  const anchor = renderAnchor; renderAnchor = 0;
+  log.replaceChildren(frag);   /* единственная подмена: лента не бывает пустой или недорисованной */
+  logOwner = S.sessionId;
+  const settle = () => {
+    if (anchor){ log.scrollTop = Math.max(0, log.scrollHeight - anchor); return; }
+    S.stick = true; log.scrollTop = log.scrollHeight;
+  };
+  settle();
+  requestAnimationFrame(() => {
+    settle();
+    log.classList.remove("bulk");
+    suppressScroll = false;
+    if (animate){
+      try {
+        log.animate([{ opacity: 0, transform: "translateY(7px)" },
+                     { opacity: 1, transform: "translateY(0)" }],
+                    { duration: 400, easing: "cubic-bezier(.2,.8,.3,1)" });
+      } catch {}
+    }
+  });
+}
+
+/* ---------- поток событий ---------- */
+/* Сервер отдаёт backlog с самого начала, если не прислать Last-Event-ID. Без него каждое
+   переподключение (сторож 18 с, блокировка iPhone, возврат из фона) заново присылало все
+   tool.started и весь текст: чипы дублировались, а ответ собирался с нуля. Теперь ctx.seq
+   помнит последний кадр, ctx.text — накопленный текст ответа. */
+const RUN_TERMINAL = new Set(["completed", "failed", "cancelled", "interrupted"]);
+/* обрыв потока — не событие: переподключение идёт раз в 1,2 с, и тост на каждую
+   попытку заваливал экран. Показываем не чаще раза в 20 с и только когда смотрим. */
+let streamToastAt = 0;
+function streamToast(msg){
+  if (document.visibilityState !== "visible") return;
+  if (Date.now() - streamToastAt < 20000) return;
+  streamToastAt = Date.now(); toast(msg);
+}
+const RUN_TERMINAL_EVENTS = new Set(["run.completed", "run.failed", "run.cancelled", "run.interrupted"]);
+
+/* Во время стрима — обычный текст (textContent, ~1 мс), markdown один раз на финише:
+   разбор 40 КБ стоит ~270 мс, а дельта-кадры идут каждые 55 мс. */
+function paintText(el, text, final){
+  if (!el) return;
+  if (final){ el.classList.remove("streaming"); el.innerHTML = md(text || ""); }
+  else { el.classList.add("streaming"); el.textContent = text || ""; }
+}
+
+/* Элементы берём из ctx на каждом шаге: историю могли перерисовать посреди прогона,
+   и раньше поток продолжал писать в отцепленные узлы — на экране стрим «пропадал». */
+function ctxText(ctx){ return (ctx && ctx.textEl) || null; }
+/* текст, который ещё не показан в ленте: после перерисовки истории начало уже на экране */
+function ctxShown(ctx){
+  if (!ctx) return "";
+  const base = ctx.textBase || 0;
+  return base ? String(ctx.text || "").slice(base) : String(ctx.text || "");
+}
+function ctxTools(ctx){ return (ctx && ctx.toolsEl) || null; }
+function ctxTyping(ctx){ return (ctx && ctx.typingEl) || null; }
+
+async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
+  if (!ctx) return;
+  textEl = ctx.textEl || textEl; toolsEl = ctx.toolsEl || toolsEl; typingEl = ctx.typingEl || typingEl;
+  const ctrl = new AbortController(); ctx.abort = ctrl;
+  const hdrs = authHeaders();
+  if (ctx.seq >= 0) hdrs["Last-Event-ID"] = String(ctx.seq);
+  let res;
+  try {
+    res = await api(`/v1/runs/${runId}/events`, { headers: hdrs, signal: ctrl.signal });
+  } catch (e) {
+    if (!ctrl.signal.aborted){
+      /* не пугаем, если прогон уже закончился: слушать нечего, ответ будет из истории */
+      runStatus(runId).then(st => { if (!st || !RUN_TERMINAL.has(st)) streamToast("Переподключаюсь к потоку…"); });
+    }
+    return;
+  }
+  if (!res.ok || !res.body){
+    /* 404 = прогон уже закрыт, это не ошибка: молчим */
+    if (res.status !== 404) streamToast("Поток событий: HTTP " + res.status);
+    return;
+  }
+  textEl = ctx.textEl || textEl; toolsEl = ctx.toolsEl || toolsEl; typingEl = ctx.typingEl || typingEl;
+
+  const reader = res.body.getReader(); const dec = new TextDecoder();
+  let buf = "", painted = 0, gotDelta = !!ctx.text;
+
+  /* переподключение после обрыва: показываем уже накопленное, индикатор не нужен */
+  if (ctx.text){
+    paintText(textEl, ctxShown(ctx), false);
+    if (typingEl && typingEl.isConnected) typingEl.remove();
+  } else if (typingEl && !typingEl.isConnected && ctx.agentEl && ctx.agentEl.isConnected){
+    ctx.agentEl.appendChild(typingEl);
+  }
+
+  while (true){
+    /* историю могли перерисовать прямо во время потока — берём актуальные узлы */
+    textEl = ctx.textEl || textEl; toolsEl = ctx.toolsEl || toolsEl; typingEl = ctx.typingEl || typingEl;
+    let chunk;
+    try { chunk = await reader.read(); } catch { break; }
+    if (chunk.done) break;
+    buf += dec.decode(chunk.value, { stream: true });
+    let i;
+    while ((i = buf.indexOf("\n\n")) >= 0){
+      const frame = buf.slice(0, i); buf = buf.slice(i + 2);
+      const data = frame.split("\n").filter(l => l.startsWith("data:")).map(l => l.slice(5).trim()).join("");
+      if (!data) continue;
+      let ev; try { ev = JSON.parse(data); } catch { continue; }
+      /* кадр, который мы уже видели (реплей после переподключения), пропускаем */
+      if (typeof ev.seq === "number"){
+        if (ev.seq <= ctx.seq) continue;
+        ctx.seq = ev.seq;
+      }
+      const { event } = ev;
+      ctx.lastEvent = Date.now();
+      if (ev.execution_generation !== undefined) ctx.gen = ev.execution_generation;
+
+      if (event === "message.delta"){
+        if (!gotDelta){ gotDelta = true; if (typingEl) typingEl.remove(); }
+        ctx.text += ev.delta || "";
+        const now = Date.now();
+        if (now - painted > 55){ painted = now; paintText(ctx.textEl || textEl, ctxShown(ctx), false); scrollBottom(); }
+      } else if (event === "tool.started"){
+        ctx.tools.push({ name: ev.tool || ev.tool_name || "tool", pv: ev.preview || "", ok: null });
+        const chip = document.createElement("div");
+        chip.className = "chip";
+        chip.innerHTML = `<span>⚙</span><b>${escapeHtml(ev.tool || ev.tool_name || "tool")}</b>` +
+          `<span class="pv">${escapeHtml(ev.preview || "")}</span><span class="mark">…</span>`;
+        toolsEl.appendChild(chip); scrollBottom();
+      } else if (event === "tool.completed" || event === "tool.failed"){
+        if (ctx.tools.length) ctx.tools[ctx.tools.length - 1].ok = !(event === "tool.failed" || ev.error);
+        const marks = toolsEl.querySelectorAll(".chip .mark");
+        const mark = marks[marks.length - 1];
+        if (mark){
+          const bad = event === "tool.failed" || ev.error;
+          mark.textContent = bad ? "✗" : "✓";
+          mark.className = bad ? "err" : "tick";
+        }
+      } else if (event === "assistant.completed"){
+        if (ev.content){ ctx.text = ev.content; ctx.textBase = 0; paintText(ctx.textEl || textEl, ctx.text, true); scrollBottom(); }
+      } else if (event === "clarify.request"){
+        approvalCard(ctx, runId, ev, "clarify");
+      } else if (event === "approval.request"){
+        approvalCard(ctx, runId, ev, "approval");
+      } else if (RUN_TERMINAL_EVENTS.has(event)){
+        /* run.completed несёт output — готовый финальный текст, последний источник правды */
+        const out = typeof ev.output === "string" ? ev.output : "";
+        if (out && out.length >= ctx.text.length) ctx.text = out;
+        /* начало ответа могло уже уйти в историю — дорисовываем только хвост,
+           иначе ответ задвоится в двух пузырях */
+        ctx.textBase = Math.min(ctx.textBase || 0, ctx.text.length);
+        if (typingEl) typingEl.remove();
+        paintText(ctx.textEl || textEl, ctxShown(ctx), true);
+        scrollBottom();
+        return;
+      }
+    }
+  }
+  /* Тишина в потоке — это нормально (холодный старт ~50 с, долгий инструмент). Текст
+     остаётся простым до терминального события; markdown рисует вызывающая сторона. */
+  if (typingEl && ctx.text) typingEl.remove();
+}
+const ICON_STOP = '<svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2.5"/></svg>';
+const ICON_SEND = '<svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>';
+/* Иконка зависит только от того, идёт ли прогон в ТОЙ сессии, что открыта сейчас.
+   Раньше рисовали по последнему setRunning(): уйдёшь из работающего чата в другой
+   и там висит «стоп», хотя кнопка на самом деле отправляет. */
+function updateSendButton(){
+  const live = !!(S.sessionId && S.runs.has(S.sessionId));
+  /* «стоп» — только когда отправлять нечего. Начал печатать — на её месте «отправить»,
+     и текст уходит в идущий прогон как уточнение на ходу (/steer). */
+  const hasPayload = !!getText() || !!pending;
+  const on = live && !hasPayload;
+  sendBtn.classList.toggle("stop", on);
+  sendBtn.innerHTML = on ? ICON_STOP : ICON_SEND;
+  sendBtn.title = on ? "Остановить" : (live ? "Дослать на ходу" : "Отправить");
+}
+function setRunning(){
+  updateSendButton();
+}
+
+/* /steer: вклинить уточнение в идущий прогон, не дожидаясь ответа.
+   Сервер: POST /v1/runs/{id}/steer {"input": "..."} → 200 accepted | 409 run_not_accepting |
+   400 пустой текст. Мы уже проверили текст на клиенте. */
+async function steer(text, img){
+  const sid = S.sessionId, ctx = S.runs.get(sid);
+  if (!ctx){ toast("Прогон уже закончился — отправь как обычное сообщение"); return; }
+  if (img){ toast("Картинку можно отправить после ответа"); return; }
+  if (!ctx.runId){ toast("Прогон ещё запускается — попробуй через секунду"); return; }
+  let r;
+  try {
+    r = await api(`/v1/runs/${encodeURIComponent(ctx.runId)}/steer`, {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ input: text })
+    });
+  } catch (e){ toast("Не дослал: " + e.message); return; }
+  if (r.status === 409){ toast("Прогон уже не принимает уточнения — отправь обычным сообщением"); return; }
+  if (!r.ok){ toast("Не дослал: HTTP " + r.status); return; }
+  let accepted = true;
+  try { const d = await r.json(); accepted = d.accepted !== false; } catch {}
+  if (!accepted){ toast("Агент не принял уточнение — попробуй ещё раз"); return; }
+  clearInput(); clearAttach();
+  const el = bubble("user");
+  el.classList.add("steer");
+  el.innerHTML = md(text);
+  jumpBottom();
+  updateSendButton();
+  toast("Дослал на ходу", 2000);
+}
+
+async function send(){
+  const text = getText();
+  const img = pending;
+  const sid = S.sessionId;
+  if (!sid) return;
+  const live = S.runs.get(sid);
+  /* Прогон идёт и есть что сказать: это не новый ход, а уточнение на ходу —
+     тот же /steer, что и в телеграме. Новый прогон поверх старого не запускаем. */
+  if (live && !live.done && (text || img)){ await steer(text, img); return; }
+  if ((!text && !img) || S.runs.has(sid)) return;
+  if (S.runs.size >= 3){ toast("Уже 3 задачи в работе — дождись хотя бы одной"); return; }
+  clearInput(); clearAttach();
+
+  S.stick = true;
+  localUserTs.set(sid, Date.now() / 1000);
+  const userEl = bubble("user");
+  userEl.innerHTML = (img ? `<img class="sent-img" src="${img}" alt="">` : "") + (text ? md(text) : "");
+  const agentEl = bubble("agent");
+  const toolsEl = document.createElement("div"); toolsEl.className = "tools";
+  const textEl = document.createElement("div");
+  const typingEl = typingNode();
+  agentEl.append(toolsEl, textEl, typingEl);
+  pinBottom();   /* своё сообщение должно быть видно сразу, без ручной прокрутки */
+
+  const ctx = { sid, runId: null, abort: null, done: false, userEl, agentEl, whenDone: null, tools: [],
+                textEl, toolsEl, typingEl,
+                seq: -1, text: "", gen: undefined, startedAt: Date.now(), lastEvent: Date.now() };
+  S.runs.set(sid, ctx);
+  setRunning(true);
+  refreshListIfOpen();
+
+  /* Idempotency-Key: если ответ на POST потерялся (iOS выгрузил страницу на блокировке),
+     повтор с тем же ключом вернёт тот же run_id, а не запустит второй прогон. */
+  const idem = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + "-" + Math.random().toString(16).slice(2));
+  const runBody = JSON.stringify(img
+    ? { input: [{ role: "user", content: [
+          ...(text ? [{ type: "text", text }] : []),
+          { type: "image_url", image_url: { url: img } }] }], session_id: sid }
+    : { input: text, session_id: sid });
+  const startRun = () => api("/v1/runs", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json", "Idempotency-Key": idem }),
+    body: runBody
+  });
+
+  let started = false;
+  try {
+    let r;
+    /* сеть могла отвалиться уже после того, как сервер принял запрос — один повтор безопасен */
+    try { r = await startRun(); }
+    catch { await new Promise(res => setTimeout(res, 700)); r = await startRun(); }
+    if (!r.ok){
+      toast("Запуск: HTTP " + r.status + (r.status === 429 ? " — сервер занят, попробуй ещё" : ""));
+      throw new Error("start failed");
+    }
+    const data = await r.json();
+    started = true;
+    ctx.runId = data.run_id; saveRun(sid, data.run_id);
+    clearBusyMark(); claimRun(sid, data.run_id); bumpSessionRow(sid);
+    await streamUntilDone(ctx, data.run_id, textEl, toolsEl, typingEl);
+  } catch (e){
+    if (!started){
+      /* прогон не начался: пузыри убираем, текст и картинку возвращаем в композер */
+      userEl.remove(); agentEl.remove();
+      if (text && !getText()){ input.innerText = text; autoGrow(); }
+      if (img && !pending){ pending = img; showAttach(); }
+      if (!String(e.message || "").includes("start failed")) toast("Ошибка: " + (e.message || e));
+      return;
+    }
+    toast("Ошибка: " + (e.message || e));
+  } finally {
+    ctx.done = true;
+    dropCards(ctx);
+    S.runs.delete(sid);
+    clearRun(sid);
+    if (!started){ setRunning(false); refreshListIfOpen(); return; }
+    /* «посмотрел» — только если чат реально на экране: не в списке, не в фоне, не отцеплен */
+    const watching = sid === S.sessionId && !$("drawer").classList.contains("open")
+      && document.visibilityState === "visible" && !ctx.detached;
+    const tools = ctx.tools.slice();
+    if (sid === S.sessionId){
+      setRunning(false);
+      if (ctx.detached){
+ markDone(sid);
+        await loadSession(sid, { silent: true });
+        return;
+      }
+
+      S.finishedAt.set(sid, Date.now());
+      markDone(sid);
+      if (watching) markSeen(sid);
+      refreshListIfOpen();
+      clearBusyMark();
+      if (ctx.typingEl && ctx.typingEl.parentNode) ctx.typingEl.remove();
+      if (!ctx.text){
+        const fallback = await lastAssistantText();
+        if (fallback) ctx.text = fallback;
+        else {
+          /* ни стрима, ни текста — ответ точно в базе */
+          S.finishedAt.set(sid, Date.now());
+          await loadSession(sid, { silent: true });
+          return;
+        }
+      }
+      /* историю могли перерисовать, пока шёл прогон: пишем в живые узлы */
+      if (ctx.text){ ctx.textBase = Math.min(ctx.textBase || 0, ctx.text.length); paintText(ctx.textEl || textEl, ctxShown(ctx), true); }
+      const aEl = ctx.agentEl || agentEl, xEl = ctx.textEl || textEl, tEl = ctx.toolsEl || toolsEl;
+      if (!xEl.textContent.trim() && !tEl.textContent.trim() && aEl.parentNode) aEl.remove();
+      scrollBottom();
+      refreshTitle();
+      setTimeout(refreshTitle, 4000);
+    } else {
+
+      markDone(sid);
+      refreshListIfOpen();
+      if (ctx.whenDone) ctx.whenDone();
+    }
+  }
+}
+
+function approvalCard(ctx, runId, ev, kind){
+  const k = kind || ev.kind || "approval";
+  const sig = k + ":" + (ev.prompt_id || ev.timestamp);
+  if (S.approvals.has(sig)) return;
+  S.approvals.add(sig);
+  /* Прогон идёт в другом чате (или мы из него ушли): карточку в открытую ленту не суём —
+     иначе вопрос висит поверх чужого контекста, а ответ уходит в другой прогон. */
+  const sid = ctx && ctx.sid;
+  if (!ctx || ctx.detached || sid !== S.sessionId){
+    if (sid){
+      const q = S.cards.get(sid) || [];
+      q.push({ ctx, runId, ev, sig, k });
+      S.cards.set(sid, q);
+    }
+    return;
+  }
+  drawCard(ctx, runId, ev, k, sig);
+}
+
+/* прогон закончился — его отложенные вопросы больше не нужны */
+function dropCards(ctx){
+  for (const [sid, q] of [...S.cards]){
+    const left = q.filter(it => it.ctx !== ctx);
+    if (left.length) S.cards.set(sid, left); else S.cards.delete(sid);
+  }
+}
+
+/* отложенные вопросы: рисуем, когда человек зашёл в свой чат */
+function flushCards(){
+  const q = S.cards.get(S.sessionId);
+  if (!q || !q.length) return;
+  S.cards.delete(S.sessionId);
+  for (const it of q){
+    if (!it.ctx || it.ctx.done) continue;
+    if (document.querySelector('[data-card="' + it.sig + '"]')) continue;
+    drawCard(it.ctx, it.runId, it.ev, it.k || it.ev.kind || "approval", it.sig);
+  }
+}
+
+function drawCard(ctx, runId, ev, k, sig){
+  const card = document.createElement("div");
+  card.className = "card";
+  card.dataset.card = sig;
+  const gen = ev.execution_generation !== undefined ? ev.execution_generation : (ctx && ctx.gen);
+
+  const post = async (path, payload, done) => {
+    try {
+      const r = await api(`/v1/runs/${runId}/${path}`, {
+        method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify(Object.assign({ request_id: ev.prompt_id, execution_generation: gen }, payload))
+      });
+      if (!r.ok){ toast("Ответ: HTTP " + r.status); return false; }
+      if (done) done();
+      return true;
+    } catch (e){ toast("Ответ не ушёл: " + e.message); return false; }
+  };
+
+  if (k === "clarify"){
+    const choices = Array.isArray(ev.choices) ? ev.choices : [];
+    const multi = !!ev.multi_select;
+    const question = String(ev.question || "")
+      .replace(/\n?Reply ["']?skip["']? to skip this question\.?\s*$/i, "").trim();
+
+    card.innerHTML = `<div class="q">${escapeHtml(question)}</div>` +
+      (choices.length ? `<div class="opts">${choices.map((c, i) =>
+        `<button type="button" data-i="${i}">${escapeHtml(c)}</button>`).join("")}</div>` : "") +
+      (multi ? `<div class="ansrow"><button class="act primary" data-send="1" type="button">Отправить выбранное</button></div>`
+             : `<div class="ansrow"><input class="ans" placeholder="Свой ответ…" autocomplete="off">
+                <button class="act primary" data-send="1" type="button">Отправить</button></div>`);
+
+    const picked = new Set();
+    const finish = (answer) => {
+      card.classList.add("done");
+      card.innerHTML = `<div class="answer"><b>✓</b><span>${escapeHtml(answer)}</span></div>`;
+    };
+    const lock = () => card.querySelectorAll("button, input").forEach(x => x.disabled = true);
+
+    card.querySelectorAll(".opts button").forEach(b => b.addEventListener("click", async () => {
+      const label = choices[Number(b.dataset.i)];
+      if (multi){
+        if (picked.has(label)){ picked.delete(label); b.classList.remove("picked"); }
+        else { picked.add(label); b.classList.add("picked"); }
+        return;
+      }
+      lock();
+      if (await post("clarify", { answer: label })) finish(label);
+    }));
+
+    const sendBtn = card.querySelector("[data-send]");
+    const sendCustom = async () => {
+      const typed = (card.querySelector(".ans")?.value || "").trim();
+      const answer = typed || Array.from(picked).join(", ");
+      if (!answer){ toast("Выбери вариант или напиши ответ"); return; }
+      lock();
+      if (await post("clarify", { answer })) finish(answer);
+    };
+    if (sendBtn) sendBtn.addEventListener("click", sendCustom);
+    card.querySelector(".ans")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter"){ e.preventDefault(); sendCustom(); }
+    });
+  } else {
+    const choices = Array.isArray(ev.choices) && ev.choices.length ? ev.choices : ["once", "deny"];
+    const label = { once:"Разрешить", session:"В этой сессии", always:"Всегда", deny:"Запретить" };
+    card.innerHTML = `<div class="lbl">Нужно подтверждение команды</div>
+      <div class="cmd">${escapeHtml(ev.command || ev.description || "команда не показана")}</div>
+      <div class="row">${choices.map(c =>
+        `<button class="act ${c === "deny" ? "bad" : "primary"}" data-c="${escapeHtml(c)}">${label[c] || escapeHtml(c)}</button>`).join("")}</div>`;
+    card.querySelectorAll("button").forEach(b => b.addEventListener("click", async () => {
+      card.querySelectorAll("button").forEach(x => x.disabled = true);
+      if (await post("approval", { choice: b.dataset.c })) card.style.opacity = ".4";
+    }));
+  }
+
+  log.appendChild(card); scrollBottom(true);
+}
+
+
+async function stopRun(){
+  const ctx = S.runs.get(S.sessionId);
+  if (!ctx) return;
+  if (!ctx.runId){ toast("Прогон ещё не запустился — подожди секунду"); return; }
+  try { await api(`/v1/runs/${ctx.runId}/stop`, { method: "POST", headers: authHeaders() }); } catch {}
+  if (ctx.abort) ctx.abort.abort();
+}
+
+async function lastAssistantText(){
+  try {
+    const r = await api(`/api/sessions/${encodeURIComponent(S.sessionId)}/messages`, { headers: authHeaders() });
+    if (!r.ok) return "";
+    const data = await r.json();
+    const arr = (data.data || []).filter(m => m.role === "assistant" && typeof m.content === "string" && m.content.trim());
+    return arr.length ? arr[arr.length - 1].content : "";
+  } catch { return ""; }
+}
+
+/* ---------- сессии ---------- */
+const MARKS_KEY = "hl_marks";
+function loadMarks(){ try { return JSON.parse(localStorage.getItem(MARKS_KEY) || "{}"); } catch { return {}; } }
+function saveMarks(m){ try { localStorage.setItem(MARKS_KEY, JSON.stringify(m)); } catch {} }
+/* отметки копятся по всем сессиям за всё время — держим последние 300 */
+function pruneMarks(m){
+  const keys = Object.keys(m);
+  if (keys.length <= 300) return m;
+  const at = (k) => (m[k] && (m[k].done || 0) + (m[k].seen || 0)) || 0;
+  keys.sort((a, b) => at(a) - at(b));
+  keys.slice(0, keys.length - 300).forEach(k => delete m[k]);
+  return m;
+}
+function markDone(sid){
+  const m = loadMarks(); m[sid] = Object.assign({}, m[sid], { done: Date.now() }); saveMarks(pruneMarks(m));
+}
+function markSeen(sid){
+  const m = loadMarks(); m[sid] = Object.assign({}, m[sid], { seen: Date.now() }); saveMarks(m);
+}
+async function runStatus(runId){
+  try {
+    const r = await api(`/v1/runs/${encodeURIComponent(runId)}`, { headers: authHeaders() });
+    if (!r.ok) return null;
+    const d = await r.json();
+    return d.status || (d.run && d.run.status) || null;
+  } catch { return null; }
+}
+
+/* iOS убивает SSE при блокировке экрана: дочитываем прогон переподключением, а не «всё, конец» */
+async function streamUntilDone(ctx, runId, textEl, toolsEl, typingEl){
+  let unknown = 0, fails = 0, reloadedAt = 0;
+  /* 150 циклов ≈ 3 мин — для копирования файлов и долгих инструментов мало.
+     Держим до ~25 минут; прогон всё равно закроется по терминальному статусу. */
+  for (let i = 0; i < 1200; i++){
+    /* В фоне запросы бессмысленны (iOS всё равно усыпит страницу) — ждём возврата,
+       но не дольше 30 с, чтобы не зависнуть, если событие не придёт. */
+    await waitVisible(30000);
+    ctx.lastEvent = Date.now();
+    const before = ctx.seq;
+    try { await streamEvents(runId, textEl, toolsEl, typingEl, ctx); } catch {}
+    const st = await runStatus(runId);
+    if (st && RUN_TERMINAL.has(st)) return;
+    /* статус не получен (сеть легла) — прогон не закрываем, пробуем снова */
+    if (!st){ if (++unknown > 200) return; } else unknown = 0;
+    fails = (ctx.seq !== before) ? 0 : fails + 1;
+    /* поток встал, а прогон жив: сервер всё равно пишет в базу — подтягиваем историю,
+       чтобы человек видел прогресс, а не пустой пузырь с вечными точками */
+    if (fails >= 4 && Date.now() - reloadedAt > 15000 && S.sessionId === ctx.sid){
+      reloadedAt = Date.now(); fails = 0;
+      streamToast("Поток прервался — догружаю ответ из истории");
+      loadSession(ctx.sid, { silent: true });
+    }
+    await new Promise(r => setTimeout(r, 1200));
+  }
+}
+
+/* ждём, пока страница снова станет видимой (или таймаут) — вместо долбёжки в фоне */
+function waitVisible(ms){
+  if (document.visibilityState === "visible") return Promise.resolve();
+  return new Promise(res => {
+    let done = false;
+    const fin = () => { if (done) return; done = true; document.removeEventListener("visibilitychange", fin); clearTimeout(t); res(); };
+    const t = setTimeout(fin, ms || 30000);
+    document.addEventListener("visibilitychange", fin);
+  });
+}
+
+/* поток может «повиснуть» без ошибки, когда iOS усыпляет вкладку:
+   если события не приходят 18 секунд — рвём соединение, цикл выше переподключится */
+async function kickRuns(force){
+  const now = Date.now();
+  for (const ctx of S.runs.values()){
+    if (!ctx.runId || ctx.kicking) continue;
+    const idle = now - (ctx.lastEvent || ctx.startedAt || 0);
+    if (!force && idle < 18000) continue;
+    if (!force){
+      /* 18 с тишины — это ещё не обрыв: холодный старт ~50 с, инструмент может думать минуту.
+         Спрашиваем статус: живой прогон не трогаем (до 90 с), мёртвый поток рвём. */
+      ctx.kicking = true;
+      let st = null;
+      try { st = await runStatus(ctx.runId); } finally { ctx.kicking = false; }
+      const alive = !!st && ["running", "queued", "started", "unknown"].includes(st);
+      if (alive && idle < 90000){ ctx.lastEvent = Date.now(); continue; }
+      if (!st && idle < 45000) continue;
+    }
+    if (ctx.abort){ try { ctx.abort.abort(); } catch {} }
+  }
+}
+setInterval(() => kickRuns(false), 8000);
+
+async function attachRun(sid, runId){
+  if (!sid || !runId || S.runs.has(sid) || S.attaching.has(sid)) return;
+  S.attaching.add(sid);
+  let status = null;
+  try {
+    const r = await api(`/v1/runs/${encodeURIComponent(runId)}`, { headers: authHeaders() });
+    if (!r.ok){ S.attaching.delete(sid); clearRun(sid); return; }
+    const d = await r.json();
+    status = d.status || (d.run && d.run.status) || null;
+  } catch { S.attaching.delete(sid); return; }
+  if (!status || RUN_TERMINAL.has(status)){
+    S.attaching.delete(sid); clearRun(sid);
+    /* Прогон закончился, пока приложение было закрыто или в фоне: стрима уже нет,
+       а ответ в базе есть. Без этого человек видел пустоту, пока не потыкает сессии. */
+    if (sid === S.sessionId){
+      /* лента могла остаться пустой (рендер ещё не было или он был от другой сессии) —
+         сбрасываем подпись, чтобы loadSession гарантированно перерисовал историю */
+      histSig[sid] = null; logOwner = null;
+      S.finishedAt.set(sid, Date.now());
+      loadSession(sid, { silent: true });
+    }
+    return;
+  }
+
+  const ctx = { sid, runId, abort: null, tools: [], done: false, whenDone: null, userEl: null, agentEl: null,
+                attached: true, seq: -1, text: "", gen: undefined, startedAt: Date.now(), lastEvent: Date.now() };
+  ctx.toolsEl = toolsEl; ctx.textEl = textEl; ctx.typingEl = typingEl;
+  S.runs.set(sid, ctx);
+  S.attaching.delete(sid);
+  refreshListIfOpen();
+
+  const agentEl = document.createElement("div"); agentEl.className = "msg agent";
+  const toolsEl = document.createElement("div"); toolsEl.className = "tools";
+  const textEl = document.createElement("div");
+  const typingEl = typingNode();
+  agentEl.append(toolsEl, textEl, typingEl);
+  ctx.agentEl = agentEl;
+
+  const live = (sid === S.sessionId);
+  if (live){
+    log.querySelectorAll(".msg.agent.busy, .typing.placeholder").forEach(n => n.remove());
+    log.appendChild(agentEl); scrollBottom(true); setRunning(true);
+    flushCards();
+  }
+
+  try { await streamUntilDone(ctx, runId, textEl, toolsEl, typingEl); } catch {}
+
+  ctx.done = true;
+  dropCards(ctx);
+  S.runs.delete(sid);
+  clearRun(sid);
+  const watching = sid === S.sessionId && !$("drawer").classList.contains("open")
+    && document.visibilityState === "visible" && !ctx.detached;
+  markDone(sid);
+  if (watching) markSeen(sid);
+  clearBusyMark();
+  refreshListIfOpen();
+  if (sid === S.sessionId){
+    setRunning(false);
+    if (ctx.text){ ctx.textBase = Math.min(ctx.textBase || 0, ctx.text.length); paintText(ctx.textEl || textEl, ctxShown(ctx), true); }
+    /* поток мог не отдать ни одного кадра (усыплённая страница, обрыв связи):
+       тогда финальный ответ берём из базы, иначе на экране остаётся пустота */
+    const got = String(ctx.text || "").trim() || (ctx.textEl && ctx.textEl.textContent.trim());
+    if (!got){ S.finishedAt.set(sid, Date.now()); await loadSession(sid, { silent: true }); return; }
+    /* ленту после финиша не перерисовываем: финальный текст и чипы уже на экране,
+       а полная перерисовка давала моргание и прыжок. История перечитается при
+       следующем открытии сессии или по busy→idle через FINISH_GRACE_MS. */
+    S.finishedAt.set(sid, Date.now());
+  }
+  else if (ctx.whenDone) ctx.whenDone();
+}
+
+async function restoreRuns(){
+  const all = savedRuns();
+  const now = Date.now();
+  for (const [sid, info] of Object.entries(all)){
+    if (!info || !info.runId || now - (info.t || 0) > 2 * 3600 * 1000) clearRun(sid);
+    else attachRun(sid, info.runId);
+  }
+}
+
+/* ---------- что сейчас работает на других устройствах ----------
+   run_id живёт в localStorage только того устройства, где нажали «отправить»,
+   поэтому второе устройство само прогон не находит. Реестр — в serve.py:
+   GET /live отдаёт живые прогоны (клиент кладёт их туда после старта) и
+   аренды ходов из state.db, поэтому видны и ходы из Telegram, где run_id нет. */
+const LIVE_POLL_MS = 1500;
+const FINISH_GRACE_MS = 8000;
+/* сколько не верим серверной «занятости» после своего финиша (аренда снимается с задержкой) */
+const BUSY_SUPPRESS_MS = 120000;
+const LIST_POLL_MS = 4000;   /* /sessions отдаётся из кеша serve.py — можно чаще */
+let liveOff = false;
+let liveBusyEl = null;
+
+/* статика на телефоне может «подвиснуть» — не копим запросы в очередь */
+function liveTimeout(ms){
+  try { return (typeof AbortSignal !== "undefined" && AbortSignal.timeout) ? AbortSignal.timeout(ms) : undefined; }
+  catch { return undefined; }
+}
+
+/* копия в общий реестр: переживает закрытие/сон устройства, по ней подключается любое другое */
+async function claimRun(sid, runId){
+  if (!sid || !runId) return;
+  try {
+    await fetch(location.origin + "/live/claim", {
+      method: "POST", cache: "no-store", signal: liveTimeout(2500),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ run_id: runId, session_id: sid })
+    });
+  } catch {}
+}
+
+/* Точки «работает» всегда внутри пузыря. Отдельный пузырь с одними точками владелец
+   справедливо считает чужим на экране: он выглядит как пустое сообщение. */
+function dotsEl(){
+  const d = document.createElement("div");
+  d.className = "typing";
+  d.innerHTML = "<i></i><i></i><i></i>";
+  return d;
+}
+function bubbleDots(){
+  const wrap = document.createElement("div");
+  wrap.className = "msg agent";
+  wrap.appendChild(dotsEl());
+  return wrap;
+}
+function clearBusyMark(){
+  if (liveBusyEl){ if (liveBusyEl.parentNode) liveBusyEl.remove(); }
+  liveBusyEl = null;
+}
+
+/* «печатает…» в открытом чате, когда ход идёт не у нас (другое устройство, Telegram) */
+function syncBusyMark(prev){
+  const sid = S.sessionId;
+  if (liveBusyEl && !liveBusyEl.isConnected){ liveBusyEl = null; }
+  /* только со второго опроса подряд: свой только что законченный прогон не должен мигать */
+  /* не показываем сразу после своего прогона: аренда хода на сервере живёт ещё несколько
+     секунд, и точки выскакивали уже после готового ответа */
+  const justDone = Date.now() - (S.finishedAt.get(sid) || 0) < BUSY_SUPPRESS_MS;
+  const hasCtx = !!sid && S.runs.has(sid);
+  /* у своего прогона индикатор живёт в его пузыре — внешний убираем */
+  if (hasCtx && liveBusyEl){ clearBusyMark(); return; }
+  const want = !!sid && S.busy.has(sid) && prev.has(sid) && !hasCtx && !liveBusyEl && !justDone;
+  if (!want) return;
+  /* чужой ход (телеграм/крон): точки в последнем ответе, если это он и есть, иначе в своём
+     пузыре — но никогда не отдельным пузырём из одних точек */
+  const agents = log.querySelectorAll(".msg.agent");
+  const lastAgent = agents[agents.length - 1];
+  const lastChild = log.lastElementChild;
+  if (lastAgent && lastChild === lastAgent){
+    liveBusyEl = dotsEl();
+    liveBusyEl.classList.add("placeholder");
+    lastAgent.appendChild(liveBusyEl);
+  } else {
+    liveBusyEl = bubbleDots();
+    liveBusyEl.classList.add("placeholder", "busy");   /* busy — чтобы подхват прогона это убрал */
+    log.appendChild(liveBusyEl);
+  }
+  scrollBottom();
+}
+
+async function syncLive(){
+  if (liveOff || !S.key || document.visibilityState !== "visible") return;
+  let d;
+  try {
+    const r = await fetch(location.origin + "/live", { cache: "no-store", signal: liveTimeout(2500) });
+    /* открыли не через serve.py (другой порт/хост) — фичи нет, зря не дёргаем */
+    if (r.status === 404 || r.status === 403){ liveOff = true; return; }
+    if (!r.ok) return;
+    d = await r.json();
+  } catch { return; }
+
+  const runs = Array.isArray(d && d.runs) ? d.runs : [];
+  const busy = new Set((Array.isArray(d && d.busy) ? d.busy : [])
+    .map(b => String((b && b.session_id) || "")).filter(Boolean));
+  /* аренда хода на сервере снимается с задержкой до полуминуты: после своего прогона
+     не считаем сессию занятой, иначе на готовом ответе висят точки и жёлтая точка в списке */
+  for (const id of [...busy]){
+    if (Date.now() - (S.finishedAt.get(id) || 0) < BUSY_SUPPRESS_MS) busy.delete(id);
+  }
+  const prev = S.busyPrev || new Set();
+  let changed = busy.size !== prev.size;
+  if (!changed) for (const id of busy){ if (!prev.has(id)){ changed = true; break; } }
+  S.busy = busy;
+
+  /* чужой прогон подхватываем тем же attachRun, что и после блокировки экрана */
+  for (const it of runs){
+    const sid = String((it && it.session_id) || "");
+    const rid = String((it && it.run_id) || "");
+    if (sid && rid && !S.runs.has(sid) && !S.attaching.has(sid)) attachRun(sid, rid);
+  }
+
+  /* ход закончился, а мы его не стримили — в базе уже новый текст, перечитываем */
+  const cur = S.sessionId;
+  if (cur && prev.has(cur) && !busy.has(cur) && !S.runs.has(cur)){
+    clearBusyMark();
+    /* не перерисовываем, если человек пишет или приложил фото:
+       loadSession сбросил бы вложение и позицию в ленте */
+    /* свой прогон только что закончился — его текст и чипы уже на экране,
+       полная перерисовка даёт моргание. Ждём FINISH_GRACE_MS и не трогаем. */
+    const fresh = Date.now() - (S.finishedAt.get(cur) || 0) < FINISH_GRACE_MS;
+    if (!pending && !getText() && !fresh) loadSession(cur, { silent: true });
+  }
+  S.busyPrev = busy;
+  syncBusyMark(prev);
+  updateSendButton();
+  if (listShown()){
+    /* точки перекрашиваем на каждом опросе (дешёво), тяжёлый список — реже:
+       /api/sessions?limit=120 стоит ~1,2 с на сервере (замер), каждые 10 с — постоянная нагрузка */
+    refreshDots();
+    if (changed || Date.now() - (S.listAt || 0) > LIST_POLL_MS) loadSessionList();
+  } else if (changed) {
+    refreshDots();
+  }
+}
+setInterval(syncLive, LIVE_POLL_MS);
+
+/* Виден ли список: на телефоне — открытая шторка, на десктопе — постоянная колонка.
+   Раньше проверяли только класс .open, и на компе список не обновлялся никогда. */
+function listShown(){
+  const d = $("drawer");
+  if (d && d.classList.contains("open")) return true;
+  return !!(window.matchMedia && window.matchMedia("(min-width: 900px)").matches);
+}
+function refreshListIfOpen(){
+  if (listShown()) loadSessionList();
+}
+function dotClass(sid, marks){
+  if (S.runs.has(sid) || S.busy.has(sid)) return "dot run";
+  const m = (marks || loadMarks())[sid];
+  if (m && m.done && (!m.seen || m.seen < m.done)) return "dot done";
+  return "dot";
+}
+/* перерисовать только точки: список при этом не трогаем, прокрутка и тапы не страдают */
+/* только что написали в сессию — поднимаем её строку наверх сразу, не ждём ответа сервера */
+function bumpSessionRow(sid){
+  const box = $("sessions");
+  if (!box || !sid) return;
+  const row = box.querySelector('.srow[data-sid="' + (window.CSS && CSS.escape ? CSS.escape(sid) : sid) + '"]');
+  if (!row || box.firstElementChild === row) return;
+  box.insertBefore(row, box.firstElementChild);
+  refreshDots();
+}
+function refreshDots(){
+  const marks = loadMarks();   /* было: 60 JSON.parse на каждый опрос /live */
+  document.querySelectorAll("#sessions .srow").forEach(r => {
+    const dot = r.querySelector(".dot");
+    if (!dot || !r.dataset.sid) return;
+    const cls = dotClass(r.dataset.sid, marks);
+    if (dot.className !== cls) dot.className = cls;
+  });
+}
+
+/* ---------- активные прогоны: переживают блокировку экрана и перезагрузку ---------- */
+const RUNS_KEY = "hl_runs";
+function savedRuns(){ try { return JSON.parse(localStorage.getItem(RUNS_KEY) || "{}"); } catch { return {}; } }
+function saveRun(sid, runId){
+  const all = savedRuns(); all[sid] = { runId, t: Date.now() };
+  try { localStorage.setItem(RUNS_KEY, JSON.stringify(all)); } catch {}
+}
+function clearRun(sid){
+  const all = savedRuns(); delete all[sid];
+  try { localStorage.setItem(RUNS_KEY, JSON.stringify(all)); } catch {}
+}
+
+/* ---------- чипы вызовов инструментов ---------- */
+function chipHtml(t){
+  const bad = t.ok === false;
+  return `<div class="chip"><span>⚙</span><b>${escapeHtml(t.name || "tool")}</b>` +
+    `<span class="pv">${escapeHtml(t.pv || "")}</span>` +
+    `<span class="${bad ? "err" : "tick"}">${bad ? "✗" : "✓"}</span></div>`;
+}
+function setTitle(t){ $("h-title").textContent = t || "Hermes"; }
+/* имя сессии приходит от авто-названия уже после первого ответа — подтягиваем */
+async function refreshTitle(){
+  if (!S.sessionId) return;
+  try {
+    const r = await api(`/api/sessions/${encodeURIComponent(S.sessionId)}`, { headers: authHeaders() });
+    if (!r.ok) return;
+    const d = await r.json(); const s = d.session || d;
+    if (s && s.title) setTitle(s.title);
+  } catch {}
+}
+
+let newBusy = false;
+async function newSession(){
+  if (newBusy) return;          /* двойной тап плодил пустые сессии */
+  newBusy = true;
+  try {
+    /* без title: имя сессии генерирует сам Hermes по первому сообщению (как в телеграме) */
+    const r = await api("/api/sessions", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: "{}" });
+    if (!r.ok){ toast("Не удалось создать сессию: HTTP " + r.status); return; }
+    const data = await r.json();
+    const s = data.session || data;
+    S.sessionId = s.id; localStorage.setItem(LS.sess, S.sessionId);
+    markCurrent();
+    setTitle(s.title || "Новый чат");
+    log.innerHTML = "";
+  } catch (e){ toast("Не удалось создать сессию: " + e.message); }
+  finally { newBusy = false; }
+}
+
+/* Одна загрузка сессии за раз: два одновременных loadSession (syncLive busy→idle,
+   whenDone после прогона, возврат из фона) гоняли renderHistory и заново прикрепляли
+   пузырь пользователя — в чате появлялся дубль и ломался порядок. */
+const loadPending = new Map();
+const loadAgain = new Set();
+
+/* окно истории: сколько сообщений держим в ленте и сколько добираем кнопкой */
+const HIST_PAGE = 60;
+let histMsgs = [];       /* загруженные сообщения текущей сессии, по возрастанию */
+let histMore = false;    /* выше есть ещё страницы */
+let histSid = "";        /* для какой сессии накоплено */
+let histBusy = false;
+let renderAnchor = 0;    /* px от низа ленты до верха окна — не прыгать при подгрузке */
+
+function sigOf(msgs){
+  const f = msgs[0] || {}, l = msgs[msgs.length - 1] || {};
+  return msgs.length + ":" + (f.id != null ? f.id : "") + ":" + (l.id != null ? l.id : "") + ":" + (l.role || "");
+}
+/* новые сообщения приходят сверху стека — склеиваем по id, страница важнее старой копии */
+function mergeMsgs(oldList, page){
+  const byId = new Map();
+  const key = (m) => (m.id != null ? "id:" + m.id : "ts:" + m.timestamp + ":" + m.role);
+  for (const m of oldList) byId.set(key(m), m);
+  for (const m of page) byId.set(key(m), m);
+  return [...byId.values()].sort((a, b) => {
+    if (typeof a.id === "number" && typeof b.id === "number") return a.id - b.id;
+    return (a.timestamp || 0) - (b.timestamp || 0);
+  });
+}
+/* подпись загруженной истории по сессиям: не перерисовывать ленту, если не изменилось */
+const histSig = {};
+function loadSession(id, opts){
+  if (!id) return Promise.resolve();
+  if (loadPending.has(id)){
+    loadAgain.add(id);
+    return loadPending.get(id);
+  }
+  const p = loadSessionNow(id, opts || {}).catch(() => {}).finally(() => {
+    loadPending.delete(id);
+    if (loadAgain.delete(id)) loadSession(id);
+  });
+  loadPending.set(id, p);
+  return p;
+}
+
+async function loadSessionNow(id, opts){
+  /* silent: обновление в фоне (ход закончился в другом клиенте) — без блюра и без
+     полной перерисовки, если история не изменилась */
+  const silent = !!(opts && opts.silent);
+  /* уходя из сессии, отцепляем её пузыри: прогон продолжается в фоне */
+  const prev = S.runs.get(S.sessionId);
+  if (prev && S.sessionId !== id){
+    prev.detached = true;
+    if (prev.userEl) prev.userEl.remove();
+    if (prev.agentEl) prev.agentEl.remove();
+  }
+  const same = S.runs.get(id);
+  if (same && !same.done){ same.detached = true; }
+  S.sessionId = id; localStorage.setItem(LS.sess, id);
+  /* вложение не трогаем при фоновом обновлении: иначе приложенное фото исчезает,
+     когда в это время заканчивается чужой прогон */
+  if (!silent) clearAttach();
+  markCurrent();
+  clearBusyMark();
+  /* Осознанное переключение: старый чат убираем сразу, чтобы он не висел, пока грузится новый.
+     Фоновые обновления (silent) ленту не трогают вообще. */
+  if (!silent){
+    log.replaceChildren();
+    logOwner = null;
+  }
+  /* Переключение: если история не пришла за 150 мс — тонкая полоска сверху.
+     Ленту не сметаем (иначе мигает пустотой), полоска живёт поверх содержимого.
+     Фоновые обновления (silent) не показывают ничего вообще. */
+  let finished = false, barEl = null;
+  const spinT = silent ? null : setTimeout(() => {
+    if (finished || S.sessionId !== id) return;
+    barEl = document.createElement("div");
+    barEl.className = "pbar";
+    log.prepend(barEl);
+  }, 150);
+  const dropBar = () => { if (barEl){ barEl.remove(); barEl = null; } };
+  /* заголовок и история — параллельно: раньше это были два запроса подряд по ~0,7 с */
+  const pageSize = Math.min(500, (!silent && histSid !== id) ? HIST_PAGE : Math.max(HIST_PAGE, histMsgs.length));
+  try {
+    const [meta, r] = await Promise.all([
+      api(`/api/sessions/${encodeURIComponent(id)}`, { headers: authHeaders() }).catch(() => null),
+      api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${pageSize}&order=latest`, { headers: authHeaders() }).catch(() => null)
+    ]);
+    if (meta && meta.ok){
+      try { const d = await meta.json(); const s = d.session || d; if (s) setTitle(s.title || "Новый чат"); } catch {}
+    }
+    if (!r){
+      finished = true; clearTimeout(spinT); dropBar();
+      toast("История не загрузилась: нет связи");
+      if (!silent){ log.innerHTML = ""; logOwner = null; }
+    } else if (!r.ok){
+      finished = true; clearTimeout(spinT); dropBar();
+      toast("История: HTTP " + r.status);
+      if (!silent){ log.innerHTML = ""; logOwner = null; }
+    } else {
+      const data = await r.json();
+      const page = data.data || [];
+      markSeen(id);   /* история реально пришла — только теперь «прочитано» */
+      histMsgs = (!silent || histSid !== id) ? page : mergeMsgs(histMsgs, page);
+      histSid = id;
+      histMore = page.length > 0 && page.length >= pageSize;
+      const sig = sigOf(histMsgs);
+      const known = histSig[id];
+      finished = true; clearTimeout(spinT); dropBar();
+      /* история та же И лента уже показывает эту сессию — только тогда не трогаем */
+      if (known !== sig || logOwner !== id){
+        histSig[id] = sig;
+        renderHistory(histMsgs, !silent && !booting, histMore);
+      }
+    }
+  } catch (e){
+    finished = true; clearTimeout(spinT); dropBar();
+    toast("История не загрузилась: " + e.message);
+    /* фоновое обновление не должно стирать открытый чат */
+    if (!silent){ log.innerHTML = ""; logOwner = null; }
+  }
+
+  if (!S.runs.has(id)){
+    const info = savedRuns()[id];
+    if (info && info.runId) attachRun(id, info.runId);
+  }
+  const ctx = S.runs.get(id);
+  if (ctx && !ctx.done){
+    ctx.detached = false;
+    /* прогон стримился, пока сессия была не на экране: возвращаем в ленту то, что уже накопилось
+       (карточки инструментов, текст), иначе человек видит только «печатает…» без прогресса */
+    if (ctx.agentEl && !ctx.agentEl.isConnected){
+      const norm = (t) => String(t || "").replace(/\s+/g, " ").trim();
+      /* пузырь пользователя мог уже попасть в историю: второй раз не добавляем */
+      const userText = ctx.userEl ? norm(ctx.userEl.textContent) : "";
+      const shown = userText && [...log.querySelectorAll(".msg.user")].some((e) => norm(e.textContent) === userText);
+      /* История — по сообщению на шаг хода, живой пузырь — один на прогон. Сообщения
+         текущего прогона renderHistory выкидывает, поэтому достаточно вернуть пузырь
+         в ленту: дубля не будет, чужие шаги не перемешаются. */
+      if (ctx.userEl && !shown) log.appendChild(ctx.userEl);
+      log.appendChild(ctx.agentEl);
+    }
+    if (!ctx.agentEl){
+      /* у подхваченного прогона ещё нет пузыря — создаём нормальный, чтобы стрим
+         писал в него, а не в точки, висящие в ленте */
+      const wrap = document.createElement("div"); wrap.className = "msg agent";
+      const tEl = document.createElement("div"); tEl.className = "tools";
+      const xEl = document.createElement("div");
+      const typ = dotsEl();
+      wrap.append(tEl, xEl, typ);
+      log.appendChild(wrap);
+      ctx.agentEl = wrap; ctx.toolsEl = tEl; ctx.textEl = xEl; ctx.typingEl = typ;
+    }
+    log.scrollTop = log.scrollHeight;
+    ctx.whenDone = () => { if (S.sessionId === id) loadSession(id, { silent: true }); };
+    setRunning(true);
+  } else {
+    setRunning(false);
+  }
+  updateSendButton();
+  flushCards();
+  pinBottom();
+}
+
+/* «Показать раньше»: предыдущая страница с конца, вставка сверху без скачка */
+async function loadOlder(){
+  const sid = S.sessionId;
+  if (!sid || !histMore || histBusy) return;
+  histBusy = true;
+  const offset = histMsgs.length;
+  try {
+    const r = await api(`/api/sessions/${encodeURIComponent(sid)}/messages?limit=${HIST_PAGE}&offset=${offset}&order=latest`,
+      { headers: authHeaders() });
+    if (!r.ok){ toast("Раньше: HTTP " + r.status); return; }
+    const d = await r.json();
+    const page = d.data || [];
+    const seen = new Set(histMsgs.map(m => (m.id != null ? "id:" + m.id : "ts:" + m.timestamp + ":" + m.role)));
+    const older = page.filter(m => !seen.has(m.id != null ? "id:" + m.id : "ts:" + m.timestamp + ":" + m.role));
+    if (!older.length){
+      histMore = false;
+      const b = log.querySelector(".more");
+      if (b) b.remove();
+      return;
+    }
+    histMsgs = older.concat(histMsgs);
+    histMore = page.length >= HIST_PAGE;
+    histSig[sid] = sigOf(histMsgs);
+    renderAnchor = Math.max(0, log.scrollHeight - log.scrollTop);   /* держим позицию чтения */
+    renderHistory(histMsgs, false, histMore);
+  } catch (e){
+    toast("Раньше не загрузилось: " + e.message);
+  } finally {
+    histBusy = false;
+    renderAnchor = 0;
+  }
+}
+
+async function deleteCurrent(){
+  if (!S.sessionId) return;
+  if (!confirm("Удалить чат «" + $("h-title").textContent + "»? Действие необратимо.")) return;
+  try {
+    const r = await api(`/api/sessions/${encodeURIComponent(S.sessionId)}`, { method: "DELETE", headers: authHeaders() });
+    if (!r.ok && r.status !== 404){ toast("Удаление: HTTP " + r.status); return; }
+    S.sessionId = ""; localStorage.removeItem(LS.sess); log.innerHTML = "";
+    /* переключаемся на самый свежий чат; новый создаём только если других нет */
+    let next = null;
+    try {
+      const lr = await api("/api/sessions?limit=60", { headers: authHeaders() });
+      if (lr.ok){
+        next = (await lr.json()).data.find(x => !HIDDEN_SOURCES.has(String(x.source || "").toLowerCase()));
+      }
+    } catch {}
+    if (next) await loadSession(next.id); else await newSession();
+    toast("Чат удалён", 1600);
+  } catch (e){ toast("Удаление не удалось: " + e.message); }
+}
+
+/* ---------- меню сессий ---------- */
+function openDrawer(){
+  $("drawer").classList.add("open");
+  loadSessionList();
+}
+function closeDrawer(){
+  $("drawer").classList.remove("open");
+}
+
+const HIDDEN_SOURCES = new Set(["cron", "subagent", "webhook", "msgraph_webhook", "kanban", "relay", "scheduler"]);
+/* Кеш списка больше не в localStorage: его держит наша статика (GET /sessions) —
+   сервер сам обновляет /api/sessions в фоне и отдаёт готовый JSON за миллисекунды.
+   Один источник правды, поэтому список не расходится между устройствами. */
+let lastRows = null;
+/* только что отправленное сообщение: серверный last_user_at обновляется раз в 30 с,
+   иначе строка на мгновение падала бы вниз при перерисовке списка */
+const localUserTs = new Map();
+/* старый кеш в localStorage больше не пишем: он остался с прошлых версий и нужен
+   только как последняя соломинка, если и сервер, и API молчат */
+function legacySessions(){
+  try { const v = JSON.parse(localStorage.getItem("hl_sessions") || "null"); return Array.isArray(v) ? v : null; }
+  catch { return null; }
+}
+function cachedRows(){ return (lastRows && lastRows.length) ? lastRows : (legacySessions() || []); }
+
+async function fetchSessions(){
+  try {
+    const r = await fetch("sessions", { cache: "no-store" });
+    if (r.ok){
+      const d = await r.json();
+      if (d && Array.isArray(d.data)) return { ok: true, data: d };
+    } else if (r.status !== 404 && r.status !== 403){
+      return { ok: false, status: r.status };
+    }
+  } catch {}
+  /* открыли не через serve.py (или его кеш пуст) — идём в API напрямую */
+  try {
+    const r = await api("/api/sessions?limit=120", { headers: authHeaders() });
+    if (!r.ok) return { ok: false, status: r.status };
+    return { ok: true, data: await r.json() };
+  } catch (e){ return { ok: false, error: e.message }; }
+}
+
+/* активная сессия в списке: подсветку двигаем при каждом переключении, а не только при перерисовке */
+function markCurrent(){
+  document.querySelectorAll("#sessions .srow").forEach(r => {
+    r.classList.toggle("cur", !!r.dataset.sid && r.dataset.sid === S.sessionId);
+  });
+}
+
+function renderSessions(rows){
+  const box = $("sessions");
+  const keep = box.scrollTop;
+  box.innerHTML = "";
+  $("dfoot-info").textContent = rows.length + " шт. · " + BUILD;
+  if (!rows.length){ box.innerHTML = `<div class="srow"><div class="meta"><div class="d">пока пусто</div></div></div>`; return; }
+  const marks = loadMarks();
+  for (const s of rows){
+    const row = document.createElement("div");
+    row.className = "srow" + (s.id === S.sessionId ? " cur" : "");
+    row.dataset.sid = s.id;
+    const when = s.last_active || s.started_at;
+    const d = when ? new Date(when * 1000).toLocaleString("ru-RU",
+      { day:"2-digit", month:"short", hour:"2-digit", minute:"2-digit" }) : "";
+    row.innerHTML = `<div class="meta"><div class="t">${escapeHtml(s.title || "Новый чат")}</div>
+      <div class="d">${escapeHtml(d)} · ${s.message_count || 0} сообщ.</div></div>
+      <span class="${dotClass(s.id, marks)}"></span>`;
+    row.querySelector(".meta").addEventListener("click", async () => {
+      closeDrawer(); await loadSession(s.id);
+    });
+    box.appendChild(row);
+  }
+  markCurrent();
+  box.scrollTop = keep;
+}
+
+/* список: один лёгкий запрос к своей статике, тяжёлую ручку API она дёргает сама */
+let listBusy = false;
+async function loadSessionList(){
+  /* запрос уже в работе — второй не нужен: два ответа подряд дают мигание списка */
+  if (listBusy) return;
+  if (!S.listAt && !lastRows){
+    $("sessions").innerHTML = `<div class="srow"><div class="meta"><div class="d">загрузка…</div></div></div>`;
+  }
+  listBusy = true;
+  try {
+    const res = await fetchSessions();
+    if (!res.ok){
+      S.listAt = Date.now();
+      const why = res.status ? "HTTP " + res.status : (res.error || "нет связи");
+      if (!lastRows) $("sessions").innerHTML = `<div class="srow"><div class="meta"><div class="d">${escapeHtml(why)}</div></div></div>`;
+      else $("dfoot-info").textContent = lastRows.length + " шт. · не обновилось (" + why + ")";
+      return;
+    }
+    /* кроны и субагенты отсекаем на клиенте: на сервере фильтра по источнику нет */
+    const rows = (res.data.data || [])
+      .filter(s => !HIDDEN_SOURCES.has(String(s.source || "").toLowerCase()))
+      /* брошенные пустые «новые чаты» в список не показываем (кроме текущего) */
+      .filter(s => (s.message_count || 0) > 0 || s.id === S.sessionId)
+      /* Сортировка по МОЕМУ последнему сообщению, а не по активности: пока агент
+         работает в нескольких сессиях, last_active скачет и строки прыгают.
+         last_user_at считает serve.py из state.db. */
+      .sort((a, b) => ((Math.max(b.last_user_at || 0, localUserTs.get(b.id) || 0))
+        - (Math.max(a.last_user_at || 0, localUserTs.get(a.id) || 0)))
+        || ((b.last_active || b.started_at || 0) - (a.last_active || a.started_at || 0)))
+      .slice(0, 60);
+    lastRows = rows;
+    for (const [id, ts] of localUserTs){
+      const row = rows.find(r => r.id === id);
+      if (!row || (row.last_user_at || 0) >= ts) localUserTs.delete(id);
+    }
+    S.listAt = Date.now();
+    /* содержимое не изменилось — не перерисовываем: точка и подсветка обновляются отдельно */
+    const sig = rows.map(x => [x.id, x.message_count || 0, x.last_active || x.started_at || 0, x.title || ""].join(":")).join("|");
+    if (sig !== S.listSig || !$("sessions").children.length){
+      S.listSig = sig;
+      renderSessions(rows);
+    } else {
+      markCurrent();
+      refreshDots();
+    }
+  } catch (e){
+    S.listAt = Date.now();
+    if (!lastRows) $("sessions").innerHTML = `<div class="srow"><div class="meta"><div class="d">${escapeHtml(e.message)}</div></div></div>`;
+    else $("dfoot-info").textContent = lastRows.length + " шт. · нет связи: " + e.message;
+  } finally {
+    listBusy = false;
+  }
+}
+
+
+/* ---------- UI ---------- */
+function getText(){ return (input.innerText || "").replace(/\u00a0/g, " ").trim(); }
+
+/* ---------- картинка к сообщению ---------- */
+let pending = null;               /* data:image/jpeg;base64,... — уменьшенная копия */
+
+function showAttach(){
+  const box = $("attach-preview");
+  updateSendButton();
+  if (!pending){ box.hidden = true; $("attach-img").removeAttribute("src"); return; }
+  $("attach-img").src = pending;
+  box.hidden = false;
+}
+function clearAttach(){ pending = null; showAttach(); }
+
+/* телефон отдаёт 3–5 МБ; для модели это лишнее — сжимаем до 1568 px по длинной стороне */
+async function scaleImage(file){
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((res, rej) => {
+      const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url;
+    });
+    const MAX = 1568;
+    const k = Math.min(1, MAX / Math.max(img.width || 1, img.height || 1));
+    const w = Math.max(1, Math.round((img.width || 1) * k));
+    const h = Math.max(1, Math.round((img.height || 1) * k));
+    const cv = document.createElement("canvas"); cv.width = w; cv.height = h;
+    cv.getContext("2d").drawImage(img, 0, 0, w, h);
+    return cv.toDataURL("image/jpeg", 0.86);
+  } finally { URL.revokeObjectURL(url); }
+}
+
+async function attachFile(file){
+  if (!file) return;
+  if (!/^image\//.test(file.type || "")){ toast("Можно приложить только картинку"); return; }
+  if (file.size > 25 * 1024 * 1024){ toast("Картинка больше 25 МБ"); return; }
+  try { pending = await scaleImage(file); showAttach(); }
+  catch { toast("Не удалось прочитать картинку"); }
+}
+function clearInput(){ input.innerHTML = ""; autoGrow(); }
+function autoGrow(){ input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 132) + "px"; }
+input.addEventListener("input", () => {
+  /* contenteditable после стирания оставляет <br>, и :empty перестаёт работать:
+     плейсхолдер пропадал навсегда */
+  if (input.textContent === "" && input.innerHTML) input.innerHTML = "";
+  autoGrow();
+  updateSendButton();
+});
+input.addEventListener("focus", () => {
+  /* клавиатура отнимает высоту — если читаю конец, остаюсь на нём, иначе не трогаю */
+  setTimeout(follow, 350);
+});
+/* На компьютере Enter отправляет (Shift+Enter — перенос строки), на телефоне
+   Enter по-прежнему переносит строку: там отправка только кнопкой.
+   Признак «компьютер»: нет сенсорного экрана (maxTouchPoints == 0) либо есть
+   мышь/трекпад (pointer: fine). У iPhone/iPad сенсор есть всегда — остаётся как было. */
+const DESKTOP = (navigator.maxTouchPoints || 0) === 0
+  || !!(window.matchMedia && window.matchMedia("(pointer: fine)").matches);
+input.addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" || e.isComposing) return;
+  const submit = (e.metaKey || e.ctrlKey) || (DESKTOP && !e.shiftKey);
+  if (submit){ e.preventDefault(); send(); }
+});
+input.addEventListener("paste", (e) => {
+  const cd = e.clipboardData || window.clipboardData;
+  const item = cd && cd.items ? Array.from(cd.items).find(it => it.type && it.type.startsWith("image/")) : null;
+  if (item){ e.preventDefault(); attachFile(item.getAsFile()); return; }
+  e.preventDefault();
+  const text = (cd ? cd.getData("text") : "") || "";
+  document.execCommand("insertText", false, text);
+});
+
+/* кнопка «плюс», выбор файла и перетаскивание на поле */
+$("btn-attach").addEventListener("click", () => $("file").click());
+$("file").addEventListener("change", async (e) => {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = "";
+  await attachFile(f);
+});
+$("attach-clear").addEventListener("click", clearAttach);
+$("composer").addEventListener("dragover", (e) => { e.preventDefault(); });
+$("composer").addEventListener("drop", async (e) => {
+  e.preventDefault();
+  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (f) await attachFile(f);
+});
+/* тап по переписке убирает клавиатуру: панель с кнопками над ней мы отключили */
+log.addEventListener("click", () => { if (document.activeElement === input) input.blur(); });
+
+
+
+sendBtn.addEventListener("click", () => {
+  const live = S.runs.has(S.sessionId);
+  if (live && !getText() && !pending){ stopRun(); return; }
+  send();      /* при живом прогоне send() сам уйдёт в /steer */
+});
+$("btn-del").addEventListener("click", deleteCurrent);
+$("btn-menu").addEventListener("click", openDrawer);
+$("btn-new").addEventListener("click", async () => { closeDrawer(); await newSession(); });
+$("btn-new2").addEventListener("click", async () => { closeDrawer(); await newSession(); });
+$("btn-close-drawer").addEventListener("click", closeDrawer);
+
+/* ---------- свайпы: слева-к центру открывает список, влево по списку закрывает ---------- */
+(() => {
+  const EDGE = 28;      /* откуда считается «край экрана» */
+  const FAR = 60;       /* сколько надо протащить */
+  let startX = 0, startY = 0, tracking = false, fromEdge = false;
+  const desktop = () => !!(window.matchMedia && window.matchMedia("(min-width: 900px)").matches);
+  const isOpen = () => $("drawer").classList.contains("open");
+  const touch = (e) => (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]) || null;
+
+  addEventListener("touchstart", (e) => {
+    if (desktop() || e.touches.length !== 1) return;
+    const t = touch(e); if (!t) return;
+    tracking = true;
+    startX = t.clientX; startY = t.clientY;
+    fromEdge = startX <= EDGE;
+  }, { passive: true });
+
+  addEventListener("touchend", (e) => {
+    if (!tracking) return;
+    tracking = false;
+    if (desktop()) return;
+    const t = touch(e); if (!t) return;
+    const dx = t.clientX - startX, dy = t.clientY - startY;
+    if (Math.abs(dy) > Math.abs(dx)) return;            /* вертикальная прокрутка — не наше */
+    if (Math.abs(dx) < FAR) return;
+    if (!isOpen() && fromEdge && dx > 0){ openDrawer(); return; }
+    if (isOpen() && dx < 0){ closeDrawer(); }
+  }, { passive: true });
+
+  addEventListener("touchcancel", () => { tracking = false; }, { passive: true });
+})();
+
+/* ---------- старт ---------- */
+const SETUP_HTML = `
+  <h1>Подключение</h1>
+  <p>Адрес и ключ api_server. Хранятся только в этом браузере.</p>
+  <input id="srv" placeholder="http://192.168.31.206:8642" inputmode="url" autocapitalize="off" autocomplete="off">
+  <input id="key" placeholder="API-ключ" autocomplete="off" autocapitalize="off">
+  <button class="act primary" id="btn-connect">Подключиться</button>
+  <div class="hint">Ключ — <b>API_SERVER_KEY</b> из <b>~/.hermes/.env</b> на сервере, порт 8642.</div>`;
+
+function showSetup(canCancel){
+  const box = $("setup");
+  box.innerHTML = SETUP_HTML + (canCancel ? `<button class="act setup-cancel" id="btn-cancel-setup">Отмена</button>` : "");
+  box.hidden = false;
+  $("composer").hidden = true;
+  if (canCancel) $("btn-cancel-setup").addEventListener("click", () => {
+    box.hidden = true; box.replaceChildren(); $("composer").hidden = false;
+  });
+  $("srv").value = S.srv || "";
+  $("key").value = S.key || "";
+  $("btn-connect").addEventListener("click", () => {
+    S.srv = $("srv").value.trim(); S.key = $("key").value.trim();
+    if (!S.srv || !S.key){ toast("Нужны и адрес, и ключ"); return; }
+    localStorage.setItem(LS.srv, S.srv); localStorage.setItem(LS.key, S.key);
+    location.reload();
+  });
+}
+
+async function lastActiveSession(){
+  /* Три попытки: один медленный/сорванный запрос на старте раньше приводил к тому, что
+     клиент молча создавал новый пустой чат вместо последней сессии. */
+  for (let attempt = 0; attempt < 3; attempt++){
+    try {
+      const r = await api("/api/sessions?limit=30", { headers: authHeaders() });
+      if (r.ok){
+        const d = await r.json();
+        const rows = (d.data || []).filter(s => !HIDDEN_SOURCES.has(String(s.source || "").toLowerCase()));
+        /* пустые (0 сообщений) — в последнюю очередь: это брошенные «новые чаты» */
+        const full = rows.filter(s => (s.message_count || 0) > 0);
+        const pool = full.length ? full : rows;
+        const web = pool.find(s => String(s.source || "").toLowerCase() === "api_server");
+        if (web || pool[0]) return web || pool[0];
+      }
+    } catch {}
+    await new Promise(res => setTimeout(res, 500));
+  }
+  /* сервер не ответил — открываем последнюю из кеша, но новый чат НЕ создаём */
+  const cached = cachedRows().filter(s => (s.message_count || 0) > 0);
+  const webc = cached.find(s => String(s.source || "").toLowerCase() === "api_server");
+  return webc || cached[0] || null;
+}
+
+async function autoLogin(){
+  try {
+    const r = await fetch("session.json", { cache: "no-store" });
+    if (!r.ok) return false;
+    const d = await r.json();
+    if (!d || !d.key) return false;
+    S.key = d.key;
+    S.srv = `${location.protocol}//${location.hostname}:${d.port || 8642}`;
+    localStorage.setItem(LS.key, S.key);
+    localStorage.setItem(LS.srv, S.srv);
+    return true;
+  } catch { return false; }
+}
+
+/* Проверка связи и ключа. /health пускает без авторизации, поэтому неверный ключ
+   проходил её и дальше выглядел как «пусто: ни сессий, ни нового чата». */
+async function checkApi(){
+  /* 15 с: первый запрос к холодной базе занимал до 6 с (замер), 8 с давало ложное «сервер недоступен» */
+  const probe = () => api("/api/sessions?limit=1", { headers: authHeaders(), signal: liveTimeout(15000) });
+  const kind = (r) => !r ? "down" : r.ok ? "ok" : (r.status === 401 || r.status === 403) ? "auth" : "down";
+  let r = null;
+  try { r = await probe(); } catch { r = null; }
+  if (kind(r) === "ok") return "ok";
+  /* ключ или адрес могли обновиться (DHCP, перезапуск) — забираем свежие у статики */
+  if (await autoLogin()){
+    try { r = await probe(); } catch { r = null; }
+    if (kind(r) === "ok"){ toast("Подключение обновлено: " + S.srv); return "ok"; }
+  }
+  return kind(r) === "auth" ? "auth" : "down";
+}
+
+async function boot(){
+  if (qs.get("srv")){ S.srv = qs.get("srv"); localStorage.setItem(LS.srv, S.srv); }
+  if (qs.get("key")){ S.key = qs.get("key"); localStorage.setItem(LS.key, S.key); }
+
+  /* ключ можно не вводить: статика отдаёт его сама, но только запросам из локальной сети */
+  if (!S.key || !S.srv){
+    const ok = await autoLogin();
+    if (!ok){ showSetup(); return; }
+  }
+  $("setup").hidden = true; $("composer").hidden = false;
+  /* убираем поля настроек из DOM: лишние focusable-поля заставляют iOS рисовать
+     стрелки ‹ › в полоске над клавиатурой; вернуть экран можно долгим тапом по названию */
+  $("setup").replaceChildren();
+
+  let pressT = null;
+  $("h-title").addEventListener("pointerdown", () => {
+    clearTimeout(pressT); pressT = setTimeout(() => showSetup(true), 700);
+  });
+  ["pointerup", "pointercancel", "pointerleave"].forEach(ev =>
+    $("h-title").addEventListener(ev, () => clearTimeout(pressT)));
+
+  const conn = await checkApi();
+  if (conn !== "ok"){
+    toast(conn === "auth"
+      ? "Ключ не принят сервером — проверь API_SERVER_KEY в ~/.hermes/.env"
+      : "Сервер недоступен: " + S.srv, 6000);
+    showSetup();
+    return;
+  }
+
+  /* открываем последнюю активную сессию; новую создаём только если истории нет вовсе */
+  let target = S.sessionId;
+  if (target){
+    try {
+      const probe = await api(`/api/sessions/${encodeURIComponent(target)}`, { headers: authHeaders() });
+      if (!probe.ok) target = "";
+    } catch { target = ""; }
+  }
+  if (!target){
+    const last = await lastActiveSession();
+    if (last){ target = last.id; localStorage.setItem(LS.sess, last.id); }
+  }
+  if (!target){
+    const cached = cachedRows()[0];
+    if (cached && cached.id){
+      target = cached.id; localStorage.setItem(LS.sess, target);
+      toast("Список сессий не ответил — открыл последнюю из кеша", 2600);
+    }
+  }
+  if (target) await loadSession(target);
+  else await newSession();
+  booting = false;
+
+  restoreRuns();
+  syncLive();
+  loadSessionList();
+
+  /* вернулись из фона (блокировка экрана) — подхватываем прогоны, которых уже нет в памяти */
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible"){
+      restoreRuns();
+      syncLive();
+      /* вернулись из фона: висящий поток переустанавливаем */
+      kickRuns(true);
+      refreshListIfOpen();
+    } else {
+      /* уходя в фон, отпускаем SSE: iOS всё равно его усыпит, а так цикл сразу начнёт переподключение */
+      for (const ctx of S.runs.values()){ if (ctx.abort){ try { ctx.abort.abort(); } catch {} } }
+    }
+  });
+
+  if (qs.get("demo") === "1"){
+    input.textContent = "тест из автопроверки"; autoGrow();
+    await send();
+    document.body.dataset.demo = "done";
+  }
+}
+boot();
+</script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+# зависимости тестового стенда
+node_modules/
+__pycache__/
+*.pyc
+
+# рабочие логи и рантайм-состояние
+*.log
+*.log.*
+live_runs.json
+*.pid
+tests/shots/
+tests/out/
+
+# локальное окружение
+.env
+venv/
+.DS_Store
