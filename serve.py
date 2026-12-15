@@ -15,12 +15,19 @@ run_id живёт в localStorage того устройства, где нажа
 у которых run_id не бывает.
 """
 import http.server
+import base64
+import contextlib
+import hashlib
 import ipaddress
 import json
 import os
 import re
+import shutil
+import socket
 import socketserver
 import sqlite3
+import struct
+import subprocess
 import threading
 import time
 import urllib.error
@@ -299,6 +306,181 @@ def sessions_payload():
     return body, age, err
 
 
+# ── WebSocket-прокси к гейтвею (/ws на нашем же порту) ────────────────────────
+# Зачем прокси, а не прямое подключение браузера к 9120: у гейтвея тикет
+# одноразовый и живёт 30 с (его выдаёт `hermes gateway attach --json` —
+# локальная команда, из браузера её не вызвать), а сам слушатель живёт только
+# на 127.0.0.1. Здесь мы берём тикет на каждое соединение, держим WS до
+# гейтвея и пробрасываем кадры как есть — браузер видит обычный сокет на
+# своём же origin :8080, без CORS и без пароля.
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+HERMES_BIN = os.environ.get("HERMES_BIN") or shutil.which("hermes") or "/root/.local/bin/hermes"
+
+
+def _ws_accept(key: str) -> str:
+    return base64.b64encode(hashlib.sha1((key + _WS_GUID).encode()).digest()).decode()
+
+
+def gateway_attach() -> dict | None:
+    """Одноразовый тикет + адрес /api/ws (локальный вызов CLI, ~1-2 с)."""
+    try:
+        out = subprocess.run([HERMES_BIN, "gateway", "attach", "--json"], cwd="/root",
+                             capture_output=True, text=True, timeout=60)
+        if out.returncode != 0:
+            dbg(f"attach rc={out.returncode} {out.stderr.strip()[-120:]}")
+            return None
+        data = json.loads(out.stdout)
+        if not data.get("url") or not data.get("protocols"):
+            dbg("attach: нет url/protocols")
+            return None
+        return data
+    except Exception as exc:  # noqa: BLE001 — прокси не должен падать из-за CLI
+        dbg(f"attach err {type(exc).__name__}: {exc}")
+        return None
+
+
+def _ws_read(reader):
+    """Одно сообщение от браузера (с учётом фрагментации) -> (opcode, bytes) | None.
+
+    None = соединение закрыто/битое. Control-кадры (close/ping/pong) отдаём
+    как есть, data-кадры склеиваем до FIN.
+    """
+    chunks = []
+    while True:
+        head = reader.read(2)
+        if not head or len(head) < 2:
+            return None
+        b1, b2 = head[0], head[1]
+        fin = bool(b1 & 0x80)
+        opcode = b1 & 0x0F
+        masked = bool(b2 & 0x80)
+        ln = b2 & 0x7F
+        if ln == 126:
+            ext = reader.read(2)
+            if len(ext) < 2:
+                return None
+            ln = struct.unpack(">H", ext)[0]
+        elif ln == 127:
+            ext = reader.read(8)
+            if len(ext) < 8:
+                return None
+            ln = struct.unpack(">Q", ext)[0]
+        mask = reader.read(4) if masked else b""
+        data = reader.read(ln) if ln else b""
+        if ln and len(data) < ln:
+            return None
+        if masked and mask:
+            data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+        if opcode >= 0x8:      # control-кадр — не фрагментируется
+            return opcode, data
+        chunks.append(data)
+        if fin:
+            return 0x1, b"".join(chunks)
+
+
+def _ws_write(sock: socket.socket, lock: threading.Lock, opcode: int, payload) -> None:
+    """Кадр сервер->клиент (без маски, FIN=1)."""
+    if isinstance(payload, str):
+        payload = payload.encode()
+    n = len(payload)
+    head = bytearray([0x80 | opcode])
+    if n < 126:
+        head.append(n)
+    elif n < 65536:
+        head.append(126)
+        head += struct.pack(">H", n)
+    else:
+        head.append(127)
+        head += struct.pack(">Q", n)
+    with lock:
+        sock.sendall(bytes(head) + payload)
+
+
+def _ws_bridge(handler) -> None:
+    """Двусторонний проброс: браузер <-> наш :8080/ws <-> гейтвей /api/ws."""
+    try:
+        from websockets.sync.client import connect as ws_connect
+    except Exception as exc:  # noqa: BLE001
+        dbg(f"ws: нет websockets ({exc})")
+        handler.send_error(503, "websockets module missing")
+        return
+
+    key = handler.headers.get("Sec-WebSocket-Key") or ""
+    if not key:
+        handler.send_error(400, "Sec-WebSocket-Key missing")
+        return
+
+    attach = gateway_attach()
+    if not attach:
+        handler.send_error(503, "gateway attach failed")
+        return
+    try:
+        up = ws_connect(attach["url"], subprotocols=attach["protocols"],
+                        open_timeout=15, max_size=None)
+    except Exception as exc:  # noqa: BLE001
+        dbg(f"ws upstream connect err {type(exc).__name__}: {exc}")
+        handler.send_error(503, "gateway websocket refused")
+        return
+
+    conn = handler.connection
+    conn.sendall((
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Accept: {_ws_accept(key)}\r\n\r\n"
+    ).encode())
+    handler.close_connection = True
+    dbg(f"ws open {handler.client_address[0]} ua={handler._ua()}")
+
+    wlock = threading.Lock()
+    stop = threading.Event()
+
+    def up_to_browser() -> None:
+        try:
+            for msg in up:
+                _ws_write(conn, wlock, 0x2 if isinstance(msg, bytes) else 0x1, msg)
+        except Exception as exc:  # noqa: BLE001 — обрыв это нормальное событие
+            dbg(f"ws upstream closed {type(exc).__name__}: {str(exc)[:80]}")
+        finally:
+            stop.set()
+            with contextlib.suppress(Exception):
+                _ws_write(conn, wlock, 0x8, b"")
+            with contextlib.suppress(Exception):
+                conn.shutdown(socket.SHUT_RDWR)
+
+    threading.Thread(target=up_to_browser, daemon=True).start()
+
+    try:
+        while not stop.is_set():
+            frame = _ws_read(handler.rfile)
+            if frame is None:
+                break
+            opcode, data = frame
+            if opcode == 0x8:                      # close
+                break
+            if opcode == 0x9:                      # ping -> pong
+                with contextlib.suppress(Exception):
+                    _ws_write(conn, wlock, 0xA, data)
+                continue
+            if opcode == 0xA:                      # pong
+                continue
+            try:
+                if opcode == 0x1:
+                    up.send(data.decode("utf-8", "replace"))
+                else:
+                    up.send(data)
+            except Exception as exc:  # noqa: BLE001
+                dbg(f"ws upstream send err {type(exc).__name__}: {str(exc)[:80]}")
+                break
+    finally:
+        stop.set()
+        with contextlib.suppress(Exception):
+            up.close()
+        with contextlib.suppress(Exception):
+            conn.shutdown(socket.SHUT_RDWR)
+        dbg(f"ws closed {handler.client_address[0]}")
+
+
 class Handler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=CLIENT, **kwargs)
@@ -324,6 +506,15 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path in ("/", "/index.html"):
             dbg(f"page {self.client_address[0]} ua={self._ua()}")
+        if path == "/ws":
+            if not self._local_only():
+                dbg(f"ws DENIED {self.client_address[0]} ua={self._ua()}")
+                return
+            if (self.headers.get("Upgrade") or "").lower() != "websocket":
+                self._json({"error": "websocket only"}, 426)
+                return
+            _ws_bridge(self)
+            return
         if path == "/session.json":
             dbg(f"session.json {self.client_address[0]} ua={self._ua()}")
             if not self._local_only():
