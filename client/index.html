@@ -312,6 +312,8 @@ function authHeaders(extra){ return Object.assign({ "Authorization": "Bearer " +
    Старое поведение никуда не делось: ?api=1 — принудительно REST, а чужие
    (api_*) сессии и любой сбой сокета тихо уходят в api_server, как раньше. */
 const WS_API = qs.get("api") !== "1" && typeof WebSocket !== "undefined";
+/* версия клиента для гейтвея: только [A-Za-z0-9._-], без пробелов (иначе session.create -> 4001) */
+const WS_VER = String(BUILD || "1").replace(/[^0-9A-Za-z._-]/g, "") || "1";
 const WST = {
   ws: null, gen: 0, up: false, tries: 0, timer: null, off: false,
   nid: 0, pend: new Map(),
@@ -394,7 +396,7 @@ function wsOnMessage(raw){
       WST.up = true; WST.tries = 0; WST.triesInRow = 0;
       /* говорим гейтвею, что умеем отвечать на его запросы (approval/clarify) */
       rpc("client.capabilities", { server_requests: true,
-        client: { name: "hermes-lite", version: String(BUILD || "1").slice(-12), kind: "desktop" } }, 15000).catch(() => {});
+        client: { name: "hermes-lite", version: WS_VER, kind: "desktop" } }, 15000).catch(() => {});
       wsOnReady();
       return;
     }
@@ -624,7 +626,7 @@ async function wsApi(path, method, opts){
 
   if (p === "/api/sessions" && method === "POST"){
     const r = await rpc("session.create", { source: "gui",
-      client: { name: "hermes-lite", version: String(BUILD || "1").slice(-12), kind: "desktop" } }, 30000);
+      client: { name: "hermes-lite", version: WS_VER, kind: "desktop" } }, 30000);
     const sid = r.stored_session_id || r.session_id;
     WST.subs.add(sid);
     return jres({ session: { id: sid, title: (r.info && r.info.title) || null, message_count: 0, source: "local" } }, 201);

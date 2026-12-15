@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import socketserver
 import sqlite3
 import struct
@@ -315,10 +316,124 @@ def sessions_payload():
 # своём же origin :8080, без CORS и без пароля.
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 HERMES_BIN = os.environ.get("HERMES_BIN") or shutil.which("hermes") or "/root/.local/bin/hermes"
+HERMES_HOME_DIR = os.environ.get("HERMES_HOME", "/root/.hermes")
+# Кеш метаданных гейтвея: URL, протоколы, profile_id/instance_id.
+# Тикет одноразовый, поэтому его всегда берём свежим — по control-сокету напрямую
+# (миллисекунды). `hermes gateway attach --json` на этой машине стартует ~12 с
+# (тяжёлый импорт CLI), поэтому он только для первого знакомства и для сверки.
+_GW = {"lock": threading.Lock(), "meta": None, "fresh_ticket": None}
 
 
 def _ws_accept(key: str) -> str:
     return base64.b64encode(hashlib.sha1((key + _WS_GUID).encode()).digest()).decode()
+
+
+def _control_socket_path() -> str | None:
+    """Путь control-сокета гейтвея профиля: gateway.sock или указатель gateway.sock.path."""
+    direct = os.path.join(HERMES_HOME_DIR, "gateway.sock")
+    try:
+        if stat.S_ISSOCK(os.lstat(direct).st_mode):
+            return direct
+    except OSError:
+        pass
+    try:
+        with open(direct + ".path", encoding="utf-8") as fh:
+            path = fh.read().strip()
+        return path or None
+    except OSError:
+        return None
+
+
+def _control_call(verb: str, params: dict | None = None, timeout: float = 5.0) -> dict:
+    """Один JSON-запрос в control-сокет гейтвея (мс, без запуска CLI). Возвращает result."""
+    path = _control_socket_path()
+    if not path:
+        raise RuntimeError("нет control-сокета")
+    req = {"protocol": 1, "id": 1, "verb": verb}
+    if params:
+        req["params"] = params
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(path)
+        sock.sendall((json.dumps(req) + "\n").encode())
+        data = bytearray()
+        while b"\n" not in data:
+            chunk = sock.recv(4096)
+            if not chunk or len(data) + len(chunk) > 65536:
+                break
+            data.extend(chunk)
+    finally:
+        sock.close()
+    reply = json.loads(bytes(data).split(b"\n", 1)[0].decode("utf-8", "replace"))
+    res = reply.get("result") if isinstance(reply.get("result"), dict) else reply
+    if reply.get("ok") is False or reply.get("error"):
+        raise RuntimeError(f"control {verb}: " + json.dumps(reply.get("error") or reply, ensure_ascii=False)[:120])
+    return res
+
+
+def _mint_ticket(meta: dict) -> str:
+    """Одноразовый тикет на /api/ws."""
+    res = _control_call("session-ticket", {"profile_id": meta["profile_id"],
+                                           "instance_id": meta["instance_id"], "purpose": "interactive"})
+    ticket = res.get("ticket")
+    if not isinstance(ticket, str) or not ticket:
+        raise RuntimeError("тикет не выдан")
+    return ticket
+
+
+def _identify_meta() -> dict:
+    """Адрес /api/ws и личность гейтвея из control-сокета (identify)."""
+    ident = _control_call("identify")
+    origin = str(ident.get("api_origin") or "http://127.0.0.1:9120")
+    profiles = ident.get("served_profiles") or []
+    profile_id = (profiles[0].get("profile_id") if profiles and isinstance(profiles[0], dict) else None) or HERMES_HOME_DIR
+    instance_id = ident.get("instance_id")
+    if not instance_id:
+        raise RuntimeError("identify без instance_id")
+    url = ("wss://" if origin.startswith("https://") else "ws://") + origin.split("://", 1)[-1].rstrip("/") + "/api/ws"
+    return {"url": url, "proto": ["hermes-gateway-v1"], "profile_id": profile_id, "instance_id": instance_id}
+
+
+def ws_grant() -> tuple[str, list[str]] | None:
+    """(url, protocols) для /api/ws; тикет всегда свежий и одноразовый."""
+    with _GW["lock"]:
+        meta = _GW["meta"]
+    if not meta or time.time() - _GW.get("at", 0.0) > 300:
+        try:
+            meta = _identify_meta()
+            with _GW["lock"]:
+                _GW["meta"] = meta
+                _GW["at"] = time.time()
+        except Exception as exc:  # noqa: BLE001
+            dbg(f"ws identify: {type(exc).__name__}: {exc}")
+            meta = meta or None
+    if meta:
+        try:
+            return meta["url"], meta["proto"] + ["hermes-gateway-ticket." + _mint_ticket(meta)]
+        except Exception as exc:  # noqa: BLE001 — гейтвей мог перезапуститься
+            dbg(f"ws тикет: {type(exc).__name__}: {exc}")
+            with _GW["lock"]:
+                _GW["meta"] = None
+    # запасной путь: CLI (медленно, ~12 с, зато сам находит профиль и поднимает гейтвей)
+    attach = gateway_attach()
+    if not attach:
+        return None
+    proto = [p for p in attach["protocols"] if "ticket" not in p]
+    ep = attach.get("endpoint") or {}
+    meta = {"url": attach["url"], "proto": proto,
+            "profile_id": ep.get("profile_id"), "instance_id": ep.get("instance_id")}
+    ticket = attach.get("ticket") or ""
+    if not ticket:
+        try:
+            ticket = _mint_ticket(meta)
+        except Exception as exc:  # noqa: BLE001
+            dbg(f"ws тикет (после attach): {exc}")
+            return None
+    with _GW["lock"]:
+        _GW["meta"] = meta
+        _GW["at"] = time.time()
+    return attach["url"], proto + ["hermes-gateway-ticket." + ticket]
 
 
 def gateway_attach() -> dict | None:
@@ -410,17 +525,25 @@ def _ws_bridge(handler) -> None:
         handler.send_error(400, "Sec-WebSocket-Key missing")
         return
 
-    attach = gateway_attach()
-    if not attach:
+    grant = ws_grant()
+    if not grant:
         handler.send_error(503, "gateway attach failed")
         return
     try:
-        up = ws_connect(attach["url"], subprotocols=attach["protocols"],
-                        open_timeout=15, max_size=None)
-    except Exception as exc:  # noqa: BLE001
+        up = ws_connect(grant[0], subprotocols=grant[1], open_timeout=15, max_size=None)
+    except Exception as exc:  # noqa: BLE001 — гейтвей могли перезапустить (другой порт)
         dbg(f"ws upstream connect err {type(exc).__name__}: {exc}")
-        handler.send_error(503, "gateway websocket refused")
-        return
+        with _GW["lock"]:
+            _GW["meta"] = None
+        grant2 = ws_grant()
+        try:
+            if not grant2:
+                raise exc
+            up = ws_connect(grant2[0], subprotocols=grant2[1], open_timeout=15, max_size=None)
+        except Exception as exc2:  # noqa: BLE001
+            dbg(f"ws upstream connect err2 {type(exc2).__name__}: {exc2}")
+            handler.send_error(503, "gateway websocket refused")
+            return
 
     conn = handler.connection
     conn.sendall((
@@ -629,4 +752,5 @@ if __name__ == "__main__":
         print(f"static on :{PORT}, client={CLIENT}", flush=True)
         # прогреваем кеш: первая страница открывается уже с готовым списком
         _sessions_refresh_async()
+        threading.Thread(target=ws_grant, daemon=True).start()   # и метаданные гейтвея для /ws
         httpd.serve_forever()

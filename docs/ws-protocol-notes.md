@@ -56,3 +56,37 @@
 - Сессии `local-*`, созданные по WS, в `session.list scope=stored` не попали (только в `live`),
   хотя в `state.db` есть. Разобраться при писании списка (вероятно, нужен `client`-binding / отдельный фид).
 - `session.history` с нашими параметрами вернул пустой результат — параметры не те, смотреть схему в контракте.
+
+## Скорость: тикет без CLI
+
+`hermes gateway attach --json` на этой машине стартует **11–13 с** (тяжёлый импорт CLI),
+поэтому тикет по нему на каждое соединение — неприемлемо. Вместо этого serve.py говорит
+с control-сокетом гейтвея (`~/.hermes/gateway.sock`, одна JSON-строка на запрос):
+
+- `{"protocol":1,"id":1,"verb":"identify"}` → в `result`: `api_origin`, `instance_id`,
+  `served_profiles[0].profile_id` → из этого собирается `ws://<api_origin>/api/ws`;
+- `{"protocol":1,"id":1,"verb":"session-ticket","params":{"profile_id":...,"instance_id":...,"purpose":"interactive"}}`
+  → `result.ticket` (одноразовый, 30 с).
+
+Подключение через прокси: **~0.04 с** вместо 12 с. CLI остался только запасным путём.
+
+## Клиент
+
+- `?api=1` — принудительно старый REST-транспорт; по умолчанию WS, с тихим откатом на
+  REST, если сокет не поднялся или сессия чужая (`api_*` — `session.resume` даёт not_found).
+- Новые чаты создаются только через WS (`session.create`, source `gui`) — сессии `api_*`
+  гейтвей не резюмит. В списке/истории такие `local-*` сессии видны через api_server (общая база).
+- `client`-метка: `{"name":"hermes-lite","version":"ver55","kind":"desktop"}` — version без
+  пробелов! `"ver: 55"` → `session.create` отвечает 4001 invalid_params.
+- `client.capabilities {server_requests:true}` после `gateway.ready` включает запросы
+  approval/clarify; на прочие (sudo/secret) клиент отвечает -32601, чтобы агент не висел.
+- События гейтвея несут `session_id` и `seq` в конверте `params`; payload — без них.
+
+## Правила живого e2e (после инцидента)
+
+`tests/e2e_live.mjs` гоняется против настоящего сервера и модели. Обязательно:
+создать новую сессию через сокет, убедиться, что id начинается с `local-` и отличается от
+открытой при старте, и **удалять только созданную** (иначе можно снести чужую сессию).
+Случившееся: прогон ушёл в реальную `api_*` сессию и удалил её; восстановили из
+еженедельного бэкапа `gdrive:hermes-backups/hermes-backup-YYYY-MM-DD-HHMMSS.zip`
+(в архиве `state.db`; вставка строк `sessions`+`messages` из бэкапа триггерами обновляет FTS).
