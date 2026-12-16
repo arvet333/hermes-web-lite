@@ -1083,6 +1083,52 @@ async function s23_live_parts_and_segment_sync() {
   dom.window.close();
 }
 
+async function s24_chip_previews_and_final_no_dup() {
+  console.log("\n24. чипы: краткое превью как в телеграме (cd-обёртка срезана); финал не двоится");
+  const srv = makeServer();
+  srv.addSession("p3", "Превью чипов", { source: "telegram" });
+  srv.addMsg("p3", { id: 1, role: "user", content: "сделай", timestamp: 950 });
+  srv.addMsg("p3", { id: 2, role: "assistant", content: "запускаю", timestamp: 951,
+    tool_calls: [
+      { id: "k1", function: { name: "terminal", arguments: JSON.stringify({ command: "cd /root/hermes-lite && node tests/run.mjs 2>&1 | tail -20" }) } },
+      { id: "k2", function: { name: "terminal", arguments: JSON.stringify({ command: "cd /root/hermes-lite && git add -A && git commit -q -m 'x'" }) } },
+    ] });
+  srv.addMsg("p3", { id: 3, role: "tool", tool_call_id: "k1", tool_name: "terminal", content: '{"output":"ok"}', timestamp: 952 });
+  srv.addMsg("p3", { id: 4, role: "tool", tool_call_id: "k2", tool_name: "terminal", content: '{"output":"ok"}', timestamp: 953 });
+  srv.addMsg("p3", { id: 5, role: "assistant", content: "Готово, всё прошло.", timestamp: 954 });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "p3", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" }, beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(600);
+  const pvs = [...doc.querySelectorAll("#log .chip .pv")].map(e => e.textContent);
+  check(pvs[0] === "node tests/run.mjs", "у «cd … && node tests/run.mjs | tail» превью без cd и хвоста пайпа", pvs[0]);
+  check(pvs[1] === "git add -A + 1 команда", "у двух команд — «git add -A + 1 команда»", pvs[1]);
+  check(!pvs.some(x => x.includes("cd /root")), "нигде в чипах нет «cd /root/…»", pvs);
+
+  /* живой ход: гейтвей не прислал context, но есть args — превью считаем сами тем же правилом */
+  const emit = (ev) => gw.emit(Object.assign({ session_id: "p3", admission_id: "admQ", execution_generation: 5 }, ev));
+  emit({ type: "message.start", seq: 1, payload: { turn_id: "tq" } });
+  emit({ type: "tool.start", seq: 2, payload: { tool_id: "k9", name: "terminal", args: { command: "cd /srv/app && pytest -q" } } });
+  await sleep(200);
+  const livePv = [...doc.querySelectorAll("#log .msg.agent .chip .pv")].map(e => e.textContent);
+  check(livePv.includes("pytest -q"), "в живом чипе без context превью по args: «pytest -q»", livePv);
+  emit({ type: "tool.complete", seq: 3, payload: { tool_id: "k9", name: "terminal", is_error: false } });
+  /* поток прислал финальный текст дельтами и message.complete с тем же текстом — НЕ двоится */
+  emit({ type: "message.delta", seq: 4, payload: { text: "готово " } });
+  await sleep(60);
+  emit({ type: "message.delta", seq: 5, payload: { text: "целиком" } });
+  await sleep(60);
+  emit({ type: "message.complete", seq: 6, payload: { text: "готово целиком", status: "complete" } });
+  await sleep(300);
+  const bubble = [...doc.querySelectorAll("#log .msg.agent")].find(a => (a.textContent || "").includes("готово"));
+  const nText = (String(bubble ? bubble.textContent : "").match(/готово целиком/g) || []).length;
+  check(nText === 1, "ответ в живом пузыре ровно один раз (без дубля до перечитки)", nText);
+  const txtParts = bubble ? [...bubble.children].filter(c => c.className !== "tools").length : 0;
+  check(txtParts === 1, "одна текстовая часть с ответом", txtParts);
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -1235,6 +1281,7 @@ async function s19_project_edit_name_and_color() {
   await s21_machinery_hidden_steer_labeled();
   await s22_chips_history_and_live_sync();
   await s23_live_parts_and_segment_sync();
+  await s24_chip_previews_and_final_no_dup();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

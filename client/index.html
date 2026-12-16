@@ -306,7 +306,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 76";
+const BUILD = "ver: 77";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -744,7 +744,8 @@ function wsOnEvent(ev){
     /* у гейтвея превью аргументов лежит в context (name/context/args), а не в preview */
     frame(run, "tool.started", { tool: p.name || p.tool_name || "tool",
       toolId: p.tool_id || p.tool_call_id || "",
-      preview: p.context || p.preview || p.args_text || "" });
+      preview: p.context || p.preview || p.args_text
+        || localToolPreview(p.name || p.tool_name || "tool", p.args || p.arguments) || "" });
   } else if (t === "tool.complete"){
     const bad = !!(p.is_error || p.error);
     frame(run, bad ? "tool.failed" : "tool.completed",
@@ -1152,6 +1153,83 @@ function cleanText(t){
 /* Чипы берём из самой истории: API отдаёт у ассистентских сообщений tool_calls, а у
    tool-сообщений — результат и tool_call_id. Никаких записей в localStorage: они
    «подтягивали» чужие прогоны и терялись, если прогон закончился без нас. */
+/* Превью аргументов как у официального (agent/display.py: summarize_shell_command /
+   build_tool_preview): в истории чипы показывали сырую команду «cd /root/hermes-lite &&
+   …», одинаковую у всех вызовов, пока в лайве/телеграме шла краткая суть. */
+const _SH_SILENT_HEADS = new Set(["cd","pushd","popd","export","set","unset","source",".","true","false",":"]);
+const _SH_PIPE_TAIL = new Set(["head","tail","wc","sort","uniq"]);
+function _shWords(seg){
+  const out = []; let cur = "", quote = null;
+  for (let i = 0; i < seg.length; i++){
+    const ch = seg[i];
+    if (quote){ cur += ch; if (ch === quote && (i === 0 || seg[i-1] !== "\\")) quote = null; }
+    else if (ch === "'" || ch === '"'){ quote = ch; cur += ch; }
+    else if (/\s/.test(ch)){ if (cur){ out.push(cur); cur = ""; } }
+    else cur += ch;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+function _shBase(w){ return String(w || "").split("/").pop(); }
+function _shSplit(cmd){
+  const raw = [""]; let quote = null;
+  for (let i = 0; i < cmd.length; i++){
+    const ch = cmd[i];
+    if (quote){ raw[raw.length-1] += ch; if (ch === quote && (i === 0 || cmd[i-1] !== "\\")) quote = null; continue; }
+    if (ch === "'" || ch === '"'){ quote = ch; raw[raw.length-1] += ch; continue; }
+    if (cmd.startsWith("&&", i) || cmd.startsWith("||", i)){ raw.push(""); i++; continue; }
+    if (ch === ";" || ch === "\n"){ raw.push(""); continue; }
+    raw[raw.length-1] += ch;
+  }
+  const segs = [];
+  for (const r of raw){
+    let words = _shWords(r.trim());
+    for (let i = 0; i < words.length; i++){
+      if (words[i] === "|" && _SH_PIPE_TAIL.has(_shBase(words[i+1]))){ words = words.slice(0, i); break; }
+    }
+    const kept = [];
+    for (let i = 0; i < words.length; i++){
+      const w = words[i];
+      if (/^\d*(>>?|<)$/.test(w)){ i++; continue; }          /* > file */
+      if (/^\d*(>&|<&)\d+$/.test(w)) continue;              /* 2>&1 */
+      kept.push(w);
+    }
+    const seg = kept.join(" ").trim();
+    if (seg) segs.push(seg);
+  }
+  return segs;
+}
+function summarizeShellCommand(command){
+  const original = String(command || "").replace(/\s+/g, " ").trim();
+  if (!original) return "";
+  const segs = _shSplit(original);
+  if (segs.length <= 1) return segs[0] || original;
+  const core = [];
+  for (const seg of segs){
+    const words = _shWords(seg);
+    let i = 0;
+    while (i < words.length && /^[A-Za-z_]\w*=/.test(words[i])) i++;
+    const head = _shBase(words[i] || "");
+    if (!head || _SH_SILENT_HEADS.has(head)) continue;
+    if (head === "echo" && /--|_exit=|\$[?{(]|PIPESTATUS/.test(words.slice(i+1).join(" "))) continue;
+    core.push(seg);
+  }
+  if (!core.length) return original;
+  const count = core.length - 1;
+  if (!count) return core[0];
+  return core[0] + (count === 1 ? " + 1 команда" : ` + ${count} команд(ы)`);
+}
+function localToolPreview(name, args){
+  const a = (args && typeof args === "object") ? args : {};
+  const cmd = a.command != null ? a.command : a.code;
+  if ((name === "terminal" || name === "execute_code") && typeof cmd === "string")
+    return summarizeShellCommand(cmd);
+  for (const k of ["path","file_path","pattern","query","url","goal","prompt","text","name","action","category"]){
+    if (typeof a[k] === "string" && a[k].trim()) return a[k].replace(/\s+/g, " ").trim();
+  }
+  for (const v of Object.values(a)) if (typeof v === "string" && v.trim()) return v.replace(/\s+/g, " ").trim();
+  return "";
+}
 function chipsFromHistory(msgs){
   const res = new Map();     /* tool_call_id -> ok */
   for (const m of msgs || []){
@@ -1170,7 +1248,7 @@ function chipsFromHistory(msgs){
       let pvRaw = args || "";
       try {
         const a = JSON.parse(args || "{}") || {};
-        pvRaw = a.command || a.code || a.path || a.pattern || a.query || a.url
+        pvRaw = localToolPreview(f.name, a) || a.command || a.code || a.path || a.pattern || a.query || a.url
           || Object.values(a).find(v => typeof v === "string") || "";
       } catch {}
       const pv = String(pvRaw).replace(/\s+/g, " ").trim().slice(0, 110);
@@ -1615,17 +1693,32 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
            Кладём его в ПОСЛЕДНЮЮ текстовую часть (или новую), не трогая комментарии выше. */
         const out = typeof ev.output === "string" ? ev.output : "";
         ctx.runEnded = true;
-        liveCloseText(ctx);
-        if (typingEl) typingEl.remove();
-        if (out){
-          const part = liveCurOrNewTextPart(ctx);
-          part.text = out; part.done = true;
+        /* если поток стримил этот же текст в открытую часть — заменяем его ТАМ; иначе
+           закрываем комментарий и добавляем ответ новой частью (иначе был дубль ответа:
+           старая часть с тем же текстом + новая — до перечитки истории) */
+        const open = ctx.curTextPart;
+        const _n = (x) => String(x || "").replace(/\s+/g, " ").trim();
+        const same = !!(out && open && _n(open.text)
+          && (_n(open.text) === _n(out) || _n(out).startsWith(_n(open.text)) || _n(open.text).startsWith(_n(out))));
+        if (same){
+          open.text = out; open.done = true;
           ctx.text = out; ctx.textBase = 0;
-          paintText(part.el, out, true);
+          paintText(open.el, out, true);
+          ctx.curTextPart = null; ctx.curToolsBox = null;
         } else {
-          const p = liveLastTextPart(ctx);
-          if (p){ ctx.text = p.text; paintText(p.el, p.text, true); }
+          liveCloseText(ctx);
+          if (out){
+            const part = liveCurOrNewTextPart(ctx);
+            part.text = out; part.done = true;
+            ctx.text = out; ctx.textBase = 0;
+            paintText(part.el, out, true);
+            ctx.curTextPart = null;
+          } else {
+            const p = liveLastTextPart(ctx);
+            if (p){ ctx.text = p.text; paintText(p.el, p.text, true); }
+          }
         }
+        if (typingEl) typingEl.remove(); else if (ctx.typingEl && ctx.typingEl.parentNode) ctx.typingEl.remove();
         scrollBottom();
         return;
       }
