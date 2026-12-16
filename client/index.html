@@ -306,7 +306,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 72";
+const BUILD = "ver: 76";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -691,7 +691,8 @@ function wsForeignRun(sid, admissionId){
 async function wsForeignFinish(ctx, runId, textEl, toolsEl, typingEl){
   const sid = ctx.sid;
   try { await streamUntilDone(ctx, runId, textEl, toolsEl, typingEl); } catch {}
-  ctx.done = true;
+  ctx.done = true; ctx.runEnded = true;
+  if (ctx.typingEl && ctx.typingEl.parentNode) ctx.typingEl.remove();
   dropCards(ctx);
   if (S.runs.get(sid) === ctx) S.runs.delete(sid);
   const tr = WST.runs.get(runId);
@@ -733,9 +734,12 @@ function wsOnEvent(ev){
   if (typeof ev.execution_generation === "number") WST.execGen.set(sid, ev.execution_generation);
   const p = ev.payload || {};
   if (t === "message.delta"){
-    if (p.text == null) return;
+    if (p.text == null){ frame(run, "message.delta", { delta: null }); return; }   /* граница сегмента */
     run.text += p.text;
     frame(run, "message.delta", { delta: p.text });
+  } else if (t === "message.interim"){
+    frame(run, "message.interim", { text: typeof p.text === "string" ? p.text : "",
+      streamed: !!(p.already_streamed || p.alreadyStreamed) });
   } else if (t === "tool.start"){
     /* у гейтвея превью аргументов лежит в context (name/context/args), а не в preview */
     frame(run, "tool.started", { tool: p.name || p.tool_name || "tool",
@@ -1191,39 +1195,86 @@ function chipsAnchor(msgs, liveNow){
   return (lastVisible >= 0 && lastAssistant === lastVisible) ? lastAssistant : -1;
 }
 
-/* Ход идёт, а экран был погашен/мы переподключились: тул-колы, которые успели записаться
-   в историю ПОСЛЕ подхвата (ts >= liveFrom — renderHistory их скрывает, чтобы не двоить с
-   живым пузырём), досыпаем чипами в живой пузырь по id инструмента. Раньше они пропадали. */
+/* Ход идёт, а экран был погашен / мы переподключились / открыли чат заново: части хода,
+   уже записанные в историю ПОСЛЕ подхвата (ts >= liveFrom — renderHistory их прячет, чтобы
+   не двоить с живым пузырём), досыпаются в живой пузырь: и чипы (по tool_call id), и
+   комментарии-текст (по содержимому). Всё сливается по времени (ts строк истории / ts
+   событий) и пузырь перерисовывается частями — как у официала («слияние inflight по
+   segment»; у нас роль segment-идентификатора играют id инструмента и текст + ts). */
 function wsSyncCtxChips(ctx, msgs){
-  if (!ctx || ctx.done || !Array.isArray(msgs)) return;
+  if (!ctx || ctx.done || !ctx.agentEl || !Array.isArray(msgs)) return;
   const from = (ctx.startedAt || 0) / 1000 - 1;
   const chipsById = chipsFromHistory(msgs);
+  const persisted = [];
   for (const m of msgs){
-    if (m.role !== "assistant" || !Array.isArray(m.tool_calls)) continue;
-    if (!(typeof m.timestamp === "number" && m.timestamp >= from)) continue;
-    for (const c of chipsById.get(String(m.id)) || []){
-      const tid = String(c.id || "");
-      ctx.tools = ctx.tools || [];
-      ctx.toolIds = ctx.toolIds || new Set();
-      const idx = tid ? ctx.tools.findIndex(t => t && t.id === tid) : -1;
-      if (idx >= 0){
-        const cur = ctx.tools[idx];
-        if (c.ok != null && cur.ok == null){
-          cur.ok = c.ok;
-          const chipEls = ctx.toolsEl ? ctx.toolsEl.querySelectorAll(".chip") : [];
-          const mark = chipEls[idx] && chipEls[idx].querySelector(".mark,.tick,.err");
-          if (mark){ mark.textContent = c.ok ? "✓" : "✗"; mark.className = c.ok ? "tick" : "err"; }
-        }
-        continue;
+    if (machineryRow(m)) continue;
+    if (m.role !== "assistant" || !(typeof m.timestamp === "number" && m.timestamp >= from)) continue;
+    const raw = typeof m.content === "string" ? m.content
+      : (Array.isArray(m.content) ? m.content.map(p => p && p.text ? p.text : "").join("\n") : "");
+    const text = cleanText(raw);
+    if (text) persisted.push({ t: "text", text, ts: m.timestamp, done: true });
+    for (const c of chipsById.get(String(m.id)) || [])
+      persisted.push({ t: "tool", id: String(c.id || ""), name: c.name, pv: c.pv, ok: c.ok, ts: m.timestamp });
+  }
+  if (!persisted.length) return;
+
+  const live = ctx.parts || [];
+  const norm = (x) => String(x || "").replace(/\s+/g, " ").trim();
+  const usedLive = new Set();
+  const merged = [];
+  for (const pp of persisted){
+    let dup = null;
+    if (pp.t === "tool" && pp.id){
+      for (const lp of live){
+        if (lp && lp.t === "tool" && lp.id === pp.id && !usedLive.has(lp)){ dup = lp; break; }
       }
-      if (tid && ctx.toolIds.has(tid)) continue;
-      if (tid) ctx.toolIds.add(tid);
-      ctx.tools.push({ id: tid, name: c.name, pv: c.pv, ok: c.ok });
-      if (ctx.toolsEl) ctx.toolsEl.insertAdjacentHTML("beforeend",
-        chipHtml({ name: c.name, pv: c.pv, ok: c.ok }));
+    } else if (pp.t === "text"){
+      const a = norm(pp.text);
+      if (a) for (const lp of live){
+        if (!lp || lp.t !== "text" || usedLive.has(lp)) continue;
+        const b = norm(lp.text);
+        if (b && (a === b || b.startsWith(a) || a.startsWith(b))){ dup = lp; break; }
+      }
+    }
+    if (dup){
+      usedLive.add(dup);
+      /* закрытая персистентная версия важнее недостримленной живой */
+      merged.push(Object.assign({}, pp));
+    } else {
+      merged.push(pp);
     }
   }
+  for (const lp of live){ if (lp && !usedLive.has(lp)) merged.push(lp); }
+  const byTs = (a, b) => ((a.ts || 0) - (b.ts || 0));
+  merged.sort(byTs);
+
+  /* перерисовываем пузырь частями (текст → чипы → текст …) */
+  const typ = ctx.typingEl;
+  if (typ && typ.parentNode === ctx.agentEl) typ.remove();
+  ctx.agentEl.replaceChildren();
+  ctx.parts = merged; ctx.tools = []; ctx.toolIds = new Set();
+  ctx.curTextPart = null; ctx.curToolsBox = null;
+  let curBox = null, lastTextEl = ctx.textEl || null, openText = null;
+  for (const p of merged){
+    if (p.t === "text"){
+      const el = document.createElement("div");
+      if (p.done) paintText(el, p.text, true); else paintText(el, p.text, false);
+      ctx.agentEl.appendChild(el);
+      p.el = el; curBox = null; lastTextEl = el;
+      if (!p.done){ openText = p; ctx.curTextPart = p; ctx.curToolsBox = null; ctx.text = p.text; }
+    } else {
+      if (!curBox){ curBox = document.createElement("div"); curBox.className = "tools"; ctx.agentEl.appendChild(curBox); }
+      curBox.insertAdjacentHTML("beforeend", chipHtml({ name: p.name, pv: p.pv, ok: p.ok }));
+      p.el = curBox.lastElementChild;
+      ctx.tools.push(p);
+      if (p.id) ctx.toolIds.add(p.id);
+    }
+  }
+  ctx.curToolsBox = curBox; ctx.textEl = lastTextEl;
+  if (!openText){ ctx.curTextPart = null; }
+  if (typ){ typ.remove(); if (!openText && !ctx.runEnded) ctx.agentEl.appendChild(typ); }
 }
+
 function renderHistory(msgs, animate, more){
   const frag = document.createDocumentFragment();
   renderTarget = frag;
@@ -1236,14 +1287,15 @@ function renderHistory(msgs, animate, more){
      и сбитый порядок. Поэтому такие ответы из истории выкидываем до конца прогона. */
   const liveCtx = S.runs.get(S.sessionId);
   const liveFrom = (liveCtx && !liveCtx.done && liveCtx.startedAt) ? liveCtx.startedAt / 1000 : 0;
-  const shownMsgs = (msgs || []).filter(m => !machineryRow(m) && !(liveFrom && m.role === "assistant"
+  const shownMsgs = (msgs || []).filter(m => !(liveFrom && m.role === "assistant"
     && typeof m.timestamp === "number" && m.timestamp >= liveFrom - 1));
-  /* Чипы — как у официального клиента (hydration: tool-only ассистентские строки копятся
-     в pendingToolParts и прилипают к СЛЕДУЮЩЕМУ ответу с текстом; каждый ответ с текстом —
-     свой пузырь). Раньше собирали все чипы хода в последний пузырь до следующего user-а —
-     из-за этого после финального ответа «Служебное: …» (ответ на скрытое уведомление)
-     забирал все чипы хода и они рисовались ПОСЛЕ финала; а когда последним был вопрос
-     пользователя, чипы прошлого хода пропадали вовсе (chipsAnchor=-1). */
+  /* Сборка как у официального (hydration.ts: pendingToolParts + foldContinuing):
+     • шаг-тулкол без текста копится в pending и прилипает к следующему ответу;
+     • части идут в хронологическом порядке: [чипы прошлых шагов][текст][свои чипы];
+     • пока «активный» пузырь хода имеет чипы (или у строки есть свои tool_calls) —
+       следующие ответы складываются в ТОТ ЖЕ пузырь частями (один ход = один пузырь:
+       текст, чипы, снова текст…), как это выглядит вживую;
+     • user / скрытое служебное уведомление (machineryRow) — граница хода. */
   const chipsById = chipsFromHistory(shownMsgs);
   const mkChipBox = (chips) => {
     const box = document.createElement("div");
@@ -1251,14 +1303,21 @@ function renderHistory(msgs, animate, more){
     box.innerHTML = chips.map(chipHtml).join("");
     return box;
   };
-  let pending = [];     /* чипы шагов без текста (ожидают ответа, к которому прилипнуть) */
+  const addTextPart = (el, text) => {
+    const tEl = document.createElement("div");
+    tEl.innerHTML = md(text);
+    el.appendChild(tEl);
+  };
+  let pending = [];
+  let active = null;     /* { el, hasTools } — пузырь текущего хода */
   const flushPending = () => {
     if (!pending.length) return;
-    const el = bubble("agent");
-    el.appendChild(mkChipBox(pending));
+    if (active){ active.el.appendChild(mkChipBox(pending)); active.hasTools = true; }
+    else { const el = bubble("agent"); el.appendChild(mkChipBox(pending)); active = { el, hasTools: true }; }
     pending = [];
   };
   for (const m of shownMsgs){
+    if (machineryRow(m)){ flushPending(); active = null; continue; }   /* скрытое уведомление — граница */
     if (m.role !== "user" && m.role !== "assistant") continue;
     const raw = typeof m.content === "string" ? m.content
       : (Array.isArray(m.content) ? m.content.map(p => p && p.text ? p.text : "").join("\n") : "");
@@ -1269,33 +1328,23 @@ function renderHistory(msgs, animate, more){
         if (own.length) pending.push(...own);   /* шаг-тулкол без текста: чипы ждут ответа */
         continue;
       }
-      const el = bubble("agent");
-      const all = pending.concat(own);
-      pending = [];
-      if (all.length) el.appendChild(mkChipBox(all));
-      if (text){
-        const tEl = document.createElement("div");
-        tEl.innerHTML = md(text);
-        el.appendChild(tEl);
-      }
+      flushPending();   /* висячие чипы — в активный пузырь или отдельным */
+      const fold = active && (own.length > 0 || active.hasTools);
+      if (!fold){ active = { el: bubble("agent"), hasTools: own.length > 0 }; }
+      addTextPart(active.el, text);
+      if (own.length){ active.el.appendChild(mkChipBox(own)); active.hasTools = true; }
       continue;
     }
-    /* пользователь: висящие чипы (ход без текста / прерван) — отдельным пузырём выше */
+    /* пользователь */
     flushPending();
+    active = null;
     if (!text && !(m.display_kind === "steer" || /^\[OUT-OF-BAND USER MESSAGE/.test(raw))) continue;
     const el = bubble("user");
-    /* «на ходу» (уточнение в идущий ход): в базе это display_kind=steer с обёрткой
-       [OUT-OF-BAND USER MESSAGE …] — cleanText её срезает, а метку над пузырём
-       (CSS .msg.user.steer::before) возвращаем здесь, иначе после перечитки истории
-       индикатор пропадал (живой steer() метку ставил, история — нет). */
+    /* «на ходу» (уточнение в идущий ход): display_kind=steer + обёртка [OUT-OF-BAND USER MESSAGE …] */
     if (m.display_kind === "steer" || /^\[OUT-OF-BAND USER MESSAGE/.test(raw)) el.classList.add("steer");
-    if (text){
-      const tEl = document.createElement("div");
-      tEl.innerHTML = md(text);
-      el.appendChild(tEl);
-    }
+    if (text) addTextPart(el, text);
   }
-  flushPending();   /* ход в процессе: уже записанные шаги видны отдельным пузырём с чипами */
+  flushPending();   /* ход в процессе/прерван: записанные шаги видны отдельным пузырём с чипами */
   renderTarget = null;
   const anchor = renderAnchor; renderAnchor = 0;
   log.replaceChildren(frag);   /* единственная подмена: лента не бывает пустой или недорисованной */
@@ -1357,6 +1406,99 @@ function ctxShown(ctx){
 function ctxTools(ctx){ return (ctx && ctx.toolsEl) || null; }
 function ctxTyping(ctx){ return (ctx && ctx.typingEl) || null; }
 
+/* ---- живые ЧАСТИ хода (как у официального: части идут в хронологическом порядке
+   текст → чипы → снова текст → чипы). Раньше блок чипов всегда был сверху, а весь
+   текст (комментарии + финальный ответ) сливался в один блок снизу — в лайве одна
+   картинка, после перечитки истории другая. Теперь live пузырь несёт ctx.parts:
+   {t:"text", text, el} | {t:"tool", id, name, pv, ok, el}, и DOM-дети пузыря = части. */
+/* первые пустые заглушки (tools/text/typing из старой раскладки пузыря) убираем при первом
+   же добавлении части — иначе перед реальными частями висели два пустых div */
+function liveDropPlaceholders(ctx){
+  if (ctx._phClean) return;
+  ctx._phClean = true;
+  const host = ctx.agentEl;
+  if (!host) return;
+  for (const c of [...host.children]){
+    if (c === ctx.typingEl) continue;
+    if (c.classList.contains("tools") && !c.children.length) c.remove();
+    else if (!c.classList.contains("tools") && !c.textContent.trim() && !c.querySelector(".chip")) c.remove();
+  }
+}
+/* индикатор «печатает»: виден, пока прогон активен и НЕ идёт поток текста — между шагами,
+   пока модель думает, и во время работы инструмента. Раньше точки снимались на первой дельте
+   и больше не возвращались: работа идёт (чипы появились), а «печатает» нет; появлялся он
+   только после перечитки (досыпка частей возвращала узел). */
+function liveSetTyping(ctx, on){
+  if (!ctx) return;
+  const typ = ctx.typingEl, host = ctx.agentEl;
+  if (!typ || !host) return;
+  const want = !!on && !ctx.runEnded && !ctx.done && !ctx.curTextPart;
+  if (want){
+    if (typ.parentNode !== host || host.lastElementChild !== typ) host.appendChild(typ);
+  } else if (typ.parentNode){ typ.remove(); }
+}
+function liveInsertBeforeTyping(ctx, el){
+  const host = ctx.agentEl;
+  if (!host) return;
+  const typ = ctx.typingEl;
+  if (typ && typ.parentNode === host) host.insertBefore(el, typ);
+  else host.appendChild(el);
+}
+function liveNewTextPart(ctx){
+  liveDropPlaceholders(ctx);
+  if (ctx.curTextPart) return ctx.curTextPart;
+  const el = document.createElement("div");
+  liveInsertBeforeTyping(ctx, el);
+  const part = { t: "text", text: "", el, done: false, ts: Date.now() / 1000 };
+  ctx.parts = ctx.parts || [];
+  ctx.parts.push(part);
+  ctx.curTextPart = part; ctx.curToolsBox = null;
+  ctx.textEl = el;   /* совместимость: «текущий» текстовый узел */
+  return part;
+}
+function liveCloseText(ctx){
+  const part = ctx.curTextPart;
+  if (!part) return;
+  if (!part.done){ part.done = true; if (part.text) paintText(part.el, part.text, true); }
+  ctx.curTextPart = null;
+  liveSetTyping(ctx, true);
+}
+function liveToolsBox(ctx){
+  liveDropPlaceholders(ctx);
+  if (ctx.curToolsBox && ctx.curToolsBox.parentNode) return ctx.curToolsBox;
+  const box = document.createElement("div"); box.className = "tools";
+  liveInsertBeforeTyping(ctx, box);
+  ctx.curToolsBox = box; ctx.toolsEl = box;
+  return box;
+}
+/* для финального текста: если последняя часть — ещё открытый текст, пишем в неё, иначе новая часть */
+function liveCurOrNewTextPart(ctx){
+  liveDropPlaceholders(ctx);
+  const parts = (ctx && ctx.parts) || [];
+  const last = parts.length ? parts[parts.length - 1] : null;
+  if (last && last.t === "text" && !last.done) return last;
+  const el = document.createElement("div");
+  liveInsertBeforeTyping(ctx, el);
+  const part = { t: "text", text: "", el, done: false, ts: Date.now() / 1000 };
+  ctx.parts = parts; ctx.parts.push(part);
+  ctx.curTextPart = part; ctx.curToolsBox = null; ctx.textEl = el;
+  return part;
+}
+function liveLastTextPart(ctx){
+  const parts = (ctx && ctx.parts) || [];
+  for (let i = parts.length - 1; i >= 0; i--) if (parts[i] && parts[i].t === "text") return parts[i];
+  return null;
+}
+function liveFinalPaint(ctx){
+  if (!ctx) return;
+  const p = liveLastTextPart(ctx);
+  if (p && ctx.text){ p.text = ctx.text; paintText(p.el, ctx.text, true); }
+  else if (p) paintText(p.el, p.text, true);
+  else if (ctx.text) {
+    const np = liveNewTextPart(ctx); np.text = ctx.text; np.done = true; paintText(np.el, ctx.text, true);
+  }
+}
+
 async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
   if (!ctx) return;
   textEl = ctx.textEl || textEl; toolsEl = ctx.toolsEl || toolsEl; typingEl = ctx.typingEl || typingEl;
@@ -1383,13 +1525,12 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
   const reader = res.body.getReader(); const dec = new TextDecoder();
   let buf = "", painted = 0, gotDelta = !!ctx.text;
 
-  /* переподключение после обрыва: показываем уже накопленное, индикатор не нужен */
-  if (ctx.text){
-    paintText(textEl, ctxShown(ctx), false);
-    if (typingEl && typingEl.isConnected) typingEl.remove();
-  } else if (typingEl && !typingEl.isConnected && ctx.agentEl && ctx.agentEl.isConnected){
-    ctx.agentEl.appendChild(typingEl);
+  /* переподключение: уже нарисованное остаётся; точки — если сейчас не идёт текст */
+  if (ctx.text || (ctx.parts && ctx.parts.length)){
+    const lp = liveLastTextPart(ctx);
+    if (lp && !lp.done) paintText(lp.el, lp.text, false);
   }
+  liveSetTyping(ctx, true);
 
   while (true){
     /* историю могли перерисовать прямо во время потока — берём актуальные узлы */
@@ -1414,47 +1555,77 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
       if (ev.execution_generation !== undefined) ctx.gen = ev.execution_generation;
 
       if (event === "message.delta"){
-        if (!gotDelta){ gotDelta = true; if (typingEl) typingEl.remove(); }
-        ctx.text += ev.delta || "";
+        if (ev.delta == null){ liveCloseText(ctx); continue; }   /* граница сегмента (null text) */
+        if (!gotDelta) gotDelta = true;
+        const part = liveNewTextPart(ctx);
+        liveSetTyping(ctx, false);      /* пошёл текст — точки убираем */
+        part.text += ev.delta || "";
+        ctx.text = part.text;
         const now = Date.now();
-        if (now - painted > 55){ painted = now; paintText(ctx.textEl || textEl, ctxShown(ctx), false); scrollBottom(); }
+        if (now - painted > 55){ painted = now; paintText(part.el, part.text, false); scrollBottom(); }
+      } else if (event === "message.interim"){
+        /* промежуточный комментарий модели: если стримился — просто закрываем текстовую часть,
+           если нет — дописываем его текст в часть и закрываем */
+        const t = String(ev.text || "");
+        if (!ev.streamed && t){
+          const part = liveNewTextPart(ctx);
+          part.text += t; ctx.text = part.text;
+        }
+        liveCloseText(ctx);
       } else if (event === "tool.started"){
+        liveCloseText(ctx);   /* текст до вызова — отдельная часть, чипы идут ПОСЛЕ неё */
         const tid = String(ev.toolId || "");
         if (tid){ ctx.toolIds = ctx.toolIds || new Set(); if (ctx.toolIds.has(tid)) continue; ctx.toolIds.add(tid); }
-        ctx.tools.push({ id: tid, name: ev.tool || ev.tool_name || "tool", pv: ev.preview || "", ok: null });
+        const box = liveToolsBox(ctx);
         const chip = document.createElement("div");
         chip.className = "chip";
         chip.innerHTML = `<span>⚙</span><b>${escapeHtml(ev.tool || ev.tool_name || "tool")}</b>` +
           `<span class="pv">${escapeHtml(ev.preview || "")}</span><span class="mark">…</span>`;
-        toolsEl.appendChild(chip); scrollBottom();
+        box.appendChild(chip); scrollBottom();
+        const tp = { t: "tool", id: tid, name: ev.tool || ev.tool_name || "tool", pv: ev.preview || "",
+                     ok: null, el: chip, ts: Date.now() / 1000 };
+        ctx.parts = ctx.parts || []; ctx.parts.push(tp);
+        ctx.tools.push(tp);
       } else if (event === "tool.completed" || event === "tool.failed"){
         const bad = event === "tool.failed" || ev.error;
         const tid = String(ev.toolId || "");
         let k = tid ? ctx.tools.findIndex(t => t && t.id === tid) : -1;
         if (k < 0) k = ctx.tools.length - 1;
-        if (k >= 0 && ctx.tools[k]) ctx.tools[k].ok = !bad;
-        const chipEls = toolsEl.querySelectorAll(".chip");
-        const chip = k >= 0 ? chipEls[k] : chipEls[chipEls.length - 1];
+        const entry = k >= 0 ? ctx.tools[k] : null;
+        if (entry) entry.ok = !bad;
+        const chip = entry && entry.el;
         const mark = chip && chip.querySelector(".mark,.tick,.err");
         if (mark){
           mark.textContent = bad ? "✗" : "✓";
           mark.className = bad ? "err" : "tick";
         }
       } else if (event === "assistant.completed"){
-        if (ev.content){ ctx.text = ev.content; ctx.textBase = 0; paintText(ctx.textEl || textEl, ctx.text, true); scrollBottom(); }
+        if (ev.content){
+          const part = liveNewTextPart(ctx);
+          part.text = ev.content; part.done = true;
+          ctx.text = ev.content; ctx.textBase = 0;
+          paintText(part.el, ctx.text, true); liveCloseText(ctx); scrollBottom();
+        }
       } else if (event === "clarify.request"){
         approvalCard(ctx, runId, ev, "clarify");
       } else if (event === "approval.request"){
         approvalCard(ctx, runId, ev, "approval");
       } else if (RUN_TERMINAL_EVENTS.has(event)){
-        /* run.completed несёт output — готовый финальный текст, последний источник правды */
+        /* run.completed несёт output — готовый финальный текст, последний источник правды.
+           Кладём его в ПОСЛЕДНЮЮ текстовую часть (или новую), не трогая комментарии выше. */
         const out = typeof ev.output === "string" ? ev.output : "";
-        if (out && out.length >= ctx.text.length) ctx.text = out;
-        /* начало ответа могло уже уйти в историю — дорисовываем только хвост,
-           иначе ответ задвоится в двух пузырях */
-        ctx.textBase = Math.min(ctx.textBase || 0, ctx.text.length);
+        ctx.runEnded = true;
+        liveCloseText(ctx);
         if (typingEl) typingEl.remove();
-        paintText(ctx.textEl || textEl, ctxShown(ctx), true);
+        if (out){
+          const part = liveCurOrNewTextPart(ctx);
+          part.text = out; part.done = true;
+          ctx.text = out; ctx.textBase = 0;
+          paintText(part.el, out, true);
+        } else {
+          const p = liveLastTextPart(ctx);
+          if (p){ ctx.text = p.text; paintText(p.el, p.text, true); }
+        }
         scrollBottom();
         return;
       }
@@ -1617,9 +1788,9 @@ async function send(){
         }
       }
       /* историю могли перерисовать, пока шёл прогон: пишем в живые узлы */
-      if (ctx.text){ ctx.textBase = Math.min(ctx.textBase || 0, ctx.text.length); paintText(ctx.textEl || textEl, ctxShown(ctx), true); }
-      const aEl = ctx.agentEl || agentEl, xEl = ctx.textEl || textEl, tEl = ctx.toolsEl || toolsEl;
-      if (!xEl.textContent.trim() && !tEl.textContent.trim() && aEl.parentNode) aEl.remove();
+      liveFinalPaint(ctx);
+      const aEl = ctx.agentEl || agentEl;
+      if (aEl && !aEl.textContent.trim() && aEl.parentNode) aEl.remove();
       scrollBottom();
       refreshTitle();
       setTimeout(refreshTitle, 4000);
@@ -1924,10 +2095,10 @@ async function attachRun(sid, runId){
   refreshListIfOpen();
   if (sid === S.sessionId){
     setRunning(false);
-    if (ctx.text){ ctx.textBase = Math.min(ctx.textBase || 0, ctx.text.length); paintText(ctx.textEl || textEl, ctxShown(ctx), true); }
+    liveFinalPaint(ctx);
     /* поток мог не отдать ни одного кадра (усыплённая страница, обрыв связи):
        тогда финальный ответ берём из базы, иначе на экране остаётся пустота */
-    const got = String(ctx.text || "").trim() || (ctx.textEl && ctx.textEl.textContent.trim());
+    const got = String(ctx.text || "").trim() || (ctx.agentEl && ctx.agentEl.textContent.trim());
     if (!got){ S.finishedAt.set(sid, Date.now()); await loadSession(sid, { silent: true }); return; }
     /* ленту после финиша не перерисовываем: финальный текст и чипы уже на экране,
        а полная перерисовка давала моргание и прыжок. История перечитается при

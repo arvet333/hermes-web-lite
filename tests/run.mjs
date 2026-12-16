@@ -262,16 +262,18 @@ async function s1_boot_and_chips() {
   const doc = W(dom).document;
   const agents = [...doc.querySelectorAll("#log .msg.agent")];
   /* история рисует каждый ответ с текстом отдельно (по сообщению на шаг хода) */
-  check(logMsgs(dom).length === 6, "шесть пузырей (4 ответа + 2 моих)", logMsgs(dom).length);
-  /* чипы — у своего ответа (как официальный hydration: tool-only шаги прилипают к следующему ответу с текстом) */
+  /* как официальный hydration: ход сворачивается в ОДИН пузырь частями (текст, чипы, ответ) */
+  check(logMsgs(dom).length === 4, "четыре пузыря (2 хода по одному + 2 моих)", logMsgs(dom).length);
   const withChips = agents.filter(a => a.querySelectorAll(".chip").length);
-  check(withChips.length === 2, "чипы у двух своих ответов (c1 и c2)", withChips.length);
+  check(withChips.length === 2, "чипы у двух пузырей ходов (c1 и c2)", withChips.length);
   const a1 = agents.find(a => a.textContent.includes("делаю"));
-  check(!!a1 && a1.querySelectorAll(".chip").length === 1 && a1.textContent.includes("terminal") && a1.textContent.includes("ls -la"),
-    "у «делаю» чип terminal ls -la", a1 && a1.textContent.slice(0, 60));
+  check(!!a1 && a1.querySelectorAll(".chip").length === 1 && a1.textContent.includes("terminal") && a1.textContent.includes("ls -la")
+    && a1.textContent.includes("готово"), "пузырь хода 1: «делаю» + чип terminal ls -la + «готово»", a1 && a1.textContent.slice(0, 80));
+  const kids1 = a1 ? [...a1.children].map(c => c.className || "txt").join(",") : "";
+  check(kids1 === "txt,tools,txt", "порядок частей хода 1: текст → чипы → текст", kids1);
   const a2 = agents.find(a => a.textContent.includes("второй ответ"));
-  check(!!a2 && a2.querySelectorAll(".chip").length === 1 && a2.textContent.includes("read_file") && a2.textContent.includes("/root/x.txt"),
-    "у «второй ответ» чип read_file /root/x.txt", a2 && a2.textContent.slice(0, 60));
+  check(!!a2 && a2.querySelectorAll(".chip").length === 1 && a2.textContent.includes("read_file") && a2.textContent.includes("/root/x.txt")
+    && a2.textContent.includes("второй готово"), "пузырь хода 2: «второй ответ» + чип read_file /root/x.txt + «второй готово»", a2 && a2.textContent.slice(0, 80));
   dom.window.close();
 }
 
@@ -1018,6 +1020,69 @@ async function s22_chips_history_and_live_sync() {
   dom.window.close();
 }
 
+async function s23_live_parts_and_segment_sync() {
+  console.log("\n23. живой пузырь частями (текст→чипы→текст) и слияние записанных частей без дублей");
+  const srv = makeServer();
+  srv.addSession("p2", "Чат частей", { source: "telegram" });
+  srv.addMsg("p2", { id: 1, role: "user", content: "начни", timestamp: 900 });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, {
+    url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "p2", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install,
+  });
+  const win = W(dom), doc = win.document;
+  await sleep(600);
+  const emit = (ev) => gw.emit(Object.assign({ session_id: "p2", admission_id: "admP", execution_generation: 5 }, ev));
+  emit({ type: "message.start", seq: 1, payload: { turn_id: "tp" } });
+  emit({ type: "message.delta", seq: 2, payload: { text: "сначала подумаю " } });
+  await sleep(120);
+  emit({ type: "message.interim", seq: 3, payload: { text: "сначала подумаю ", already_streamed: true } });
+  emit({ type: "tool.start", seq: 4, payload: { tool_id: "k1", name: "terminal", context: "ls", args: {} } });
+  await sleep(120);
+  emit({ type: "tool.complete", seq: 5, payload: { tool_id: "k1", name: "terminal", is_error: false } });
+  emit({ type: "message.delta", seq: 6, payload: { text: "теперь " } });
+  await sleep(120);
+  emit({ type: "message.delta", seq: 7, payload: { text: "ответ" } });
+  await sleep(250);
+  const bubble = () => [...doc.querySelectorAll("#log .msg.agent")].find(a => (a.textContent || "").includes("теперь"));
+  const kids = () => bubble() ? [...bubble().children].map(c => c.className === "tools" ? "tools" : "txt") : [];
+  check(JSON.stringify(kids()) === JSON.stringify(["txt","tools","txt"]), "части в хронологическом порядке: текст → чипы → текст", kids());
+  check(bubble().querySelectorAll(".chip").length === 1 && !!bubble().querySelector(".chip .tick"), "чип с ✓ между текстами");
+  check(bubble().children[0].textContent.includes("сначала подумаю") && bubble().children[2].textContent.includes("теперь ответ"),
+    "тексты до и после чипов на месте", [...bubble().children].map(c => c.textContent.slice(0, 20)));
+
+  /* перечитка истории, пока ход идёт: первый шаг уже в базе (текст + k1) — сливается без дублей */
+  const nowS = Date.now() / 1000;
+  srv.addMsg("p2", { id: 10, role: "assistant", content: "сначала подумаю", timestamp: nowS - 0.5,
+    tool_calls: [{ id: "k1", function: { name: "terminal", arguments: '{"command":"ls"}' } }] });
+  srv.addMsg("p2", { id: 11, role: "tool", tool_call_id: "k1", tool_name: "terminal", content: '{"output":"ok"}', timestamp: nowS - 0.5 });
+  await ev(dom, "loadSession('p2', {silent: true})");
+  await sleep(400);
+  check(JSON.stringify(kids()) === JSON.stringify(["txt","tools","txt"]), "после слияния дубля нет (те же три части)", kids());
+  check((doc.getElementById("log").textContent.match(/сначала подумаю/g) || []).length === 1, "«сначала подумаю» один раз");
+  check(bubble().querySelectorAll(".chip").length === 1, "чип k1 не задублировался", bubble().querySelectorAll(".chip").length);
+  check(bubble().children[0].textContent.includes("сначала подумаю") && bubble().children[2].textContent.includes("теперь ответ"),
+    "порядок сохранён после слияния", [...bubble().children].map(c => c.textContent.slice(0, 20)));
+
+  /* финал приходит в последнюю (открытую) текстовую часть */
+  /* «печатает»: виден пока идёт работа без потока текста (инструмент/пауза), скрыт во время текста */
+  check(!!bubble().querySelector(".typing") === false, "во время потока текста точек «печатает» нет");
+  emit({ type: "tool.start", seq: 9, payload: { tool_id: "k2", name: "terminal", context: "pwd", args: {} } });
+  emit({ type: "tool.complete", seq: 10, payload: { tool_id: "k2", name: "terminal", is_error: false } });
+  await sleep(120);
+  check(!!bubble().querySelector(".typing"), "между шагами (инструмент отработал, модель думает) — точки «печатает» есть");
+  emit({ type: "message.delta", seq: 11, payload: { text: "ещё текст" } });
+  await sleep(100);
+  check(!bubble().querySelector(".typing"), "пошёл текст — точки снова убраны");
+
+  emit({ type: "message.complete", seq: 12, payload: { text: "Финальный ответ", status: "complete" } });
+  await sleep(350);
+  check(doc.getElementById("log").textContent.includes("Финальный ответ"), "финальный текст в пузыре");
+  check(!bubble() || !bubble().querySelector(".typing"), "после финала точек нет");
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -1169,6 +1234,7 @@ async function s19_project_edit_name_and_color() {
   await s20_foreign_turn_streams();
   await s21_machinery_hidden_steer_labeled();
   await s22_chips_history_and_live_sync();
+  await s23_live_parts_and_segment_sync();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
