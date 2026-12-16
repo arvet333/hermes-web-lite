@@ -280,7 +280,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 59";
+const BUILD = "ver: 60";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -1819,7 +1819,11 @@ async function newSession(){
 const loadPending = new Map();
 const loadAgain = new Set();
 
-/* Окно истории. Строки таблицы — не пузыри: в ленту идут только user/assistant с
+/* Окно истории. Запросы идут с include_compacted=1 (view=display): иначе API отдаёт
+   только ACTIVE-строки (после автосжатия их 276), и старые сообщения до сжатия не
+   видны вовсе — «листаю вверх, а дальше пусто». Display-вид = живые + архивные,
+   по одной строке на логическое сообщение.
+   Строки таблицы — не пузыри: в ленту идут только user/assistant с
    текстом, остальное тул-вызовы/результаты (в «рабочем» чате 60 строк = 7–8 пузырей).
    Открытие: ОДИН запрос на HIST_OPEN строк (быстро), но если в нём больше HIST_RENDER
    видимых пузырей — старые отрезаем, их доберёт автодогрузка у верха (по HIST_PAGE строк
@@ -1912,7 +1916,7 @@ async function loadSessionNow(id, opts){
   try {
     const [meta, r] = await Promise.all([
       api(`/api/sessions/${encodeURIComponent(id)}`, { headers: authHeaders() }).catch(() => null),
-      api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${pageSize}&order=latest`, { headers: authHeaders() }).catch(() => null)
+      api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${pageSize}&order=latest&include_compacted=1`, { headers: authHeaders() }).catch(() => null)
     ]);
     if (meta && meta.ok){
       try { const d = await meta.json(); const s = d.session || d; if (s){ setTitle(s.title || "Новый чат"); rememberSrc(id, s.source); } } catch {}
@@ -2013,7 +2017,7 @@ async function loadOlder(){
     let more = histMore, added = 0, guard = 0, gotAny = false;
     while (more && added < HIST_VISIBLE && guard++ < 8){
       const offset = histMsgs.length;
-      const r = await api(`/api/sessions/${encodeURIComponent(sid)}/messages?limit=${HIST_PAGE}&offset=${offset}&order=latest`,
+      const r = await api(`/api/sessions/${encodeURIComponent(sid)}/messages?limit=${HIST_PAGE}&offset=${offset}&order=latest&include_compacted=1`,
         { headers: authHeaders() });
       if (!r.ok){ toast("Раньше: HTTP " + r.status); break; }
       const d = await r.json();

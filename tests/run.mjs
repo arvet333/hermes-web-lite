@@ -44,7 +44,7 @@ function makeServer() {
     const p = u.pathname, method = (opts.method || "GET").toUpperCase();
     let body = null;
     try { body = opts.body ? JSON.parse(opts.body) : null; } catch {}
-    S.requests.push({ method, path: p, body });
+    S.requests.push({ method, path: p, body, search: u.search });
     if (p === "/session.json") return S.json({ key: "testkey", port: 8642 });
     if (p === "/sessions") {
       return S.json({ object: "list", data: S.sessions.map(s => ({ ...s, message_count: (S.messages[s.id] || []).length })) });
@@ -62,7 +62,8 @@ function makeServer() {
     let m = p.match(/^\/api\/sessions\/([^/]+)\/messages$/);
     if (m) {
       const sid = decodeURIComponent(m[1]);
-      const all = S.messages[sid] || [];
+      const inc = u.searchParams.get("include_compacted") === "1";
+      const all = (S.messages[sid] || []).filter(m => inc || !m.compacted);
       const limit = Number(u.searchParams.get("limit") || 500);
       const offset = Number(u.searchParams.get("offset") || 0);
       const order = u.searchParams.get("order");
@@ -690,6 +691,37 @@ async function s15_chatty_session_trims_to_60_bubbles() {
   dom.window.close();
 }
 
+async function s16_archived_rows_load_with_include_compacted() {
+  console.log("\n16. сжатая история: без include_compacted старые строки не видны — клиент просит display-вид");
+  const srv = makeServer();
+  srv.addSession("cmp1", "Сжатый чат");
+  /* 20 старых строк (сжаты в архив) + 10 живых */
+  for (let i = 0; i < 10; i++) {
+    srv.addMsg("cmp1", { id: i * 2 + 1, role: "user", content: "старый вопрос " + i, timestamp: 1000 + i, compacted: true });
+    srv.addMsg("cmp1", { id: i * 2 + 2, role: "assistant", content: "старый ответ " + i, timestamp: 1000 + i, compacted: true });
+  }
+  for (let i = 0; i < 5; i++) {
+    srv.addMsg("cmp1", { id: 100 + i * 2, role: "user", content: "новый вопрос " + i, timestamp: 2000 + i });
+    srv.addMsg("cmp1", { id: 101 + i * 2, role: "assistant", content: "новый ответ " + i, timestamp: 2000 + i });
+  }
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, {
+    url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "cmp1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install,
+  });
+  const win = W(dom), doc = win.document;
+  await sleep(1000);
+  const reqs = srv.requests.filter(r => r.path.startsWith("/api/sessions/cmp1/messages") && /[?&]limit=/.test(r.search || ""));
+  check(reqs.length >= 1 && reqs.every(r => /include_compacted=1/.test(r.search || "")),
+    "все запросы истории — с include_compacted=1", reqs.map(r => r.search));
+  const bubbles = doc.querySelectorAll("#log .msg").length;
+  check(bubbles === 30, "видны и новые, и архивные пузыри (30 из 30 строк)", bubbles);
+  check(win.eval("histMsgs.length") === 30, "загружены все 30 строк (20 архивных + 10 живых)", win.eval("histMsgs.length"));
+  check(win.eval("histMore") === false, "старее ничего нет");
+  dom.window.close();
+}
+
 (async () => {
   await s1_boot_and_chips();
   await s2_run_and_steer();
@@ -706,6 +738,7 @@ async function s15_chatty_session_trims_to_60_bubbles() {
   await s13_history_opens_with_100_rows();
   await s14_autoload_older_on_scroll_top();
   await s15_chatty_session_trims_to_60_bubbles();
+  await s16_archived_rows_load_with_include_compacted();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
