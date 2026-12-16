@@ -1287,6 +1287,42 @@ async function s28_typing_in_tool_only_chain() {
   dom.window.close();
 }
 
+async function s29_final_persisted_while_live_no_duplicate() {
+  console.log("\n29. финал записался в базу до message.complete — без дубля пузыря и текста");
+  const srv = makeServer();
+  srv.addSession("r1", "Идёт ход", { source: "telegram" });
+  srv.addMsg("r1", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
+  srv.addMsg("r1", { id: 2, role: "assistant", content: "погнали", timestamp: 1001,
+    tool_calls: [{ id: "k1", function: { name: "terminal", arguments: JSON.stringify({ command: "pytest -q" }) } }] });
+  srv.addMsg("r1", { id: 3, role: "tool", tool_call_id: "k1", tool_name: "terminal", content: '{"output":"ok"}', timestamp: 1002 });
+  srv.resumeFor = (sid) => sid === "r1" ? { running: true,
+    pending: [{ admission_id: "admR", status: "started", display_kind: null }], execution_generation: 5 } : {};
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "r1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" }, beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(800);
+  check(doc.querySelectorAll("#log .msg.agent").length === 1, "старт: один живой пузырь");
+  /* финальный ответ успел лечь в базу, но событие message.complete ещё не дошло;
+     тихая перечитка не должна нарисовать историю хода отдельным пузырём */
+  srv.addMsg("r1", { id: 4, role: "assistant", content: "Финальный ответ", timestamp: Date.now() / 1000 });
+  win.eval("loadSession('r1', {silent: true})");
+  await sleep(400);
+  let ags = [...doc.querySelectorAll("#log .msg.agent")];
+  check(ags.length === 1, "после тихой перечитки всё ещё один пузырь (не история+лайв)", ags.length);
+  check((doc.getElementById("log").textContent.match(/Финальный ответ/g) || []).length === 1,
+    "финальный текст в ленте один раз", (doc.getElementById("log").textContent.match(/Финальный ответ/g) || []).length);
+  gw.emit({ session_id: "r1", admission_id: "admR", execution_generation: 5, seq: 1,
+    type: "message.complete", payload: { text: "Финальный ответ", status: "complete" } });
+  await sleep(1600);
+  ags = [...doc.querySelectorAll("#log .msg.agent")];
+  check(ags.length === 1, "после финала и перечитки — один пузырь", ags.length);
+  check((doc.getElementById("log").textContent.match(/Финальный ответ/g) || []).length === 1,
+    "текст финала не задвоился", (doc.getElementById("log").textContent.match(/Финальный ответ/g) || []).length);
+  check(!!ags[0].querySelector(".chip") && ags[0].textContent.includes("погнали"), "чипы и текст хода в том же пузыре");
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -1444,6 +1480,7 @@ async function s19_project_edit_name_and_color() {
   await s26_switch_cache_and_live_reattach();
   await s27_wake_and_click_same_session_no_flicker();
   await s28_typing_in_tool_only_chain();
+  await s29_final_persisted_while_live_no_duplicate();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

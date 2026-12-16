@@ -306,7 +306,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 80";
+const BUILD = "ver: 82";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -356,6 +356,8 @@ const WST = {
   execGen: new Map(),       /* session_id -> execution_generation (нужен session.steer/respond) */
   resumeInfo: new Map(),    /* session_id -> результат session.resume (running/pending — «ход идёт») */
   svcAdm: new Set(),        /* admission_id сервисных ходов (internal_notification и пр.) — в ленту не рисуем */
+  doneAdm: new Set(),       /* уже завершённые admission: запоздавший resume/реплей не должен
+                               заводить новый пустой живой пузырь поверх истории (дубль) */
 };
 
 function wsUrl(){
@@ -668,8 +670,14 @@ function wsForeignAdopt(ev){
   if (WST.svcAdm.has(ad)) return false;
   if (machineryRow(ev.payload)) return false;
   if (WST.runs.get(ad)) return false;    /* транспорт этого хода уже заведён (обрыв/реплей) */
+  if (WST.doneAdm && WST.doneAdm.has(ad)) return false;
   wsForeignRun(sid, ad);
   return true;
+}
+function markDoneAdm(ad){
+  if (!ad) return;
+  WST.doneAdm.add(ad);
+  while (WST.doneAdm.size > 300) WST.doneAdm.delete(WST.doneAdm.values().next().value);
 }
 function wsForeignRun(sid, admissionId){
   mkRun(sid, admissionId);                /* транспорт: кадры -> sseFromRun */
@@ -726,7 +734,7 @@ function wsResumeAdopt(sid, r){
   if (!r || !r.running) return false;
   if (S.runs.has(sid) || S.attaching.has(sid)) return false;
   const ad = wsPendingAdmission(r);
-  if (!ad || WST.svcAdm.has(ad) || WST.runs.get(ad)) return false;
+  if (!ad || WST.svcAdm.has(ad) || WST.runs.get(ad) || WST.doneAdm.has(ad)) return false;
   wsForeignRun(sid, ad);
   const c = S.runs.get(sid);
   if (c && histSid === sid && histMsgs && histMsgs.length) liveSetTurnAfter(c, histMsgs);
@@ -736,6 +744,7 @@ async function wsForeignFinish(ctx, runId, textEl, toolsEl, typingEl){
   const sid = ctx.sid;
   try { await streamUntilDone(ctx, runId, textEl, toolsEl, typingEl); } catch {}
   ctx.done = true; ctx.runEnded = true;
+  markDoneAdm(runId);
   if (ctx.typingEl && ctx.typingEl.parentNode) ctx.typingEl.remove();
   dropCards(ctx);
   if (S.runs.get(sid) === ctx) S.runs.delete(sid);
@@ -866,8 +875,10 @@ function sseFromRun(run, lastSeq, signal){
   return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
 }
 
-async function wsSub(sid){
-  if (WST.subs.has(sid)) return WST.resumeInfo.get(sid) || null;
+async function wsSub(sid, force){
+  /* force: при осознанном открытии/переключении чата перечитываем resume — кэш
+     (running/pending) мог устареть, пока ход закончился или начался новый */
+  if (WST.subs.has(sid) && !force) return WST.resumeInfo.get(sid) || null;
   try {
     const r = await rpc("session.resume", { session_id: sid, omit_messages: true, defer_history: true }, 30000);
     WST.subs.add((r && r.session_id) || sid);
@@ -1435,7 +1446,11 @@ function liveSetTurnAfter(ctx, msgs){
   }
   if (last && last.role === "assistant" && !(Array.isArray(last.tool_calls) && last.tool_calls.length)
       && typeof last.content === "string" && cleanText(last.content)){
-    if (last.id != null) ctx.turnAfterId = last.id;
+    /* Граница уже установлена по user-сообщению этого хода — НЕ трогаем: финальный
+       ответ идущего хода может успеть записаться в базу до message.complete; если
+       сдвинуть границу за него, история нарисует весь ход пузырём, а живой пузырь
+       останется рядом — дубль до перезагрузки. */
+    if (ctx.turnAfterId == null && last.id != null) ctx.turnAfterId = last.id;
     return;
   }
   const after = turnAfterIdOf(msgs);
@@ -1856,11 +1871,20 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
         } else {
           liveCloseText(ctx);
           if (out){
-            const part = liveCurOrNewTextPart(ctx);
-            part.text = out; part.done = true;
-            ctx.text = out; ctx.textBase = 0;
-            paintText(part.el, out, true);
-            ctx.curTextPart = null;
+            /* финальный текст уже мог прийти в пузырь из истории (wsSync слил
+               записанный шаг) — не добавляем второй такой же текстовой части */
+            const lastT = liveLastTextPart(ctx);
+            if (lastT && _n(lastT.text) && _n(lastT.text) === _n(out)){
+              lastT.text = out; lastT.done = true;
+              ctx.text = out; ctx.textBase = 0;
+              paintText(lastT.el, out, true);
+            } else {
+              const part = liveCurOrNewTextPart(ctx);
+              part.text = out; part.done = true;
+              ctx.text = out; ctx.textBase = 0;
+              paintText(part.el, out, true);
+              ctx.curTextPart = null;
+            }
           } else {
             const p = liveLastTextPart(ctx);
             if (p){ ctx.text = p.text; paintText(p.el, p.text, true); }
@@ -2692,7 +2716,7 @@ async function loadSessionNow(id, opts){
   /* поток сессии — и для «чужого» хода: подписываемся на открытый чат (идемпотентно;
      старые api_* гейтвей не резюмит — тихо игнорируем, у них остаётся список/откат) */
   let resumeP = null;
-  if (WS_API && WST.up && !WST.off) resumeP = wsSub(id).catch(() => null);
+  if (WS_API && WST.up && !WST.off) resumeP = wsSub(id, !silent).catch(() => null);
   /* вложение не трогаем при фоновом обновлении: иначе приложенное фото исчезает,
      когда в это время заканчивается чужой прогон */
   if (!silent) clearAttach();
