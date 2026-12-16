@@ -263,12 +263,15 @@ async function s1_boot_and_chips() {
   const agents = [...doc.querySelectorAll("#log .msg.agent")];
   /* история рисует каждый ответ с текстом отдельно (по сообщению на шаг хода) */
   check(logMsgs(dom).length === 6, "шесть пузырей (4 ответа + 2 моих)", logMsgs(dom).length);
+  /* чипы — у своего ответа (как официальный hydration: tool-only шаги прилипают к следующему ответу с текстом) */
   const withChips = agents.filter(a => a.querySelectorAll(".chip").length);
-  check(withChips.length === 1, "чипы ровно в одном пузыре", withChips.length);
-  check(agents.length && agents[agents.length - 1].querySelectorAll(".chip").length === 1,
-    "чипы у последнего ответа", agents.length ? agents[agents.length - 1].querySelectorAll(".chip").length : null);
-  const chipText = withChips.length ? withChips[0].querySelector(".chip").textContent : "";
-  check(chipText.includes("read_file") && chipText.includes("/root/x.txt"), "в чипе имя и путь", chipText);
+  check(withChips.length === 2, "чипы у двух своих ответов (c1 и c2)", withChips.length);
+  const a1 = agents.find(a => a.textContent.includes("делаю"));
+  check(!!a1 && a1.querySelectorAll(".chip").length === 1 && a1.textContent.includes("terminal") && a1.textContent.includes("ls -la"),
+    "у «делаю» чип terminal ls -la", a1 && a1.textContent.slice(0, 60));
+  const a2 = agents.find(a => a.textContent.includes("второй ответ"));
+  check(!!a2 && a2.querySelectorAll(".chip").length === 1 && a2.textContent.includes("read_file") && a2.textContent.includes("/root/x.txt"),
+    "у «второй ответ» чип read_file /root/x.txt", a2 && a2.textContent.slice(0, 60));
   dom.window.close();
 }
 
@@ -953,6 +956,68 @@ async function s21_machinery_hidden_steer_labeled() {
   dom.window.close();
 }
 
+async function s22_chips_history_and_live_sync() {
+  console.log("\n22. чат: чипы при своём ответе (не уезжают под служебное), пропущенные шаги досыпаются в живой пузырь");
+  const srv = makeServer();
+  srv.addSession("c1", "Чат про чипы", { source: "telegram" });
+  srv.addMsg("c1", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
+  srv.addMsg("c1", { id: 2, role: "assistant", content: "", timestamp: 1005,
+    tool_calls: [{ id: "k1", function: { name: "terminal", arguments: '{"command":"ls"}' } }] });
+  srv.addMsg("c1", { id: 3, role: "tool", tool_call_id: "k1", tool_name: "terminal", content: '{"output":"ok"}', timestamp: 1006 });
+  srv.addMsg("c1", { id: 4, role: "assistant", content: "", timestamp: 1007,
+    tool_calls: [{ id: "k2", function: { name: "read_file", arguments: '{"path":"/root/a.txt"}' } }] });
+  srv.addMsg("c1", { id: 5, role: "tool", tool_call_id: "k2", tool_name: "read_file", content: '{"content":"x"}', timestamp: 1008 });
+  srv.addMsg("c1", { id: 6, role: "assistant", content: "Готово — сделал", timestamp: 1010 });
+  srv.addMsg("c1", { id: 7, role: "user", timestamp: 1012, display_kind: "internal_notification",
+    content: "[IMPORTANT: Background process proc_x completed normally (exit code 0).]" });
+  srv.addMsg("c1", { id: 8, role: "assistant", content: "Служебное: всё ок", timestamp: 1015 });
+  srv.addMsg("c1", { id: 9, role: "user", content: "Супер", timestamp: 1020 });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, {
+    url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "c1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install,
+  });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  const agents = [...doc.querySelectorAll("#log .msg.agent")];
+  const done = agents.find(a => (a.textContent || "").includes("Готово — сделал"));
+  const svc = agents.find(a => (a.textContent || "").includes("Служебное: всё ок"));
+  check(!!done && done.querySelectorAll(".chip").length === 2,
+    "оба шага-чипа (k1,k2) у ответа «Готово»", done && done.querySelectorAll(".chip").length);
+  check(!!svc && svc.querySelectorAll(".chip").length === 0, "«Служебное» — отдельный пузырь без чипов", svc && svc.outerHTML.slice(0, 80));
+  check(agents.indexOf(done) < agents.indexOf(svc), "порядок: ответ с чипами раньше «Служебное»");
+  check(doc.querySelectorAll("#log .chip").length === 2, "всего чипов 2", doc.querySelectorAll("#log .chip").length);
+
+  /* ход идёт, экран был погашен: шаг k3 уже записался в базу без нас, потом пришло живое событие k4 */
+  const nowS = Math.floor(Date.now() / 1000) + 1;
+  srv.addMsg("c1", { id: 50, role: "user", content: "ещё вопрос", timestamp: nowS });
+  srv.addMsg("c1", { id: 51, role: "assistant", content: "", timestamp: nowS + 1,
+    tool_calls: [{ id: "k3", function: { name: "terminal", arguments: '{"command":"pip list"}' } }] });
+  srv.addMsg("c1", { id: 52, role: "tool", tool_call_id: "k3", tool_name: "terminal", content: '{"output":"ok"}', timestamp: nowS + 1 });
+  gw.emit({ session_id: "c1", admission_id: "admL", execution_generation: 9, type: "tool.start", seq: 1,
+    payload: { tool_id: "k4", name: "terminal", context: "pwd", args: {} } });
+  await sleep(300);
+  check(win.eval("S.runs.has('c1')") === true, "чужой ход подхвачен (живой пузырь)");
+  const liveBubble = () => [...doc.querySelectorAll("#log .msg.agent")].find(a => (a.textContent || "").includes("pwd"));
+  check(!!liveBubble() && liveBubble().querySelectorAll(".chip").length === 1, "в живом пузыре только новый чип k4", liveBubble() && liveBubble().querySelectorAll(".chip").length);
+  /* вернулись в ленту / тихая перечитка: k3 из истории должен досыпаться в живой пузырь */
+  await ev(dom, "loadSession('c1', {silent: true})");
+  await sleep(400);
+  const lb = liveBubble();
+  check(!!lb && lb.querySelectorAll(".chip").length === 2, "после перечитки в живом пузыре оба чипа (k4 + досыпанный k3)", lb && lb.querySelectorAll(".chip").length);
+  check(!!lb && (lb.textContent || "").includes("pip list"), "досыпанный чип k3 с превью pip list");
+  check(doc.getElementById("log").textContent.includes("ещё вопрос"), "сообщение текущего хода видно");
+  /* финал */
+  srv.addMsg("c1", { id: 60, role: "assistant", content: "Ответ по ходу", timestamp: nowS + 5 });
+  gw.emit({ session_id: "c1", admission_id: "admL", execution_generation: 9, type: "message.complete", seq: 2,
+    payload: { text: "Ответ по ходу", status: "complete" } });
+  await sleep(1700);
+  check(win.eval("S.runs.has('c1')") === false, "финал: живой пузырь снят");
+  check(doc.getElementById("log").textContent.includes("Ответ по ходу"), "финальный ответ в ленте");
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -1103,6 +1168,7 @@ async function s19_project_edit_name_and_color() {
   await s19_project_edit_name_and_color();
   await s20_foreign_turn_streams();
   await s21_machinery_hidden_steer_labeled();
+  await s22_chips_history_and_live_sync();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

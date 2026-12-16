@@ -295,3 +295,39 @@
 - Тест 17 переписан: REST limit=200, нет rpc session.list, дельта по session_ids, deleted_ids,
   active_list → S.busy → жёлтая точка, busy→idle: открытый чат → нет точки, фоновый a2 → dot done;
   новый чат сразу в списке. Итог 129 ok, 0 fail.
+
+## Чат: части сообщений и живой пузырь (ver 72, 16.12) — разбор официального чата
+
+Официальный чат (apps/desktop):
+- hydration.ts: каждая строка → ChatMessage с `parts`: reasoning, commentary-текст, reply-текст,
+  tool-call части (чипы) ИЗ ЭТОГО сообщения; tool-only ассистентские строки копятся в
+  `pendingToolParts` и прилипают к следующему ответу с текстом (или отдельным пузырём);
+  role=tool строки только дают результат/статус (ok/err) чипам и args; content у них шлётся
+  лишь для write_file/patch/clarify; row с display_kind=hidden не рисуется.
+- Живой ход: session.resume отдаёт `inflight` + поток с `turn_id`/`segment`/`offset`;
+  клиент склеивает персистированную часть и стрим по этой идентичности; на реконнекте —
+  session.events.since(last_seen), busy — session.active_list; после финала — сверка с историей.
+- steer: display_kind=steer, `steer_display_text` срезает обёртку; internal_notification
+  у нас скрыт полностью (как просил пользователь), process_complete у официала — серый
+  системный ряд «background process finished».
+
+Наши правки (ver 72):
+- renderHistory: чипы per-message. pending (assistant без текста с tool_calls → чипы в pending);
+  следующий assistant с текстом получает bubble [tools(pending+own)][md]; user / конец
+  истории → flushPending (отдельный пузырь с чипами). Убраны turnChips/chipsAnchor.
+  Причина: раньше все чипы хода висели на последнем assistant ДО следующего user → «Служебное»
+  (ответ на скрытое уведомление, после финала) забирало все чипы; а если последним был user,
+  чаты прошедшего хода пропадали (chipsAnchor = -1).
+- wsSyncCtxChips(ctx, msgs): чипы, записанные в базу ПОСЛЕ подхвата (ts >= startedAt/1000-1,
+  их renderHistory прячет из истории), досыпаются в живой пузырь по tool_call id (dup по
+  ctx.toolIds не будет; ok обновляется, пока не был известен). Зовётся из loadSessionNow
+  (после тихой перечитки), wsOnReady (ctx активен → silent load), visibilitychange (вернулись —
+  silent load). Чипы в кадрах: frame(tool.started/completed, {toolId: p.tool_id||p.tool_call_id});
+  streamEvents хранит id в ctx.tools, tick/err ставит по индексу своего чипа.
+- applyBusySet: busy→idle при активном ctx → prompt.receipt; terminal → runFinish (не зависаем,
+  если message.complete пропустили в фоне).
+- Тест 1 обновлён (чипы у двух ответов: c1 у «делаю», c2 у «второй ответ»); тест 22: история
+  «Готово» (2 чипа) / «Служебное» без чипов + порядок; чужой ход: живой пузырь k4, тихая
+  перечитка досыпает k3 в живой пузырь (pip list), финал снимает пузырь. Итого 140 ok, 0 fail.
+  Живой рендер: пузырь ответа с 16 чипами, «Служебное (live71.mjs)» — отдельный без чипов,
+  текущий ход — agent с 18 чипами.

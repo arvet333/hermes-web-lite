@@ -306,7 +306,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 71";
+const BUILD = "ver: 72";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -509,10 +509,22 @@ function applyBusySet(ids){
     if (busy.has(id) || S.runs.has(id)) continue;
     if (id === cur && chatOnScreen()) markSeen(id); else markDone(id);
   }
-  if (cur && prev.has(cur) && !busy.has(cur) && !S.runs.has(cur)){
-    clearBusyMark();
-    const fresh = now - (S.finishedAt.get(cur) || 0) < FINISH_GRACE_MS;
-    if (!pending && !getText() && !fresh) loadSession(cur, { silent: true });
+  if (cur && prev.has(cur) && !busy.has(cur)){
+    const c = S.runs.get(cur);
+    if (c && !c.done && c.runId){
+      /* message.complete могли пропустить (экран погашен/обрыв), а ход уже кончился:
+         подтверждаем по receipt и закрываем прогон, иначе живой пузырь зависнет */
+      const rid = c.runId;
+      rpc("prompt.receipt", { session_id: cur, admission_id: rid }, 10000).then(rec => {
+        if (!rec || rec.status !== "terminal") return;
+        const tr = WST.runs.get(rid);
+        if (tr && !tr.done) runFinish(tr, termOf(rec.outcome), tr.text);
+      }).catch(() => {});
+    } else if (!c){
+      clearBusyMark();
+      const fresh = now - (S.finishedAt.get(cur) || 0) < FINISH_GRACE_MS;
+      if (!pending && !getText() && !fresh) loadSession(cur, { silent: true });
+    }
   }
   S.busyPrev = busy;
   syncBusyMark(prev);
@@ -727,11 +739,13 @@ function wsOnEvent(ev){
   } else if (t === "tool.start"){
     /* у гейтвея превью аргументов лежит в context (name/context/args), а не в preview */
     frame(run, "tool.started", { tool: p.name || p.tool_name || "tool",
+      toolId: p.tool_id || p.tool_call_id || "",
       preview: p.context || p.preview || p.args_text || "" });
   } else if (t === "tool.complete"){
     const bad = !!(p.is_error || p.error);
     frame(run, bad ? "tool.failed" : "tool.completed",
-      { tool: p.name || p.tool_name, error: bad ? (p.error || "ошибка инструмента") : null });
+      { tool: p.name || p.tool_name, toolId: p.tool_id || p.tool_call_id || "",
+        error: bad ? (p.error || "ошибка инструмента") : null });
   } else if (t === "message.complete"){
     const st = p.status || "complete";
     const out = typeof p.text === "string" ? p.text : (typeof p.content === "string" ? p.content : run.text);
@@ -862,7 +876,9 @@ async function wsOnReady(){
   /* после реконнекта (сон/фон) база могла уйти вперёд — перечитать и открытый чат */
   if (wsEverUp){
     const sid = S.sessionId;
-    if (sid && !S.runs.has(sid) && !getText() && !pending) loadSession(sid, { silent: true });
+    const c = sid ? S.runs.get(sid) : null;
+    if (sid && (c && !c.done)) loadSession(sid, { silent: true });      /* досыпаем пропущенные шаги в живой пузырь */
+    else if (sid && !S.runs.has(sid) && !getText() && !pending) loadSession(sid, { silent: true });
   }
   wsEverUp = true;
 }
@@ -1155,7 +1171,7 @@ function chipsFromHistory(msgs){
       } catch {}
       const pv = String(pvRaw).replace(/\s+/g, " ").trim().slice(0, 110);
       const id = c && c.id ? String(c.id) : "";
-      return { name: f.name || "tool", pv, ok: res.has(id) ? res.get(id) : null };
+      return { id, name: f.name || "tool", pv, ok: res.has(id) ? res.get(id) : null };
     }));
   }
   return out;
@@ -1175,6 +1191,39 @@ function chipsAnchor(msgs, liveNow){
   return (lastVisible >= 0 && lastAssistant === lastVisible) ? lastAssistant : -1;
 }
 
+/* Ход идёт, а экран был погашен/мы переподключились: тул-колы, которые успели записаться
+   в историю ПОСЛЕ подхвата (ts >= liveFrom — renderHistory их скрывает, чтобы не двоить с
+   живым пузырём), досыпаем чипами в живой пузырь по id инструмента. Раньше они пропадали. */
+function wsSyncCtxChips(ctx, msgs){
+  if (!ctx || ctx.done || !Array.isArray(msgs)) return;
+  const from = (ctx.startedAt || 0) / 1000 - 1;
+  const chipsById = chipsFromHistory(msgs);
+  for (const m of msgs){
+    if (m.role !== "assistant" || !Array.isArray(m.tool_calls)) continue;
+    if (!(typeof m.timestamp === "number" && m.timestamp >= from)) continue;
+    for (const c of chipsById.get(String(m.id)) || []){
+      const tid = String(c.id || "");
+      ctx.tools = ctx.tools || [];
+      ctx.toolIds = ctx.toolIds || new Set();
+      const idx = tid ? ctx.tools.findIndex(t => t && t.id === tid) : -1;
+      if (idx >= 0){
+        const cur = ctx.tools[idx];
+        if (c.ok != null && cur.ok == null){
+          cur.ok = c.ok;
+          const chipEls = ctx.toolsEl ? ctx.toolsEl.querySelectorAll(".chip") : [];
+          const mark = chipEls[idx] && chipEls[idx].querySelector(".mark,.tick,.err");
+          if (mark){ mark.textContent = c.ok ? "✓" : "✗"; mark.className = c.ok ? "tick" : "err"; }
+        }
+        continue;
+      }
+      if (tid && ctx.toolIds.has(tid)) continue;
+      if (tid) ctx.toolIds.add(tid);
+      ctx.tools.push({ id: tid, name: c.name, pv: c.pv, ok: c.ok });
+      if (ctx.toolsEl) ctx.toolsEl.insertAdjacentHTML("beforeend",
+        chipHtml({ name: c.name, pv: c.pv, ok: c.ok }));
+    }
+  }
+}
 function renderHistory(msgs, animate, more){
   const frag = document.createDocumentFragment();
   renderTarget = frag;
@@ -1189,48 +1238,64 @@ function renderHistory(msgs, animate, more){
   const liveFrom = (liveCtx && !liveCtx.done && liveCtx.startedAt) ? liveCtx.startedAt / 1000 : 0;
   const shownMsgs = (msgs || []).filter(m => !machineryRow(m) && !(liveFrom && m.role === "assistant"
     && typeof m.timestamp === "number" && m.timestamp >= liveFrom - 1));
+  /* Чипы — как у официального клиента (hydration: tool-only ассистентские строки копятся
+     в pendingToolParts и прилипают к СЛЕДУЮЩЕМУ ответу с текстом; каждый ответ с текстом —
+     свой пузырь). Раньше собирали все чипы хода в последний пузырь до следующего user-а —
+     из-за этого после финального ответа «Служебное: …» (ответ на скрытое уведомление)
+     забирал все чипы хода и они рисовались ПОСЛЕ финала; а когда последним был вопрос
+     пользователя, чипы прошлого хода пропадали вовсе (chipsAnchor=-1). */
   const chipsById = chipsFromHistory(shownMsgs);
-  /* Один ход = один пузырь с чипами, как в живом виде: у хода бывает 4–10 ассистентских
-     сообщений, и чипы всех шагов собираются в последний пузырь хода. */
-  const turnChips = new Map();
-  let acc = null;
-  shownMsgs.forEach((m, i) => {
-    if (m.role === "user"){ if (acc && acc.chips.length) turnChips.set(acc.last, acc.chips); acc = null; return; }
-    if (m.role !== "assistant") return;
-    if (!acc) acc = { last: null, chips: [] };
-    const ch = chipsById.get(String(m.id));
-    if (ch) acc.chips.push(...ch);
-    acc.last = i;
-  });
-  if (acc && acc.chips.length) turnChips.set(acc.last, acc.chips);
-  const chipsIdx = chipsAnchor(shownMsgs, !!(liveCtx && !liveCtx.done));
-
-  shownMsgs.forEach((m, idx) => {
-    if (m.role !== "user" && m.role !== "assistant") return;
+  const mkChipBox = (chips) => {
+    const box = document.createElement("div");
+    box.className = "tools";
+    box.innerHTML = chips.map(chipHtml).join("");
+    return box;
+  };
+  let pending = [];     /* чипы шагов без текста (ожидают ответа, к которому прилипнуть) */
+  const flushPending = () => {
+    if (!pending.length) return;
+    const el = bubble("agent");
+    el.appendChild(mkChipBox(pending));
+    pending = [];
+  };
+  for (const m of shownMsgs){
+    if (m.role !== "user" && m.role !== "assistant") continue;
     const raw = typeof m.content === "string" ? m.content
       : (Array.isArray(m.content) ? m.content.map(p => p && p.text ? p.text : "").join("\n") : "");
     const text = cleanText(raw);
-    const chips = (idx === chipsIdx) ? (turnChips.get(idx) || null) : null;
-    /* ответ без текста (весь ход — тулколы) не выбрасываем, если к нему есть чипы */
-    if (!text && !(chips && chips.length)) return;
-    const el = bubble(m.role === "user" ? "user" : "agent");
+    if (m.role === "assistant"){
+      const own = chipsById.get(String(m.id)) || [];
+      if (!text){
+        if (own.length) pending.push(...own);   /* шаг-тулкол без текста: чипы ждут ответа */
+        continue;
+      }
+      const el = bubble("agent");
+      const all = pending.concat(own);
+      pending = [];
+      if (all.length) el.appendChild(mkChipBox(all));
+      if (text){
+        const tEl = document.createElement("div");
+        tEl.innerHTML = md(text);
+        el.appendChild(tEl);
+      }
+      continue;
+    }
+    /* пользователь: висящие чипы (ход без текста / прерван) — отдельным пузырём выше */
+    flushPending();
+    if (!text && !(m.display_kind === "steer" || /^\[OUT-OF-BAND USER MESSAGE/.test(raw))) continue;
+    const el = bubble("user");
     /* «на ходу» (уточнение в идущий ход): в базе это display_kind=steer с обёрткой
        [OUT-OF-BAND USER MESSAGE …] — cleanText её срезает, а метку над пузырём
        (CSS .msg.user.steer::before) возвращаем здесь, иначе после перечитки истории
        индикатор пропадал (живой steer() метку ставил, история — нет). */
-    if (m.role === "user" && (m.display_kind === "steer" || /^\[OUT-OF-BAND USER MESSAGE/.test(raw))) el.classList.add("steer");
-    if (chips && chips.length){
-      const box = document.createElement("div");
-      box.className = "tools";
-      box.innerHTML = chips.map(chipHtml).join("");
-      el.appendChild(box);
-    }
+    if (m.display_kind === "steer" || /^\[OUT-OF-BAND USER MESSAGE/.test(raw)) el.classList.add("steer");
     if (text){
       const tEl = document.createElement("div");
       tEl.innerHTML = md(text);
       el.appendChild(tEl);
     }
-  });
+  }
+  flushPending();   /* ход в процессе: уже записанные шаги видны отдельным пузырём с чипами */
   renderTarget = null;
   const anchor = renderAnchor; renderAnchor = 0;
   log.replaceChildren(frag);   /* единственная подмена: лента не бывает пустой или недорисованной */
@@ -1354,18 +1419,24 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
         const now = Date.now();
         if (now - painted > 55){ painted = now; paintText(ctx.textEl || textEl, ctxShown(ctx), false); scrollBottom(); }
       } else if (event === "tool.started"){
-        ctx.tools.push({ name: ev.tool || ev.tool_name || "tool", pv: ev.preview || "", ok: null });
+        const tid = String(ev.toolId || "");
+        if (tid){ ctx.toolIds = ctx.toolIds || new Set(); if (ctx.toolIds.has(tid)) continue; ctx.toolIds.add(tid); }
+        ctx.tools.push({ id: tid, name: ev.tool || ev.tool_name || "tool", pv: ev.preview || "", ok: null });
         const chip = document.createElement("div");
         chip.className = "chip";
         chip.innerHTML = `<span>⚙</span><b>${escapeHtml(ev.tool || ev.tool_name || "tool")}</b>` +
           `<span class="pv">${escapeHtml(ev.preview || "")}</span><span class="mark">…</span>`;
         toolsEl.appendChild(chip); scrollBottom();
       } else if (event === "tool.completed" || event === "tool.failed"){
-        if (ctx.tools.length) ctx.tools[ctx.tools.length - 1].ok = !(event === "tool.failed" || ev.error);
-        const marks = toolsEl.querySelectorAll(".chip .mark");
-        const mark = marks[marks.length - 1];
+        const bad = event === "tool.failed" || ev.error;
+        const tid = String(ev.toolId || "");
+        let k = tid ? ctx.tools.findIndex(t => t && t.id === tid) : -1;
+        if (k < 0) k = ctx.tools.length - 1;
+        if (k >= 0 && ctx.tools[k]) ctx.tools[k].ok = !bad;
+        const chipEls = toolsEl.querySelectorAll(".chip");
+        const chip = k >= 0 ? chipEls[k] : chipEls[chipEls.length - 1];
+        const mark = chip && chip.querySelector(".mark,.tick,.err");
         if (mark){
-          const bad = event === "tool.failed" || ev.error;
           mark.textContent = bad ? "✗" : "✓";
           mark.className = bad ? "err" : "tick";
         }
@@ -2322,6 +2393,9 @@ async function loadSessionNow(id, opts){
   } else {
     setRunning(false);
   }
+  /* подхвачен/идущий прогон: досыпаем в живой пузырь чипы, которые уже в истории */
+  const liveNow = S.runs.get(id);
+  if (liveNow && !liveNow.done) wsSyncCtxChips(liveNow, histMsgs);
   updateSendButton();
   flushCards();
   pinBottom();
@@ -3122,6 +3196,9 @@ async function boot(){
       kickRuns(true);
       if (WS_API && WST.up){ wsFullAt = 0; loadSessionList(); wsActiveSoon(); }   /* сокет мог отстать за время сна */
       else refreshListIfOpen();
+      /* открытый чат шёл в фоне: досыпаем шаги, записанные без нас (чипы в живой пузырь) */
+      if (WS_API && S.sessionId && S.runs.has(S.sessionId) && !S.runs.get(S.sessionId).done)
+        loadSession(S.sessionId, { silent: true });
     } else {
       /* уходя в фон, отпускаем SSE: iOS всё равно его усыпит, а так цикл сразу начнёт переподключение */
       for (const ctx of S.runs.values()){ if (ctx.abort){ try { ctx.abort.abort(); } catch {} } }
