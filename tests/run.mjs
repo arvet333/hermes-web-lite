@@ -166,10 +166,12 @@ function makeGateway(srv) {
         execution_generation: m.params.execution_generation });
       if (m.method === "session.list") {
         const stored = m.params && m.params.scope === "stored";
+        const picker = !!(m.params && m.params.picker);
         return this._reply(m.id, { scope: stored ? "stored" : "live", next_cursor: null,
-          sessions: srv.sessions.map(x => ({ id: x.id, session_id: x.id, title: x.title || "", source: x.source || "api_server",
-            started_at: x.started_at || 0, last_active_at: x.last_active || 0,
-            message_count: (srv.messages[x.id] || []).length, running: !!x.running })) });
+          sessions: srv.sessions.map(x => Object.assign({ id: x.id, session_id: x.id, title: x.title || "",
+            source: x.source || "api_server", started_at: x.started_at || 0,
+            message_count: (srv.messages[x.id] || []).length, running: !!x.running },
+            picker ? { last_active_at: x.last_active || 0, preview: "", last_reply: "" } : {})) });
       }
       if (m.method === "prompt.receipt") return this._reply(m.id, Object.assign({ admission_id: m.params.admission_id }, G.receipt));
       this._reply(m.id, {});
@@ -732,8 +734,12 @@ async function s16_archived_rows_load_with_include_compacted() {
 async function s17_list_via_ws() {
   console.log("\n17. список сессий и «в работе» — по сокету: session.list + событие sessions.changed, без REST-опроса");
   const srv = makeServer();
-  srv.addSession("a1", "Первый чат"); srv.addMsg("a1", { id: 1, role: "user", content: "раз", timestamp: 1000 });
-  srv.addSession("a2", "Второй чат"); srv.addMsg("a2", { id: 2, role: "user", content: "два", timestamp: 2000 });
+  /* a1 старше по началу, но последняя активность у него свежее (как у открытого чата):
+     сортировка обязана идти по last_active_at, а не по started_at */
+  srv.addSession("a1", "Первый чат", { started_at: 1000, last_active: 9000 });
+  srv.addMsg("a1", { id: 1, role: "user", content: "раз", timestamp: 1000 });
+  srv.addSession("a2", "Второй чат", { started_at: 5000, last_active: 4000 });
+  srv.addMsg("a2", { id: 2, role: "user", content: "два", timestamp: 2000 });
   const gw = makeGateway(srv);
   const dom = await boot(srv, {
     url: "http://127.0.0.1:8080/",
@@ -752,6 +758,11 @@ async function s17_list_via_ws() {
   check(!srv.requests.some(r => r.path === "/api/sessions" && /limit=120/.test(r.search || "")),
     "REST /api/sessions?limit=120 не вызывался");
   check(doc.querySelectorAll("#sessions .srow").length === 2, "в списке 2 строки", doc.querySelectorAll("#sessions .srow").length);
+  check(gw.sent.filter(m => m.method === "session.list" && m.params && m.params.picker === true).length >= 2,
+    "session.list запрошен с picker:true (иначе нет last_active_at — список сортируется неверно)");
+  const row1 = doc.querySelector("#sessions .srow");
+  check(!!row1 && (row1.textContent || "").includes("Первый чат"),
+    "первой стоит свежая по last_active_at строка (а не по started_at)", row1 && row1.textContent.slice(0, 40));
 
   /* sessions.changed -> список обновляется сам */
   srv.addSession("a3", "Третий чат"); srv.addMsg("a3", { id: 3, role: "user", content: "три", timestamp: 3000 });

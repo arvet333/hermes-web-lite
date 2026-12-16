@@ -152,3 +152,7 @@
 - Из «чужого» хода: `sessions.changed` → список обновлён → у открытой сессии running
   сменился true→false (и это не наш прогон) → silent-перечитка чата (замена busy→idle
   из старого syncLive).
+
+- ⚠️ `picker:true` обязателен: без него в stored-строках НЕТ `last_active_at` (и preview/
+  last_reply). С `picker:false` сортировка уходила на `started_at`, и открытая сессия
+  (started 5 дек) выпадала из топ-60 — «пропала из списка». Разница по времени ~0.1 с.
