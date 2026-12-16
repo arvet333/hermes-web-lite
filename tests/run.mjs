@@ -146,9 +146,11 @@ function makeGateway(srv) {
       }
       if (m.method === "session.resume") {
         const sid = m.params.session_id;
-        if (!srv.sessions.some(x => x.id === sid)) return this._deliver(JSON.stringify({ jsonrpc: "2.0", id: m.id,
+        const row = srv.sessions.find(x => x.id === sid);
+        if (!row || row.resume_not_found) return this._deliver(JSON.stringify({ jsonrpc: "2.0", id: m.id,
           error: { code: 4001, message: "not_found", data: { reason: "not_found" } } }));
-        return this._reply(m.id, { session_id: sid, stored_session_id: sid, messages: [], message_count: 0 });
+        return this._reply(m.id, { session_id: sid, stored_session_id: sid, messages: [], message_count: 0,
+          execution_generation: 7 });
       }
       if (m.method === "prompt.submit") {
         const aid = "adm" + (++G.adm);
@@ -158,7 +160,8 @@ function makeGateway(srv) {
         return;
       }
       if (m.method === "session.interrupt") return this._reply(m.id, { status: "interrupted" });
-      if (m.method === "session.steer") return this._reply(m.id, { ok: true });
+      if (m.method === "session.steer") return this._reply(m.id, { status: "queued", text: m.params.text,
+        execution_generation: m.params.execution_generation });
       if (m.method === "prompt.receipt") return this._reply(m.id, Object.assign({ admission_id: m.params.admission_id }, G.receipt));
       this._reply(m.id, {});
     }
@@ -423,8 +426,8 @@ async function s8_ws_run() {
     const emit = (ev) => gw.emit(Object.assign({ session_id: sub.sid }, ev));
     emit({ type: "session.info", seq: 1, payload: { stored_session_id: sub.sid, pending: [{ admission_id: sub.aid }] } });
     emit({ type: "message.start", seq: 2, payload: { turn_id: "t1" } });
-    emit({ type: "tool.start", seq: 3, payload: { tool_id: "c1", name: "terminal", preview: "date" } });
-    emit({ type: "tool.complete", seq: 4, payload: { tool_id: "c1", name: "terminal" } });
+    emit({ type: "tool.start", seq: 3, payload: { tool_id: "c1", name: "terminal", context: "date", args: {} } });
+    emit({ type: "tool.complete", seq: 4, payload: { tool_id: "c1", name: "terminal", is_error: false } });
     emit({ type: "message.delta", seq: 5, payload: { text: "готово " } });
     emit({ type: "message.delta", seq: 6, payload: { text: "из сокета" } });
     emit({ type: "message.complete", seq: 7, payload: { text: "готово из сокета", status: "complete" } });
@@ -450,6 +453,9 @@ async function s8_ws_run() {
   await sleep(900);
   check(doc.getElementById("log").textContent.includes("готово из сокета"), "поток из WS дорисован в ленте");
   check(doc.querySelectorAll("#log .chip").length === 1, "чип инструмента из tool.start", doc.querySelectorAll("#log .chip").length);
+  const pv = doc.querySelector("#log .chip .pv");
+  check(!!pv && pv.textContent.includes("date"), "в чипе видно превью из context (а не пусто)", pv && pv.textContent);
+  check(!!doc.querySelector("#log .chip .tick"), "галочка из is_error:false — ✓", doc.querySelector("#log .chip") && doc.querySelector("#log .chip").outerHTML);
   check(!srv.requests.some(r => r.path === "/v1/runs"), "REST /v1/runs не использовался");
   check(gw.sent.some(m => m.method === "prompt.submit" && m.params.text === "привет" && m.params.submission_id),
     "prompt.submit ушёл с submission_id", gw.sent.filter(m => m.method === "prompt.submit"));
@@ -498,15 +504,17 @@ async function s9_ws_clarify() {
   dom.window.close();
 }
 
-async function s10_telegram_session_stays_old_path() {
-  console.log("\n10. телеграмная сессия: ход уходит старым путём (в тг не эхо)");
+async function s10_telegram_session_goes_ws() {
+  console.log("\n10. телеграмная сессия: ход через сокет (REST её больше не принимает — 409)");
   const srv = makeServer();
   srv.addSession("tg1", "Телеграмный чат", { source: "telegram" });
-  srv.onRun = (run) => {
-    run.frames = [{ event: "run.completed", run_id: run.id, seq: 1, output: "ок" }];
-    run.status = "running"; setTimeout(() => { run.status = "completed"; }, 60);
-  };
   const gw = makeGateway(srv);
+  gw.afterPrompt = (sub) => {
+    gw.emit({ session_id: sub.sid, type: "message.complete", seq: 1, execution_generation: 9,
+      payload: { text: "ок-тг", status: "complete" } });
+    srv.addMsg(sub.sid, { id: 10, role: "user", content: sub.text, timestamp: 1100 });
+    srv.addMsg(sub.sid, { id: 11, role: "assistant", content: "ок-тг", timestamp: 1110 });
+  };
   const dom = await boot(srv, {
     url: "http://127.0.0.1:8080/",
     prefillLocalStorage: { hl_sess: "tg1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
@@ -519,10 +527,75 @@ async function s10_telegram_session_stays_old_path() {
   doc.getElementById("input").textContent = "проверка";
   doc.getElementById("input").dispatchEvent(new win.Event("input", { bubbles: true }));
   ev(dom, "send()");
+  await sleep(1000);
+  check(gw.sent.some(m => m.method === "prompt.submit" && m.params.session_id === "tg1"),
+    "prompt.submit ушёл в сокет по телеграмной сессии", gw.sent.filter(m => m.method === "prompt.submit"));
+  check(!srv.requests.some(r => r.path === "/v1/runs" && r.method === "POST"), "REST /v1/runs не использовался");
+  check(doc.getElementById("log").textContent.includes("ок-тг"), "ответ из сокета дорисован в ленте");
+  dom.window.close();
+}
+
+async function s11_api_session_falls_back_to_rest() {
+  console.log("\n11. старая api_*-сессия: гейтвей её не резюмит — тихий откат на REST");
+  const srv = makeServer();
+  srv.addSession("api_old", "Старая API-сессия", { source: "api_server" });
+  srv.sessions[0].resume_not_found = true;
+  srv.onRun = (run) => {
+    run.frames = [{ event: "run.completed", run_id: run.id, seq: 1, output: "ок-rest" }];
+    run.status = "running"; setTimeout(() => { run.status = "completed"; }, 60);
+  };
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, {
+    url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_sess: "api_old", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install,
+  });
+  const win = W(dom), doc = win.document;
+  await sleep(400);
+  await ev(dom, "loadSession('api_old')");
+  await sleep(400);
+  doc.getElementById("input").textContent = "привет";
+  doc.getElementById("input").dispatchEvent(new win.Event("input", { bubbles: true }));
+  ev(dom, "send()");
   await sleep(900);
   check(!gw.sent.some(m => m.method === "prompt.submit"), "в сокет prompt.submit не пошёл");
-  check(srv.requests.some(r => r.path === "/v1/runs" && r.method === "POST"), "ушло через REST /v1/runs (api_server)");
-  check(win.eval("JSON.stringify(SRC)").includes('"tg1":"telegram"'), "источник сессии запомнен", win.eval("JSON.stringify(SRC)"));
+  check(srv.requests.some(r => r.path === "/v1/runs" && r.method === "POST"), "ушло через REST /v1/runs");
+  dom.window.close();
+}
+
+async function s12_steer_passes_generation() {
+  console.log("\n12. /steer в WS-прогоне: уходит с execution_generation (иначе 4001→409)");
+  const srv = makeServer();
+  srv.addSession("st1", "Чат для стира", { source: "local" });
+  const gw = makeGateway(srv);
+  let release = null;
+  gw.afterPrompt = (sub) => {
+    gw.emit({ session_id: sub.sid, type: "message.start", seq: 1, payload: { turn_id: "t1" } });
+    release = () => gw.emit({ session_id: sub.sid, type: "message.complete", seq: 2,
+      payload: { text: "итог", status: "complete" } });
+  };
+  const dom = await boot(srv, {
+    url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_sess: "st1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install,
+  });
+  const win = W(dom), doc = win.document;
+  await sleep(400);
+  await ev(dom, "loadSession('st1')");
+  await sleep(400);
+  doc.getElementById("input").textContent = "раз";
+  doc.getElementById("input").dispatchEvent(new win.Event("input", { bubbles: true }));
+  ev(dom, "send()");
+  await sleep(700);
+  await ev(dom, 'steer("поправка")');
+  await sleep(400);
+  const st = gw.sent.find(m => m.method === "session.steer");
+  check(!!st && st.params.text === "поправка", "session.steer ушёл в сокет", st && st.params);
+  check(!!st && st.params.execution_generation === 7, "в нём execution_generation из resume", st && st.params.execution_generation);
+  check(!doc.getElementById("toast").textContent.includes("не принимает"),
+    "нет тоста «прогон уже не принимает уточнения»", doc.getElementById("toast").textContent);
+  if (release) release();
+  await sleep(300);
   dom.window.close();
 }
 
@@ -536,7 +609,9 @@ async function s10_telegram_session_stays_old_path() {
   await s7_busy_after_finish();
   await s8_ws_run();
   await s9_ws_clarify();
-  await s10_telegram_session_stays_old_path();
+  await s10_telegram_session_goes_ws();
+  await s11_api_session_falls_back_to_rest();
+  await s12_steer_passes_generation();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

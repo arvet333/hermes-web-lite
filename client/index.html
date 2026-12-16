@@ -280,7 +280,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 56";
+const BUILD = "ver: 57";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -314,13 +314,12 @@ function authHeaders(extra){ return Object.assign({ "Authorization": "Bearer " +
 const WS_API = qs.get("api") !== "1" && typeof WebSocket !== "undefined";
 /* версия клиента для гейтвея: только [A-Za-z0-9._-], без пробелов (иначе session.create -> 4001) */
 const WS_VER = String(BUILD || "1").replace(/[^0-9A-Za-z._-]/g, "") || "1";
-/* «Дом» сессии. У телеграмной сессии дом — тг-чат: ход через сокет гейтвей
-   доставляет туда, откуда чат родом. Поэтому в такие сессии (как и раньше в
-   старом клиенте) пишем старым путём через api_server — ответ только к нам. */
+/* Источник сессии (local/telegram/api_server/...) — только для справки/отладки.
+   Ход в ЛЮБУЮ сессию идёт сокетом: старый путь через api_server чужие сессии больше
+   не принимает (после обновления /v1/runs отвечает 409 permission_denied), а откат на
+   REST остаётся лишь там, где сам сокет отказал (старые api_* — not_found). */
 const SRC = {};
-const SRC_LOCAL = new Set(["local", "gui", "webapp", "desktop", "tui", "cli", "api_server"]);
 function rememberSrc(id, src){ if (id && src) SRC[String(id)] = String(src).toLowerCase(); }
-function srcAllowsWs(id){ const s = SRC[String(id)]; return !s || SRC_LOCAL.has(s); }
 const WST = {
   ws: null, gen: 0, up: false, tries: 0, timer: null, off: false,
   nid: 0, pend: new Map(),
@@ -328,6 +327,7 @@ const WST = {
   runs: new Map(),          /* runId (admission_id) -> прогон */
   bySid: new Map(),         /* session_id -> runId */
   sreq: new Map(),          /* id серверного запроса -> {id, kind, sid, qid, questions} */
+  execGen: new Map(),       /* session_id -> execution_generation (нужен session.steer/respond) */
 };
 
 function wsUrl(){
@@ -462,15 +462,20 @@ function wsOnEvent(ev){
   const s = typeof ev.seq === "number" ? ev.seq : 0;
   if (s && s <= run.gwSeq) return;
   if (s) run.gwSeq = s;
+  if (typeof ev.execution_generation === "number") WST.execGen.set(sid, ev.execution_generation);
   const p = ev.payload || {};
   if (t === "message.delta"){
     if (p.text == null) return;
     run.text += p.text;
     frame(run, "message.delta", { delta: p.text });
   } else if (t === "tool.start"){
-    frame(run, "tool.started", { tool: p.name || "tool", preview: p.preview || p.args_text || "" });
+    /* у гейтвея превью аргументов лежит в context (name/context/args), а не в preview */
+    frame(run, "tool.started", { tool: p.name || p.tool_name || "tool",
+      preview: p.context || p.preview || p.args_text || "" });
   } else if (t === "tool.complete"){
-    frame(run, p.error ? "tool.failed" : "tool.completed", { tool: p.name, error: p.error || null });
+    const bad = !!(p.is_error || p.error);
+    frame(run, bad ? "tool.failed" : "tool.completed",
+      { tool: p.name || p.tool_name, error: bad ? (p.error || "ошибка инструмента") : null });
   } else if (t === "message.complete"){
     const st = p.status || "complete";
     const out = typeof p.text === "string" ? p.text : (typeof p.content === "string" ? p.content : run.text);
@@ -547,6 +552,7 @@ async function wsSub(sid){
   try {
     const r = await rpc("session.resume", { session_id: sid, omit_messages: true, defer_history: true }, 30000);
     WST.subs.add((r && r.session_id) || sid);
+    if (r && typeof r.execution_generation === "number") WST.execGen.set(sid, r.execution_generation);
   } catch (e){
     /* старые api_* сессии канонический гейтвей не знает — им родной api_server */
     if (e && (e.code === 4001 || /not_found|permission_denied|resume required/i.test(e.message || ""))){
@@ -643,7 +649,6 @@ async function wsApi(path, method, opts){
   if (p === "/v1/runs" && method === "POST"){
     const sid = body && body.session_id;
     if (!sid) throw Object.assign(new Error("нет session_id"), { fallback: true });
-    if (!srcAllowsWs(sid)) throw Object.assign(new Error("сессия чужой платформы — старым путём"), { fallback: true });
     if (wsHasImage(body.input)) toast("Картинки через сокет пока не отправляются — текст ушёл без неё", 5000);
     await wsSub(sid);
     const r = await rpc("prompt.submit", { session_id: sid, text: wsInputText(body.input),
@@ -706,9 +711,13 @@ async function wsApi(path, method, opts){
       const r = await rpc("session.interrupt", { session_id: sid }, 20000).catch(() => null);
       return jres({ status: (r && r.status) || "interrupted" });
     }
-    const r = await rpc("session.steer", { session_id: sid, text: (body && body.input) || "" }, 20000).catch((e) => e);
-    if (r instanceof Error) return jres({ accepted: false, error: String(r.message || r) }, 409);
-    return jres({ accepted: true });
+    const steerParams = { session_id: sid, text: (body && body.input) || "" };
+    if (!WST.execGen.has(sid)) await wsSub(sid).catch(() => {});   /* resume отдаёт generation */
+    if (WST.execGen.has(sid)) steerParams.execution_generation = WST.execGen.get(sid);
+    const r = await rpc("session.steer", steerParams, 20000).catch((e) => e);
+    if (r instanceof Error || (r && r.status === "rejected" && r.delivered === false))
+      return jres({ accepted: false, error: String((r && r.message) || r) }, 409);
+    return jres({ accepted: true, status: (r && r.status) || "queued" });
   }
   throw Object.assign(new Error("ws route not found"), { fallback: true });
 }

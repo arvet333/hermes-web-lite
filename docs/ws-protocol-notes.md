@@ -90,3 +90,22 @@
 Случившееся: прогон ушёл в реальную `api_*` сессию и удалил её; восстановили из
 еженедельного бэкапа `gdrive:hermes-backups/hermes-backup-YYYY-MM-DD-HHMMSS.zip`
 (в архиве `state.db`; вставка строк `sessions`+`messages` из бэкапа триггерами обновляет FTS).
+
+## После обновления 0.23 (проверено 16.12)
+
+- **REST `/v1/runs` больше не пишет в чужие сессии.** `admit_api_steps` в
+  `gateway/session_api_turn.py` пускает только `source in ('api_server','bot_room')`,
+  иначе `AuthorityRefusal('permission_denied')` → HTTP 409. Т.е. телеграмную сессию
+  из клиента можно вести ТОЛЬКО сокетом (`session.resume` → `prompt.submit`), и ответ
+  гейтвей доставляет её «дому» — в тг-чат (`live.source`). Откат на REST остался для
+  старых `api_*` сессий (там resume → not_found).
+- **`session.steer` требует `execution_generation`** (int): берём из ответа
+  `session.resume` (`execution_generation`) или из конверта любого события прогона
+  (`ev.execution_generation`; `event_stream.execution` штампует его на каждый кадр).
+  Без него — 4001 invalid_params → в клиенте это выглядело как «прогон уже не принимает
+  уточнения».
+- **Кадры инструментов**: `tool.start` несёт `name` + `context` (готовое превью
+  аргументов, до 80 симв.), а НЕ `preview`; `tool.complete` несёт `is_error`, `result`,
+  а не `error`. Клиент маппит context→preview, is_error→tool.failed/completed.
+- Полезные поля конверта события: `type`, `session_id`, `seq`, `replay_epoch`,
+  `execution_generation` (у прогона), `payload`.
