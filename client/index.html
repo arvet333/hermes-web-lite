@@ -306,7 +306,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 78";
+const BUILD = "ver: 79";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -1486,7 +1486,15 @@ function renderHistory(msgs, animate, more){
        следующие ответы складываются в ТОТ ЖЕ пузырь частями (один ход = один пузырь:
        текст, чипы, снова текст…), как это выглядит вживую;
      • user / скрытое служебное уведомление (machineryRow) — граница хода. */
-  const chipsById = chipsFromHistory(shownMsgs);
+  /* Чипы в истории — ТОЛЬКО у последнего хода (после последнего обычного user-сообщения):
+     задумка «не засорять историю»; у старых ответов чипов нет (у идущего хода они в живом
+     пузыре, у только что законченного — он и есть последний ход). */
+  const chipsAll = chipsFromHistory(shownMsgs);
+  const chipsById = new Map();
+  const lastTurnAfter = turnAfterIdOf(shownMsgs);
+  if (lastTurnAfter != null){
+    for (const [mid, arr] of chipsAll) if (Number(mid) > Number(lastTurnAfter)) chipsById.set(mid, arr);
+  }
   const mkChipBox = (chips) => {
     const box = document.createElement("div");
     box.className = "tools";
@@ -1498,12 +1506,20 @@ function renderHistory(msgs, animate, more){
     tEl.innerHTML = md(text);
     el.appendChild(tEl);
   };
-  let pending = [];
+  /* Сворачивание хода опирается на ВСЕ шаги (chipsAll), а рисуются чипы только последнего
+     хода (chipsById): старый ход без чипов всё равно один пузырь частями текст+ответ. */
+  let pending = [];      /* { chips: [...], show: bool } — шаги-тулколы без текста */
   let active = null;     /* { el, hasTools } — пузырь текущего хода */
   const flushPending = () => {
     if (!pending.length) return;
-    if (active){ active.el.appendChild(mkChipBox(pending)); active.hasTools = true; }
-    else { const el = bubble("agent"); el.appendChild(mkChipBox(pending)); active = { el, hasTools: true }; }
+    const shown = [];
+    for (const p of pending) if (p.show) shown.push(...p.chips);
+    if (active){
+      if (shown.length) active.el.appendChild(mkChipBox(shown));
+      active.hasTools = true;
+    } else if (shown.length){
+      const el = bubble("agent"); el.appendChild(mkChipBox(shown)); active = { el, hasTools: true };
+    }
     pending = [];
   };
   for (const m of shownMsgs){
@@ -1513,16 +1529,20 @@ function renderHistory(msgs, animate, more){
       : (Array.isArray(m.content) ? m.content.map(p => p && p.text ? p.text : "").join("\n") : "");
     const text = cleanText(raw);
     if (m.role === "assistant"){
+      const ownAll = chipsAll.get(String(m.id)) || [];
       const own = chipsById.get(String(m.id)) || [];
       if (!text){
-        if (own.length) pending.push(...own);   /* шаг-тулкол без текста: чипы ждут ответа */
+        if (ownAll.length){   /* шаг-тулкол без текста: чипы ждут ответа (и сворачивания хода) */
+          pending.push({ chips: ownAll, show: own.length > 0 });
+        }
         continue;
       }
       flushPending();   /* висячие чипы — в активный пузырь или отдельным */
-      const fold = active && (own.length > 0 || active.hasTools);
-      if (!fold){ active = { el: bubble("agent"), hasTools: own.length > 0 }; }
+      const fold = active && (ownAll.length > 0 || active.hasTools);
+      if (!fold){ active = { el: bubble("agent"), hasTools: ownAll.length > 0 }; }
       addTextPart(active.el, text);
       if (own.length){ active.el.appendChild(mkChipBox(own)); active.hasTools = true; }
+      if (ownAll.length) active.hasTools = true;
       continue;
     }
     /* пользователь */

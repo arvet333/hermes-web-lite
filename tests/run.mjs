@@ -266,15 +266,17 @@ async function s1_boot_and_chips() {
   /* как официальный hydration: ход сворачивается в ОДИН пузырь частями (текст, чипы, ответ) */
   check(logMsgs(dom).length === 4, "четыре пузыря (2 хода по одному + 2 моих)", logMsgs(dom).length);
   const withChips = agents.filter(a => a.querySelectorAll(".chip").length);
-  check(withChips.length === 2, "чипы у двух пузырей ходов (c1 и c2)", withChips.length);
+  check(withChips.length === 1, "чипы в истории — только у последнего хода (c2)", withChips.length);
   const a1 = agents.find(a => a.textContent.includes("делаю"));
-  check(!!a1 && a1.querySelectorAll(".chip").length === 1 && a1.textContent.includes("terminal") && a1.textContent.includes("ls -la")
-    && a1.textContent.includes("готово"), "пузырь хода 1: «делаю» + чип terminal ls -la + «готово»", a1 && a1.textContent.slice(0, 80));
+  check(!!a1 && a1.querySelectorAll(".chip").length === 0 && a1.textContent.includes("готово")
+    && a1.textContent.includes("делаю"), "старый ход 1: текст без чипов (история не засоряется)", a1 && a1.textContent.slice(0, 60));
   const kids1 = a1 ? [...a1.children].map(c => c.className || "txt").join(",") : "";
-  check(kids1 === "txt,tools,txt", "порядок частей хода 1: текст → чипы → текст", kids1);
+  check(kids1 === "txt,txt", "старый ход 1: только текстовые части (текст, потом ответ)", kids1);
   const a2 = agents.find(a => a.textContent.includes("второй ответ"));
   check(!!a2 && a2.querySelectorAll(".chip").length === 1 && a2.textContent.includes("read_file") && a2.textContent.includes("/root/x.txt")
-    && a2.textContent.includes("второй готово"), "пузырь хода 2: «второй ответ» + чип read_file /root/x.txt + «второй готово»", a2 && a2.textContent.slice(0, 80));
+    && a2.textContent.includes("второй готово"), "последний ход 2: «второй ответ» + чип read_file /root/x.txt + «второй готово»", a2 && a2.textContent.slice(0, 80));
+  const kids2 = a2 ? [...a2.children].map(c => c.className === "tools" ? "tools" : "txt").join(",") : "";
+  check(kids2 === "txt,tools,txt", "порядок частей последнего хода: текст → чипы → текст", kids2);
   dom.window.close();
 }
 
@@ -978,7 +980,6 @@ async function s22_chips_history_and_live_sync() {
   srv.addMsg("c1", { id: 7, role: "user", timestamp: 1012, display_kind: "internal_notification",
     content: "[IMPORTANT: Background process proc_x completed normally (exit code 0).]" });
   srv.addMsg("c1", { id: 8, role: "assistant", content: "Служебное: всё ок", timestamp: 1015 });
-  srv.addMsg("c1", { id: 9, role: "user", content: "Супер", timestamp: 1020 });
   const gw = makeGateway(srv);
   const dom = await boot(srv, {
     url: "http://127.0.0.1:8080/",
