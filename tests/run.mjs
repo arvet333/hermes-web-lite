@@ -49,6 +49,7 @@ function makeServer() {
     if (p === "/sessions") {
       return S.json({ object: "list", data: S.sessions.map(s => ({ ...s, message_count: (S.messages[s.id] || []).length })) });
     }
+    if (p === "/user-times") return S.json({ times: S.userTimes || {} });
     if (p === "/live") return S.json({ runs: S.liveRuns || [], busy: S.liveBusy || [] });
     /* проекты: listView /projects + /projects/sessions (serve.py читает свои sqlite) */
     if (p === "/projects") return S.json({ projects: S.projects || [], membership: S.membership || {} });
@@ -1333,6 +1334,34 @@ async function s29_final_persisted_while_live_no_duplicate() {
   dom.window.close();
 }
 
+async function s31_sort_by_last_user_message() {
+  console.log("\n31. сортировка списка по времени последнего USER-сообщения (/user-times), а не по активности агента");
+  const srv = makeServer();
+  srv.addSession("u1", "Старое моё", { last_active: 9000, source: "telegram" });
+  srv.addSession("u2", "Свежее моё", { last_active: 4000, source: "telegram" });
+  srv.addMsg("u1", { id: 1, role: "user", content: "раз", timestamp: 100 });
+  srv.addMsg("u2", { id: 2, role: "user", content: "два", timestamp: 5000 });
+  srv.userTimes = { u1: 100, u2: 5000 };
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "u1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(500);
+  await win.eval("loadSessionList()");
+  await sleep(300);
+  const order = () => [...doc.querySelectorAll("#sessions .srow")].map(r => r.dataset.sid);
+  check(order()[0] === "u2", "сверху та, где моё последнее сообщение свежее (хотя last_active у u1 больше)", order());
+  check(srv.requests.some(x => x.path === "/user-times"), "/user-times спросили у своей статики");
+  srv.sessions.find(x => x.id === "u1").last_active = 20000;
+  srv.sessions.find(x => x.id === "u2").last_active = 4000;
+  await win.eval("loadSessionList()");
+  await sleep(300);
+  check(order()[0] === "u2", "активность ассистента (last_active) не переставляет строки", order());
+  srv.userTimes = { u1: 20000, u2: 5000 };
+  await win.eval("loadSessionList()");
+  await sleep(300);
+  check(order()[0] === "u1", "новое МОЁ сообщение (с другого устройства) подняло u1 наверх", order());
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -1542,6 +1571,7 @@ async function s30_rename_and_footer_version() {
   await s28_typing_in_tool_only_chain();
   await s29_final_persisted_while_live_no_duplicate();
   await s30_rename_and_footer_version();
+  await s31_sort_by_last_user_message();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

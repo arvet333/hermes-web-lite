@@ -325,7 +325,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 93";
+const BUILD = "ver: 94";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -434,6 +434,7 @@ function wsOnSessionsChanged(payload){
     for (const id of c.session_ids || []){ if (id){ wsDeltaIds.add(String(id)); n++; } }
     for (const id of c.deleted_ids || []){ if (id){ wsDeltaDel.add(String(id)); n++; } }
   }
+  utSoon();                             /* время последнего user-сообщения — вдруг писали с другого устройства */
   wsActiveSoon();                       /* статусы «в работе» — дешёвый active_list */
   if (full || n === 0 || wsDeltaIds.size + wsDeltaDel.size > 12){ wsFullSoon(); return; }
   wsDeltaSoon();
@@ -3052,6 +3053,47 @@ let lastRows = null;
 /* только что отправленное сообщение: серверный last_user_at обновляется раз в 30 с,
    иначе строка на мгновение падала бы вниз при перерисовке списка */
 const localUserTs = new Map();
+/* last_user_at по сессиям от serve.py (/user-times): время последнего обычного
+   USER-сообщения. По нему сортируем список — строки не прыгают, пока агент работает,
+   и сообщение с другого устройства (Telegram/телефон) сразу поднимает сессию вверх. */
+const UT = new Map();
+async function refreshUserTimes(){
+  try {
+    const r = await fetch(location.origin + "/user-times", { cache: "no-store" });
+    if (!r.ok) return false;
+    const d = await r.json();
+    const times = (d && d.times) || {};
+    let changed = false;
+    for (const [id, ts] of Object.entries(times)){
+      if (typeof ts !== "number" || !(ts > 0)) continue;
+      if (ts > (UT.get(id) || 0)){ UT.set(id, ts); changed = true; }
+    }
+    for (const arr of [fullRows, lastRows]){
+      if (!Array.isArray(arr)) continue;
+      for (const row of arr){
+        const t = UT.get(row.id) || 0;
+        if (t && t > (row.last_user_at || 0)){ row.last_user_at = t; changed = true; }
+      }
+    }
+    return changed;
+  } catch { return false; }
+}
+let utT = 0;
+function utSoon(){
+  if (utT) return;
+  utT = setTimeout(async () => {
+    utT = 0;
+    const ch = await refreshUserTimes();
+    if (!ch) return;
+    if (listView === "all" && Array.isArray(fullRows) && lastRows){
+      const rows = buildListViewRows(fullRows);
+      S.listAt = Date.now();
+      drawListView(rows);
+    } else if (listView === "project" && viewPid){
+      loadProjectSessions(viewPid);
+    }
+  }, 250);
+}
 /* старый кеш в localStorage больше не пишем: он остался с прошлых версий и нужен
    только как последняя соломинка, если и сервер, и API молчат */
 function legacySessions(){
@@ -3349,6 +3391,10 @@ function rowSortCmp(a, b){
 function renderProjectRows(){
   const box = $("sessions");
   const keep = box.scrollTop;
+  for (const x of (projRows || [])){
+    const t = UT.get(x.id);
+    if (t && t > (x.last_user_at || 0)) x.last_user_at = t;
+  }
   const rows = (projRows || [])
     .filter(s => !HIDDEN_SOURCES.has(String(s.source || "").toLowerCase()))
     .filter(s => (s.message_count || 0) > 0 || s.id === S.sessionId)
@@ -3372,7 +3418,7 @@ async function loadProjectSessions(pid, force){
     const d = await r.json();
     if (listView !== "project" || viewPid !== pid) return;
     const rows = Array.isArray(d.sessions) ? d.sessions : [];
-    const sig = rows.map(x => [x.id, x.message_count || 0, x.last_active || x.started_at || 0, x.title || ""].join(":")).join("|")
+    const sig = rows.map(x => [x.id, x.message_count || 0, x.last_active || x.started_at || 0, x.last_user_at || 0, x.title || ""].join(":")).join("|")
       + "|" + (S.sessionId || "");
     const box = $("sessions");
     if (force || sig !== projSig || box.dataset.view !== "project" || !box.children.length){
@@ -3393,6 +3439,12 @@ async function loadProjectSessions(pid, force){
 let listBusy = false;
 /* видимый список (топ-60) из сырых строк: фильтры клиента, сортировка, срез */
 function buildListViewRows(rawRows){
+  /* свежий last_user_at из /user-times поверх строк REST (там этого поля нет) */
+  for (const s of (rawRows || [])){
+    if (!s) continue;
+    const t = UT.get(s.id);
+    if (t && t > (s.last_user_at || 0)) s.last_user_at = t;
+  }
   const rows = (rawRows || [])
     /* кроны/субагенты/скрытые/архивные — клиент: у REST-списка нет серверного exclude
        (в официальном это делает sidebar-эндпоинт: exclude_sources + min_messages=1) */
@@ -3423,7 +3475,7 @@ async function drawListView(rows){
        в подпись входит и проект (назначат в десктопе — тег появится сам) */
     const sig = rows.map(x => {
       const p = projOf(x.id);
-      return [x.id, x.message_count || 0, x.last_active || x.started_at || 0, x.title || "",
+      return [x.id, x.message_count || 0, x.last_active || x.started_at || 0, x.last_user_at || 0, x.title || "",
         p ? p.id + ":" + (p.name || "") : ""].join(":");
     }).join("|");
     if (sig !== S.listSig || !$("sessions").children.length || $("sessions").dataset.view !== "all"){
@@ -3443,8 +3495,9 @@ async function loadSessionList(){
   }
   listBusy = true;
   try {
-    /* членство в проектах — из своей статики (миллисекунды), до отрисовки списка */
-    await loadProjects();
+    /* членство в проектах и времена последних user-сообщений — из своей статики
+       (миллисекунды), ДО сортировки и отрисовки списка */
+    await Promise.all([loadProjects(), refreshUserTimes()]);
     if (listView === "all") projCrumbs();
     const res = await fetchSessions();
     if (!res.ok){

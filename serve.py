@@ -440,6 +440,7 @@ def project_sessions_payload(pid: str):
     if proj is None:
         return None
     out = []
+    ut = user_times_payload([str(r["id"]) for r in rows]).get("times") or {}
     for r in rows:
         if _resolve_session_project(r, projects, by_id) != pid:
             continue
@@ -448,12 +449,105 @@ def project_sessions_payload(pid: str):
         if str(r["source"] or "").lower() in HIDDEN_SOURCES:
             continue
         out.append({"id": str(r["id"]), "title": r["title"] or "", "source": r["source"] or "",
-                    "started_at": r["started_at"] or 0, "last_user_at": 0,
+                    "started_at": r["started_at"] or 0, "last_user_at": ut.get(str(r["id"]), 0),
                     "last_active": float(r["last_active"] or 0),
                     "message_count": r["message_count"] or 0,
                     "model": r["model"] or None, "running": False, "cwd": r["cwd"]})
     out.sort(key=lambda x: (x["last_active"] or x["started_at"] or 0, x["id"]), reverse=True)
     return {"project": proj, "sessions": out}
+
+
+# ── Время последнего USER-сообщения по сессиям (/user-times) ──────────────────
+# Сортировать список по last_active нельзя: оно меняется на каждом сообщении
+# ассистента/инструмента, и строки прыгают, пока агент работает; сообщение с
+# другого устройства (Telegram/телефон) до первого ответа вообще не видно.
+# Считаем по state.db время последнего ОБЫЧНОГО user-сообщения (steer и
+# служебные — мимо). Дёшево: один раз бэкфилл точечными запросами по индексу
+# (session_id, id), дальше — один запрос «что нового после watermark» на вызов.
+_UT_LOCK = threading.Lock()
+_UT = {"known": {}, "wm": None, "all": None, "at": 0.0}
+UT_TTL_S = 0.5
+UT_TOP_SESSIONS = 300
+_UT_PLAIN_USER = ("role='user' AND (display_kind IS NULL OR display_kind NOT IN "
+                  "('steer','internal_notification'))")
+
+
+def _ut_backfill(conn, sid: str) -> float:
+    try:
+        row = conn.execute(
+            "SELECT timestamp FROM messages WHERE session_id=? AND " + _UT_PLAIN_USER +
+            " ORDER BY id DESC LIMIT 1", (str(sid),)).fetchone()
+        return float(row[0]) if row and row[0] else 0.0
+    except sqlite3.Error:
+        return 0.0
+
+
+def user_times_payload(extra_ids=None) -> dict:
+    """{'times': {sid: ts}, 'at': ...}. Кэш + инкрементальный догон по id>wm."""
+    now = time.time()
+    with _UT_LOCK:
+        need_extra = False
+        for x in (extra_ids or []):
+            if x and str(x) not in _UT["known"]:
+                need_extra = True
+                break
+        if _UT["all"] is not None and not need_extra and now - _UT["at"] < UT_TTL_S:
+            res = _UT["all"]
+            if extra_ids:
+                res = dict(res)
+                for x in extra_ids:
+                    sid = str(x)
+                    ts = _UT["known"].get(sid) or 0.0
+                    if ts:
+                        res[sid] = ts
+            return {"times": res, "at": _UT["at"]}
+        if not os.path.exists(STATE_DB):
+            return {"times": {}, "at": now}
+        try:
+            conn = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True, timeout=1.5)
+        except sqlite3.Error:
+            return {"times": {}, "at": now}
+        try:
+            ids = [str(r[0]) for r in conn.execute(
+                "SELECT id FROM sessions ORDER BY COALESCE(last_activity_at, started_at) DESC LIMIT ?",
+                (UT_TOP_SESSIONS,)) if r[0]]
+            extra = [str(x) for x in (extra_ids or []) if x]
+            known = _UT["known"]
+            wm = _UT["wm"]
+            if wm is None:
+                for sid in ids + extra:
+                    if sid not in known:
+                        known[sid] = _ut_backfill(conn, sid)
+                row = conn.execute("SELECT MAX(id) FROM messages").fetchone()
+                wm = int(row[0] or 0) if row else 0
+            else:
+                try:
+                    new_rows = conn.execute(
+                        "SELECT session_id, timestamp FROM messages WHERE id > ? AND " + _UT_PLAIN_USER +
+                        " ORDER BY id ASC", (wm,)).fetchall()
+                    for sid2, ts in new_rows:
+                        if sid2 is not None and ts is not None:
+                            known[str(sid2)] = float(ts)
+                    r2 = conn.execute("SELECT MAX(id) FROM messages").fetchone()
+                    wm = max(wm, int(r2[0] or 0) if r2 else wm)
+                except sqlite3.Error:
+                    pass
+                for sid in ids + extra:
+                    if sid not in known:
+                        known[sid] = _ut_backfill(conn, sid)
+            out = {}
+            for sid in ids + extra:
+                ts = known.get(sid) or 0.0
+                if ts:
+                    out[sid] = ts
+            _UT["wm"] = wm
+            _UT["all"] = {sid: out[sid] for sid in ids if sid in out}
+            _UT["at"] = time.time()
+            return {"times": out, "at": _UT["at"]}
+        except sqlite3.Error:
+            return {"times": {}, "at": now}
+        finally:
+            conn.close()
 
 
 # ── WebSocket-прокси к гейтвею (/ws на нашем же порту) ────────────────────────
@@ -819,6 +913,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if not self._local_only():
                 return
             self._json(projects_payload())
+            return
+        if path == "/user-times":
+            if not self._local_only():
+                return
+            self._json(user_times_payload())
             return
         if path == "/projects/sessions":
             if not self._local_only():
