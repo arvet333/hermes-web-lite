@@ -50,6 +50,13 @@ function makeServer() {
       return S.json({ object: "list", data: S.sessions.map(s => ({ ...s, message_count: (S.messages[s.id] || []).length })) });
     }
     if (p === "/live") return S.json({ runs: S.liveRuns || [], busy: S.liveBusy || [] });
+    /* проекты: listView /projects + /projects/sessions (serve.py читает свои sqlite) */
+    if (p === "/projects") return S.json({ projects: S.projects || [], membership: S.membership || {} });
+    if (p === "/projects/sessions") {
+      const pid = u.searchParams.get("project") || "";
+      return S.json({ project: (S.projects || []).find(x => x.id === pid) || null,
+        sessions: (S.projectSessions && S.projectSessions[pid]) || [] });
+    }
     if (p === "/live/claim") return S.json({ ok: true });
     if (p === "/api/sessions" && method === "POST") {
       const id = "api_test_" + (S.sessions.length + 1);
@@ -145,6 +152,14 @@ function makeGateway(srv) {
         const sid = "local-ws" + (G.adm + 1);
         if (srv) srv.addSession(sid, null, { started_at: Date.now() / 1000, last_active: Date.now() / 1000 });
         return this._reply(m.id, { session_id: sid, stored_session_id: sid, message_count: 0, messages: [], info: {} });
+      }
+      if (m.method === "projects.update") {
+        const p = (srv.projects || []).find(x => x.id === m.params.id);
+        if (p) {
+          if (m.params.name != null) p.name = m.params.name;
+          if (m.params.color != null) p.color = m.params.color || null;
+        }
+        return this._reply(m.id, { project: p || {} });
       }
       if (m.method === "session.resume") {
         const sid = m.params.session_id;
@@ -789,6 +804,134 @@ async function s17_list_via_ws() {
   dom.window.close();
 }
 
+async function s18_projects_view_and_tags() {
+  console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
+  const srv = makeServer();
+  srv.addSession("p1s", "Чат про клиент", { started_at: 1000, last_active: 9000, source: "telegram" });
+  srv.addMsg("p1s", { id: 1, role: "user", content: "раз", timestamp: 1000 });
+  srv.addSession("other", "Обычный чат", { started_at: 5000, last_active: 4000 });
+  srv.addMsg("other", { id: 2, role: "user", content: "два", timestamp: 2000 });
+  srv.projects = [{ id: "p_1", slug: "hermes-lite", name: "hermes-lite", color: "#2fa84f",
+    primary_path: "/root/hermes-lite", folders: ["/root/hermes-lite"], count: 1 }];
+  srv.membership = { p1s: "p_1" };
+  srv.projectSessions = { p_1: [{ id: "p1s", title: "Чат про клиент", source: "telegram",
+    started_at: 1000, last_active: 9000, last_user_at: 0, message_count: 1, model: null, running: false }] };
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, {
+    url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "other", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install,
+  });
+  const win = W(dom), doc = win.document;
+  await sleep(600);
+  check(win.eval("WST.up") === true, "сокет поднялся");
+  await ev(dom, "loadSessionList()");
+  await sleep(400);
+  /* метка проекта в общем списке: только у привязанной сессии, справочная */
+  const tagged = [...doc.querySelectorAll("#sessions .srow")].filter(r => r.querySelector(".ptag"));
+  check(tagged.length === 1 && tagged[0].dataset.sid === "p1s", "метка проекта только у сессии проекта", tagged.map(r => r.dataset.sid));
+  check(!!tagged[0] && (tagged[0].querySelector(".ptag").textContent || "").trim() === "hermes-lite",
+    "в метке просто название проекта (без #)", tagged[0] && tagged[0].querySelector(".ptag").textContent);
+  check(!doc.querySelector("#sessions .ptag button"), "метка справочная (не кнопка)");
+  check(doc.getElementById("btn-projects").hidden === false, "кнопка «Проекты» видна");
+  /* экран проектов */
+  doc.getElementById("btn-projects").click();
+  await sleep(300);
+  check(win.eval("listView") === "projects", "открылся экран проектов", win.eval("listView"));
+  check(doc.getElementById("dhead-title").textContent === "Проекты", "заголовок «Проекты»", doc.getElementById("dhead-title").textContent);
+  const prows = doc.querySelectorAll("#sessions .prow");
+  check(prows.length === 1 && (prows[0].textContent || "").includes("hermes-lite"), "в списке проектов 1 проект", prows.length);
+  /* проект: только его сессии + кнопка «Чат в проекте» */
+  prows[0].querySelector(".meta").click();
+  await sleep(300);
+  check(win.eval("listView") === "project" && win.eval("viewPid") === "p_1", "открыт проект", win.eval("listView"));
+  const srows = doc.querySelectorAll("#sessions .srow[data-sid]");
+  check(srows.length === 1 && srows[0].dataset.sid === "p1s", "в проекте только его сессия", [...srows].map(r => r.dataset.sid));
+  check(!doc.querySelector("#sessions .ptag"), "внутри проекта метка не дублируется");
+  check((doc.getElementById("btn-new2").textContent || "").includes("Чат в проекте"),
+    "кнопка создания внутри проекта", doc.getElementById("btn-new2").textContent);
+  /* создать чат в проекте: session.create с project_id и cwd */
+  doc.getElementById("btn-new2").click();
+  await sleep(500);
+  const sc = gw.sent.filter(m => m.method === "session.create").pop();
+  check(!!sc && sc.params.project_id === "p_1" && sc.params.cwd === "/root/hermes-lite",
+    "session.create ушёл с project_id и cwd проекта", sc && sc.params);
+  const hasNew = [...doc.querySelectorAll("#sessions .srow")].some(r => (r.textContent || "").includes("Новый чат"));
+  check(hasNew, "новый чат сразу в списке проекта");
+  /* назад: проект -> проекты -> все сессии */
+  doc.getElementById("btn-back").click();
+  await sleep(200);
+  check(win.eval("listView") === "projects" && doc.getElementById("dhead-title").textContent === "Проекты",
+    "назад в список проектов", win.eval("listView"));
+  doc.getElementById("btn-back").click();
+  await sleep(400);
+  check(win.eval("listView") === "all" && doc.getElementById("dhead-title").textContent === "Сессии",
+    "назад в общий список", win.eval("listView"));
+  dom.window.close();
+}
+
+async function s19_project_edit_name_and_color() {
+  console.log("\n19. правка проекта из веба: переименование и цвет (projects.update по сокету)");
+  const srv = makeServer();
+  srv.addSession("e1", "Чат проекта", { started_at: 1000, last_active: 9000, source: "local" });
+  srv.addMsg("e1", { id: 1, role: "user", content: "раз", timestamp: 1000 });
+  srv.projects = [{ id: "p_1", slug: "hermes-lite", name: "hermes-lite", color: null,
+    primary_path: "/root/hermes-lite", folders: ["/root/hermes-lite"], count: 1 }];
+  srv.membership = { e1: "p_1" };
+  srv.projectSessions = { p_1: [{ id: "e1", title: "Чат проекта", source: "local",
+    started_at: 1000, last_active: 9000, last_user_at: 0, message_count: 1, model: null, running: false }] };
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, {
+    url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "e1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install,
+  });
+  const win = W(dom), doc = win.document;
+  await sleep(600);
+  await ev(dom, "loadSessionList()");
+  await sleep(400);
+  doc.getElementById("btn-projects").click();
+  await sleep(300);
+  const row = doc.querySelector("#sessions .prow");
+  check(!!row && !!row.querySelector(".pedit"), "у проекта есть кнопка-карандаш");
+  row.querySelector(".pedit").click();
+  await sleep(200);
+  check(win.eval("listView") === "edit" && doc.getElementById("dhead-title").textContent === "Проект",
+    "открылась форма правки", win.eval("listView"));
+  const inp = doc.getElementById("pe-name");
+  check(!!inp && inp.value === "hermes-lite", "поле названия заполнено текущим именем", inp && inp.value);
+  const sws = doc.querySelectorAll("#sessions .swatch[data-color]");
+  check(sws.length === 9, "9 цветовых вариантов (8 цветов + авто)", sws.length);
+  inp.value = "Веб клиент";
+  doc.querySelector('#sessions .swatch[data-color="#c678dd"]').click();
+  doc.getElementById("pe-save").click();
+  await sleep(400);
+  const upd = gw.sent.filter(m => m.method === "projects.update").pop();
+  check(!!upd && upd.params.id === "p_1" && upd.params.name === "Веб клиент" && upd.params.color === "#c678dd",
+    "projects.update ушёл с id, новым именем и цветом", upd && upd.params);
+  check(win.eval("listView") === "projects" && (doc.querySelector("#sessions .prow").textContent || "").includes("Веб клиент"),
+    "после сохранения вернулись к проектам, имя обновилось");
+  /* назад в общий список — метка с новым именем и цветом */
+  doc.getElementById("btn-back").click();
+  await sleep(200);
+  await ev(dom, "loadSessionList()");
+  await sleep(400);
+  const tag = doc.querySelector("#sessions .srow[data-sid] .ptag");
+  check(!!tag && (tag.textContent || "").trim() === "Веб клиент", "в общем списке метка с новым именем (пробелы как есть)", tag && tag.textContent);
+  check(!!tag && /--pc:\s*#c678dd/i.test(tag.getAttribute("style") || ""), "цвет метки — выбранный", tag && tag.getAttribute("style"));
+  /* отмена: ничего не отправляется */
+  doc.getElementById("btn-projects").click();
+  await sleep(200);
+  doc.querySelector("#sessions .prow .pedit").click();
+  await sleep(200);
+  doc.getElementById("pe-name").value = "Другое имя";
+  doc.getElementById("pe-cancel").click();
+  await sleep(200);
+  const nUpd = gw.sent.filter(m => m.method === "projects.update").length;
+  check(nUpd === 1 && win.eval("listView") === "projects", "«Отмена» не шлёт projects.update", nUpd);
+  dom.window.close();
+}
+
 (async () => {
   await s1_boot_and_chips();
   await s2_run_and_steer();
@@ -807,6 +950,8 @@ async function s17_list_via_ws() {
   await s15_chatty_session_trims_to_60_bubbles();
   await s16_archived_rows_load_with_include_compacted();
   await s17_list_via_ws();
+  await s18_projects_view_and_tags();
+  await s19_project_edit_name_and_color();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

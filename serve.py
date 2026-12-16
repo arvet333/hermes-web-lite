@@ -32,6 +32,7 @@ import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 CLIENT = "/root/hermes-lite/client"
@@ -40,6 +41,9 @@ PORT = int(os.environ.get("PORT", "8080"))
 API_PORT = 8642
 API = f"http://127.0.0.1:{API_PORT}"
 STATE_DB = os.environ.get("HERMES_STATE_DB", "/root/.hermes/state.db")
+PROJECTS_DB = os.environ.get("HERMES_PROJECTS_DB", "/root/.hermes/projects.db")
+# те же служебные источники, что клиент не показывает в списке (кроны, субагенты, вебхуки)
+HIDDEN_SOURCES = frozenset({"cron", "subagent", "webhook", "msgraph_webhook", "kanban", "relay", "scheduler"})
 LIVE_FILE = os.environ.get("LIVE_FILE", "/root/hermes-lite/live_runs.json")
 DEBUG_LOG = os.environ.get("DEBUG_LOG", "/root/hermes-lite/live_debug.log")
 
@@ -305,6 +309,151 @@ def sessions_payload():
             if body is not None:
                 break
     return body, age, err
+
+
+# ── Проекты (кнопка «Проекты» и метки в списке) ────────────────────────────────
+# В WS-ответе session.list (и в REST /api/sessions) нет project_id — членство
+# считаем здесь из state.db, как это делает десктоп:
+#   project_id = 'p_…' -> явно в проекте; '' -> отцеплена; NULL -> по папке (cwd).
+def _norm_path(p) -> str:
+    try:
+        v = os.path.abspath(os.path.expanduser(str(p or "").strip()))
+    except (OSError, ValueError):
+        return ""
+    return v.rstrip("/") or "/"
+
+
+def _path_under(cwd: str, folder: str) -> bool:
+    c, f = _norm_path(cwd), _norm_path(folder)
+    if not c or not f:
+        return False
+    if c == f:
+        return True
+    return f == "/" or c.startswith(f + "/")
+
+
+def _load_projects() -> list:
+    """Активные проекты из projects.db (папки — из project_folders + primary_path)."""
+    if not os.path.exists(PROJECTS_DB):
+        return []
+    try:
+        conn = sqlite3.connect(f"file:{PROJECTS_DB}?mode=ro", uri=True, timeout=1.5)
+    except sqlite3.Error:
+        return []
+    try:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT id, slug, name, color, icon, primary_path, archived FROM projects "
+            "ORDER BY created_at ASC").fetchall()
+        folders = {}
+        try:
+            for fr in conn.execute(
+                    "SELECT project_id, path FROM project_folders ORDER BY is_primary DESC, added_at ASC"):
+                pid = fr["project_id"]
+                p = _norm_path(fr["path"])
+                if p and p not in folders.setdefault(pid, []):
+                    folders[pid].append(p)
+        except sqlite3.Error:
+            pass
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+    out = []
+    for r in rows:
+        if r["archived"]:
+            continue
+        pid = r["id"]
+        fl = folders.get(pid) or []
+        if not fl and r["primary_path"]:
+            fl = [x for x in (_norm_path(r["primary_path"]),) if x]
+        out.append({"id": pid, "slug": r["slug"] or pid, "name": r["name"] or r["slug"] or pid,
+                    "color": r["color"], "icon": r["icon"], "primary_path": r["primary_path"],
+                    "folders": fl, "count": 0})
+    return out
+
+
+def _session_project_rows():
+    """Лёгкая проекция sessions из state.db (для членства, счётчиков и списка проекта)."""
+    try:
+        conn = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True, timeout=1.5)
+    except sqlite3.Error:
+        return []
+    try:
+        conn.row_factory = sqlite3.Row
+        return conn.execute(
+            "SELECT id, source, title, model, started_at, message_count, cwd, project_id, "
+            "archived, hidden, COALESCE(last_activity_at, started_at) AS last_active "
+            "FROM sessions").fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+
+def _resolve_session_project(row, projects, by_id) -> str:
+    pid = row["project_id"]
+    if pid == "":
+        return ""            # явно отцеплена — по папке не притягиваем
+    if pid and pid in by_id:
+        return pid
+    cwd = row["cwd"]
+    if not cwd:
+        return ""
+    best, best_len = "", 0
+    for p in projects:
+        for f in p["folders"]:
+            if _path_under(cwd, f) and len(f) > best_len:
+                best, best_len = p["id"], len(f)
+    return best
+
+
+def _projects_scan(rows=None):
+    """(проекты, membership {sid: pid}, by_id) — один проход по state.db."""
+    projects = _load_projects()
+    by_id = {p["id"]: p for p in projects}
+    membership, counts = {}, {}
+    for r in (rows if rows is not None else _session_project_rows()):
+        pid = _resolve_session_project(r, projects, by_id)
+        if not pid:
+            continue
+        membership[str(r["id"])] = pid
+        src = str(r["source"] or "").lower()
+        if ((r["message_count"] or 0) > 0 and not r["archived"] and not r["hidden"]
+                and src not in HIDDEN_SOURCES):
+            counts[pid] = counts.get(pid, 0) + 1
+    for p in projects:
+        p["count"] = counts.get(p["id"], 0)
+    return projects, membership, by_id
+
+
+def projects_payload() -> dict:
+    projects, membership, _ = _projects_scan()
+    return {"projects": projects, "membership": membership}
+
+
+def project_sessions_payload(pid: str):
+    """Строки проекта в форме session.list (id/title/source/started_at/last_active/…); None — нет такого."""
+    rows = _session_project_rows()
+    projects, _, by_id = _projects_scan(rows)
+    proj = by_id.get(pid)
+    if proj is None:
+        return None
+    out = []
+    for r in rows:
+        if _resolve_session_project(r, projects, by_id) != pid:
+            continue
+        if r["archived"] or r["hidden"]:
+            continue
+        if str(r["source"] or "").lower() in HIDDEN_SOURCES:
+            continue
+        out.append({"id": str(r["id"]), "title": r["title"] or "", "source": r["source"] or "",
+                    "started_at": r["started_at"] or 0, "last_user_at": 0,
+                    "last_active": float(r["last_active"] or 0),
+                    "message_count": r["message_count"] or 0,
+                    "model": r["model"] or None, "running": False, "cwd": r["cwd"]})
+    out.sort(key=lambda x: (x["last_active"] or x["started_at"] or 0, x["id"]), reverse=True)
+    return {"project": proj, "sessions": out}
 
 
 # ── WebSocket-прокси к гейтвею (/ws на нашем же порту) ────────────────────────
@@ -665,6 +814,22 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
+            return
+        if path == "/projects":
+            if not self._local_only():
+                return
+            self._json(projects_payload())
+            return
+        if path == "/projects/sessions":
+            if not self._local_only():
+                return
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            pid = (q.get("project") or [""])[0].strip()
+            body = project_sessions_payload(pid) if pid else None
+            if body is None:
+                self._json({"error": "unknown project"}, 404)
+            else:
+                self._json(body)
             return
         if path == "/live":
             if not self._local_only():

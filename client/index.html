@@ -184,8 +184,30 @@ button.act.bad{color:var(--bad)}
 .dot.run{background:#e5a50a;box-shadow:0 0 0 3px rgba(229,165,10,.18);animation:dotPulse 1.4s ease-in-out infinite}
 .dot.done{background:#2fa84f;box-shadow:0 0 0 3px rgba(47,168,79,.16)}
 @keyframes dotPulse{0%,100%{opacity:1}50%{opacity:.35}}
+.ptag{flex:0 0 auto;display:inline-block;font-size:11px;font-weight:600;line-height:1.45;padding:0 6px;border-radius:999px;
+  color:var(--pc,var(--accent));background:rgba(128,128,128,.14);
+  max-width:40vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.srow .meta .d{display:flex;align-items:center;gap:4px;min-width:0}
+.srow .meta .d .dt{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.prow .pico{flex:0 0 auto;width:10px;height:10px;border-radius:50%;background:var(--pc,var(--accent))}
+.prow .pedit{color:var(--dim);margin:-4px -6px -4px 0}
+.pe-form{padding:6px 14px 16px}
+.pe-form .pe-l{font-size:12px;color:var(--dim);margin:12px 0 6px}
+.pe-form input{width:100%;box-sizing:border-box;background:var(--panel);border:1px solid var(--line);color:var(--text);
+  border-radius:12px;padding:11px 12px;font:inherit;outline:none}
+.pe-form input:focus{border-color:var(--accent)}
+.pe-swatches{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.pe-swatches .swatch{width:34px;height:34px;padding:0;border-radius:50%;border:2px solid transparent;background:var(--pc);
+  flex:0 0 auto}
+.pe-swatches .swatch.auto{width:auto;height:30px;padding:0 10px;border-radius:999px;background:var(--panel2);
+  color:var(--text);border-color:var(--line);font-size:12px}
+.pe-swatches .swatch.sel{border-color:var(--text)}
+.pe-actions{display:flex;gap:8px;margin-top:18px}
+.pe-actions .act{flex:1}
+#btn-back[hidden],#btn-projects[hidden],#btn-new2[hidden]{display:none}
 .dfoot{border-top:1px solid var(--line);padding:10px 12px;display:flex;gap:8px;align-items:center}
-.dfoot span{font-size:12px;color:var(--dim);flex:1}
+.dfoot span{font-size:12px;color:var(--dim);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dfoot button{flex:0 0 auto;white-space:nowrap}
 
 #setup{padding:26px 18px}
 #setup h1{font-size:20px;margin:0 0 4px}
@@ -261,13 +283,17 @@ button.act.bad{color:var(--bad)}
 
 <div id="drawer">
   <div class="dhead">
-    <div class="t">Сессии</div>
+    <button class="ibtn" id="btn-back" aria-label="Назад" hidden>
+      <svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg>
+    </button>
+    <div class="t" id="dhead-title">Сессии</div>
     <button class="ibtn" id="btn-close-drawer" aria-label="Закрыть">
       <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
     </button>
   </div>
   <div id="sessions"></div>
   <div class="dfoot"><span id="dfoot-info"></span>
+    <button class="act" id="btn-projects" hidden>Проекты</button>
     <button class="act" id="btn-new2">＋ Новый чат</button>
   </div>
 </div>
@@ -280,7 +306,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 62";
+const BUILD = "ver: 66";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -662,8 +688,11 @@ async function wsApi(path, method, opts){
   if (opts && opts.body){ try { body = JSON.parse(opts.body); } catch { body = null; } }
 
   if (p === "/api/sessions" && method === "POST"){
-    const r = await rpc("session.create", { source: "gui",
-      client: { name: "hermes-lite", version: WS_VER, kind: "desktop" } }, 30000);
+    const cp = { source: "gui", client: { name: "hermes-lite", version: WS_VER, kind: "desktop" } };
+    /* чат в проекте: гейтвей сам пишет project_id в строку и ставит рабочую папку проекта */
+    if (body && typeof body.project_id === "string" && body.project_id) cp.project_id = body.project_id;
+    if (body && typeof body.cwd === "string" && body.cwd) cp.cwd = body.cwd;
+    const r = await rpc("session.create", cp, 30000);
     const sid = r.stored_session_id || r.session_id;
     WST.subs.add(sid);
     rememberSrc(sid, "local");
@@ -1819,16 +1848,26 @@ async function refreshTitle(){
 }
 
 let newBusy = false;
-async function newSession(){
+async function newSession(projectId){
   if (newBusy) return;          /* двойной тап плодил пустые сессии */
   newBusy = true;
   try {
     /* без title: имя сессии генерирует сам Hermes по первому сообщению (как в телеграме) */
-    const r = await api("/api/sessions", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: "{}" });
+    const p = projectId ? projById(projectId) : null;
+    const body = {};
+    if (p){
+      body.project_id = p.id;
+      const cwd = p.primary_path || (Array.isArray(p.folders) && p.folders[0]) || "";
+      if (cwd) body.cwd = cwd;
+    }
+    const r = await api("/api/sessions", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(body) });
     if (!r.ok){ toast("Не удалось создать сессию: HTTP " + r.status); return; }
     const data = await r.json();
     const s = data.session || data;
     S.sessionId = s.id; localStorage.setItem(LS.sess, S.sessionId);
+    /* свой проект нового чата знаем сразу — не ждём /projects */
+    if (p && projData) projData.membership[String(S.sessionId)] = p.id;
     markCurrent();
     setTitle(s.title || "Новый чат");
     log.innerHTML = "";
@@ -1836,11 +1875,17 @@ async function newSession(){
        появлялась через 3-5 с: ждали опрос + кеш serve.py) */
     const nowS = Date.now() / 1000;
     localUserTs.set(S.sessionId, nowS);
+    const nr = { id: S.sessionId, title: s.title || "Новый чат", source: "local", started_at: nowS,
+      last_active: nowS, last_user_at: nowS, message_count: 0, running: false, cwd: body.cwd || "" };
     if (Array.isArray(lastRows)){
-      lastRows = [{ id: S.sessionId, title: s.title || "Новый чат", source: "local", started_at: nowS,
-        last_active: nowS, last_user_at: nowS, message_count: 0, running: false },
-        ...lastRows.filter(r => r.id !== S.sessionId)];
+      lastRows = [nr, ...lastRows.filter(r => r.id !== S.sessionId)];
       S.listSig = "";
+    }
+    if (listView === "project" && p && viewPid === p.id){
+      projRows = [nr, ...(projRows || []).filter(r => r.id !== S.sessionId)];
+      projSig = "";
+      renderProjectRows();
+    } else if (listView === "all" && Array.isArray(lastRows)){
       renderSessions(lastRows);
       markCurrent();
     }
@@ -2215,30 +2260,266 @@ function markCurrent(){
   });
 }
 
+function srowEl(s, marks, withTag){
+  const row = document.createElement("div");
+  row.className = "srow" + (s.id === S.sessionId ? " cur" : "");
+  row.dataset.sid = s.id;
+  const when = s.last_active || s.started_at;
+  const d = when ? new Date(when * 1000).toLocaleString("ru-RU",
+    { day:"2-digit", month:"short", hour:"2-digit", minute:"2-digit" }) : "";
+  /* метка проекта — только в общем списке (внутри проекта она лишняя), только справочная */
+  const tag = withTag ? projTag(s.id) : "";
+  row.innerHTML = `<div class="meta"><div class="t">${escapeHtml(s.title || "Новый чат")}</div>
+    <div class="d"><span class="dt">${escapeHtml(d)} · ${s.message_count || 0} сообщ.</span>${tag}</div></div>
+    <span class="${dotClass(s.id, marks)}"></span>`;
+  row.querySelector(".meta").addEventListener("click", async () => {
+    closeDrawer(); await loadSession(s.id);
+  });
+  return row;
+}
 function renderSessions(rows){
   const box = $("sessions");
   const keep = box.scrollTop;
   box.innerHTML = "";
+  box.dataset.view = "all";
   $("dfoot-info").textContent = rows.length + " шт. · " + BUILD;
   if (!rows.length){ box.innerHTML = `<div class="srow"><div class="meta"><div class="d">пока пусто</div></div></div>`; return; }
   const marks = loadMarks();
-  for (const s of rows){
-    const row = document.createElement("div");
-    row.className = "srow" + (s.id === S.sessionId ? " cur" : "");
-    row.dataset.sid = s.id;
-    const when = s.last_active || s.started_at;
-    const d = when ? new Date(when * 1000).toLocaleString("ru-RU",
-      { day:"2-digit", month:"short", hour:"2-digit", minute:"2-digit" }) : "";
-    row.innerHTML = `<div class="meta"><div class="t">${escapeHtml(s.title || "Новый чат")}</div>
-      <div class="d">${escapeHtml(d)} · ${s.message_count || 0} сообщ.</div></div>
-      <span class="${dotClass(s.id, marks)}"></span>`;
-    row.querySelector(".meta").addEventListener("click", async () => {
-      closeDrawer(); await loadSession(s.id);
-    });
-    box.appendChild(row);
-  }
+  for (const s of rows) box.appendChild(srowEl(s, marks, true));
   markCurrent();
   box.scrollTop = keep;
+}
+
+/* ---------- проекты (GET /projects и /projects/sessions у serve.py) ----------
+   Список в WS-режиме идёт по сокету, а project_id в session.list нет — членство
+   приходит готовым map {sid: pid} из /projects: serve.py считает его из state.db
+   так же, как десктоп (явно project_id / NULL -> по папке cwd / '' -> отцеплена).
+   /projects дёргаем вместе с обновлением списка: он читает только свои sqlite-файлы
+   (миллисекунды) и не ходит в гейтвей. */
+const PROJ_PALETTE = ["#4c8dff","#2fa84f","#d97706","#c678dd","#e06c75","#14a3b8","#8b7cf6","#e5a50a"];
+let projData = null;        /* {projects:[...], membership:{sid:pid}} — последний ответ /projects */
+let projOff = false;        /* статика без /projects (не serve.py) — проекты тихо выключены */
+let listView = "all";       /* all | projects | project */
+let viewPid = "";           /* открытый проект */
+let editPid = "";           /* проект, открытый на правку (listView === "edit") */
+let projRows = null;        /* строки открытого проекта */
+let projSig = "";
+let projListSig = "";
+
+function plural(n, forms){
+  const a = Math.abs(n) % 100, b = a % 10;
+  return forms[(a > 10 && a < 20) ? 2 : (b > 1 && b < 5) ? 1 : (b === 1) ? 0 : 2];
+}
+function projColor(p){
+  const c = p && typeof p.color === "string" ? p.color.trim() : "";
+  if (c && /^[#A-Za-z0-9(),.\-% ]{1,32}$/.test(c)) return c;
+  const k = String((p && (p.id || p.slug || p.name)) || "");
+  let h = 0; for (let i = 0; i < k.length; i++) h = (h * 31 + k.charCodeAt(i)) >>> 0;
+  return PROJ_PALETTE[h % PROJ_PALETTE.length];
+}
+function projById(pid){
+  const ps = (projData && projData.projects) || [];
+  return ps.find(p => p.id === pid) || null;
+}
+function projOf(sid){
+  if (!projData || !sid) return null;
+  const pid = projData.membership[String(sid)];
+  return pid ? projById(pid) : null;
+}
+function projTag(sid){
+  const p = projOf(sid);
+  if (!p) return "";
+  /* просто пилюля с именем проекта, не хештег: пробелы как есть */
+  const name = String(p.name || p.slug || "").trim();
+  return `<span class="ptag" style="--pc:${projColor(p)}">${escapeHtml(name)}</span>`;
+}
+async function loadProjects(){
+  if (projOff) return false;
+  try {
+    const r = await fetch("/projects", { cache: "no-store" });
+    if (!r.ok){ if (r.status === 404) projOff = true; return false; }
+    const d = await r.json();
+    if (!d || !Array.isArray(d.projects)) return false;
+    projData = { projects: d.projects,
+      membership: (d.membership && typeof d.membership === "object") ? d.membership : {} };
+    return true;
+  } catch { return false; }
+}
+function projCrumbs(){
+  const back = $("btn-back"), bp = $("btn-projects"), bn = $("btn-new2");
+  if (!back || !bp || !bn) return;
+  if (listView === "edit"){
+    back.hidden = false; $("dhead-title").textContent = "Проект";
+    bp.hidden = true; bn.hidden = true;
+    return;
+  }
+  if (listView === "projects"){
+    back.hidden = false; $("dhead-title").textContent = "Проекты";
+    bp.hidden = true; bn.hidden = true;
+  } else if (listView === "project"){
+    const p = projById(viewPid);
+    back.hidden = false; $("dhead-title").textContent = String((p && (p.name || p.slug)) || viewPid);
+    bp.hidden = true; bn.hidden = false; bn.textContent = "＋ Чат в проекте";
+  } else {
+    back.hidden = true; $("dhead-title").textContent = "Сессии";
+    bp.hidden = projOff || !projData; bn.hidden = false; bn.textContent = "＋ Новый чат";
+  }
+}
+function renderProjects(force){
+  const box = $("sessions");
+  const ps = (projData && projData.projects) || [];
+  const sig = ps.map(p => [p.id, p.name || "", p.count || 0, p.color || ""].join(":")).join("|");
+  if (!force && box.dataset.view === "projects" && sig === projListSig && box.children.length) return;
+  projListSig = sig;
+  box.dataset.view = "projects";
+  box.innerHTML = "";
+  $("dfoot-info").textContent = ps.length + " " + plural(ps.length, ["проект","проекта","проектов"]) + " · " + BUILD;
+  if (!ps.length){
+    box.innerHTML = `<div class="srow"><div class="meta"><div class="d">проектов пока нет</div></div></div>`;
+    return;
+  }
+  for (const p of ps){
+    const row = document.createElement("div");
+    row.className = "srow prow"; row.dataset.pid = p.id;
+    const n = p.count || 0;
+    row.innerHTML = `<span class="pico" style="--pc:${projColor(p)}"></span>
+      <div class="meta"><div class="t">${escapeHtml(p.name || p.slug || p.id)}</div>
+      <div class="d">${n} ${plural(n, ["чат","чата","чатов"])}</div></div>
+      <button class="ibtn pedit" aria-label="Изменить проект" title="Изменить">
+        <svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16v4zM13 7l4 4"/></svg>
+      </button>`;
+    row.querySelector(".meta").addEventListener("click", () => openProject(p.id));
+    row.querySelector(".pedit").addEventListener("click", (e) => { e.stopPropagation(); openProjectEdit(p.id); });
+    box.appendChild(row);
+  }
+}
+async function openProjectsView(){
+  listView = "projects"; viewPid = ""; projRows = null;
+  projCrumbs();
+  if (!projData) await loadProjects();
+  if (listView !== "projects") return;
+  projCrumbs();
+  renderProjects(true);
+}
+function safeHexColor(v){
+  const v2 = typeof v === "string" ? v.trim() : "";
+  return /^#[0-9a-fA-F]{3,8}$/.test(v2) ? v2 : "";
+}
+function openProjectEdit(pid){
+  listView = "edit"; editPid = pid;
+  projCrumbs();
+  renderProjectEdit(pid);
+}
+function cancelProjectEdit(){
+  listView = "projects"; editPid = "";
+  projCrumbs();
+  renderProjects(true);
+}
+function renderProjectEdit(pid){
+  const p = projById(pid);
+  if (!p){ cancelProjectEdit(); return; }
+  const box = $("sessions");
+  const cur = safeHexColor(p.color);
+  let peColor = cur;                       /* "" = авто (цвет из палитры по slug) */
+  const colors = PROJ_PALETTE.slice();
+  if (cur && !colors.includes(cur)) colors.unshift(cur);
+  box.dataset.view = "edit";
+  $("dfoot-info").textContent = BUILD;
+  box.innerHTML = `<div class="pe-form">
+    <div class="pe-l">Название</div>
+    <input id="pe-name" type="text" value="${escapeHtml(p.name || p.slug || "")}" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <div class="pe-l">Цвет</div>
+    <div class="pe-swatches" id="pe-swatches">
+      <button class="swatch auto" data-color="">авто</button>
+      ${colors.map(c => `<button class="swatch" data-color="${c}" style="--pc:${c}" aria-label="${c}"></button>`).join("")}
+    </div>
+    <div class="pe-actions">
+      <button class="act" id="pe-cancel">Отмена</button>
+      <button class="act primary" id="pe-save">Сохранить</button>
+    </div>
+  </div>`;
+  const sw = box.querySelectorAll(".swatch");
+  const mark = () => sw.forEach(b => b.classList.toggle("sel", (b.dataset.color || "") === peColor));
+  mark();
+  sw.forEach(b => b.addEventListener("click", () => { peColor = b.dataset.color || ""; mark(); }));
+  $("pe-cancel").addEventListener("click", cancelProjectEdit);
+  $("pe-save").addEventListener("click", async () => {
+    const name = String($("pe-name").value || "").trim();
+    if (!name){ toast("Название не может быть пустым"); return; }
+    if (!(WS_API && WST.up && !WST.off)){
+      toast("Сохранение проекта доступно только через сокет гейтвея");
+      return;
+    }
+    const btn = $("pe-save");
+    if (btn.disabled) return;
+    btn.disabled = true;
+    try {
+      await rpc("projects.update", { id: pid, name, color: peColor }, 15000);
+      S.listSig = "";
+      await loadProjects();
+      toast("Проект сохранён", 1400);
+      if (listView === "edit" && editPid === pid) cancelProjectEdit();
+    } catch (e){
+      toast("Не удалось сохранить: " + ((e && e.message) || "ошибка"));
+    } finally {
+      const b = $("pe-save"); if (b) b.disabled = false;
+    }
+  });
+}
+async function openProject(pid){
+  listView = "project"; viewPid = pid; projRows = null; projSig = "";
+  projCrumbs();
+  const box = $("sessions");
+  box.dataset.view = "project";
+  box.innerHTML = `<div class="srow"><div class="meta"><div class="d">загрузка…</div></div></div>`;
+  await loadProjectSessions(pid, true);
+}
+function rowSortCmp(a, b){
+  return ((Math.max(b.last_user_at || 0, localUserTs.get(b.id) || 0))
+    - (Math.max(a.last_user_at || 0, localUserTs.get(a.id) || 0)))
+    || ((b.last_active || b.started_at || 0) - (a.last_active || a.started_at || 0));
+}
+function renderProjectRows(){
+  const box = $("sessions");
+  const keep = box.scrollTop;
+  const rows = (projRows || [])
+    .filter(s => !HIDDEN_SOURCES.has(String(s.source || "").toLowerCase()))
+    .filter(s => (s.message_count || 0) > 0 || s.id === S.sessionId)
+    .sort(rowSortCmp);
+  box.dataset.view = "project";
+  box.innerHTML = "";
+  $("dfoot-info").textContent = (rows.length ? rows.length + " " + plural(rows.length, ["чат","чата","чатов"]) : "пусто") + " · " + BUILD;
+  if (!rows.length){
+    box.innerHTML = `<div class="srow"><div class="meta"><div class="d">в проекте пока нет сессий</div></div></div>`;
+    return;
+  }
+  const marks = loadMarks();
+  for (const s of rows) box.appendChild(srowEl(s, marks, false));
+  markCurrent();
+  box.scrollTop = keep;
+}
+async function loadProjectSessions(pid, force){
+  try {
+    const r = await fetch("/projects/sessions?project=" + encodeURIComponent(pid), { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const d = await r.json();
+    if (listView !== "project" || viewPid !== pid) return;
+    const rows = Array.isArray(d.sessions) ? d.sessions : [];
+    const sig = rows.map(x => [x.id, x.message_count || 0, x.last_active || x.started_at || 0, x.title || ""].join(":")).join("|")
+      + "|" + (S.sessionId || "");
+    const box = $("sessions");
+    if (force || sig !== projSig || box.dataset.view !== "project" || !box.children.length){
+      projSig = sig; projRows = rows;
+      renderProjectRows();
+    } else { markCurrent(); refreshDots(); }
+  } catch (e){
+    if (listView !== "project" || viewPid !== pid) return;
+    if (!projRows || force){
+      const box = $("sessions");
+      box.dataset.view = "project";
+      box.innerHTML = `<div class="srow"><div class="meta"><div class="d">${escapeHtml(e.message || "нет связи")}</div></div></div>`;
+    }
+  }
 }
 
 /* список: один лёгкий запрос к своей статике, тяжёлую ручку API она дёргает сама */
@@ -2246,17 +2527,22 @@ let listBusy = false;
 async function loadSessionList(){
   /* запрос уже в работе — второй не нужен: два ответа подряд дают мигание списка */
   if (listBusy) return;
-  if (!S.listAt && !lastRows){
+  if (!S.listAt && !lastRows && listView === "all"){
     $("sessions").innerHTML = `<div class="srow"><div class="meta"><div class="d">загрузка…</div></div></div>`;
   }
   listBusy = true;
   try {
+    /* членство в проектах — из своей статики (миллисекунды), до отрисовки списка */
+    await loadProjects();
+    if (listView === "all") projCrumbs();
     const res = await fetchSessions();
     if (!res.ok){
       S.listAt = Date.now();
       const why = res.status ? "HTTP " + res.status : (res.error || "нет связи");
-      if (!lastRows) $("sessions").innerHTML = `<div class="srow"><div class="meta"><div class="d">${escapeHtml(why)}</div></div></div>`;
-      else $("dfoot-info").textContent = lastRows.length + " шт. · не обновилось (" + why + ")";
+      if (listView === "all"){
+        if (!lastRows) $("sessions").innerHTML = `<div class="srow"><div class="meta"><div class="d">${escapeHtml(why)}</div></div></div>`;
+        else $("dfoot-info").textContent = lastRows.length + " шт. · не обновилось (" + why + ")";
+      }
       return;
     }
     /* кроны и субагенты отсекаем на клиенте: на сервере фильтра по источнику нет */
@@ -2267,9 +2553,7 @@ async function loadSessionList(){
       /* Сортировка по МОЕМУ последнему сообщению, а не по активности: пока агент
          работает в нескольких сессиях, last_active скачет и строки прыгают.
          last_user_at считает serve.py из state.db. */
-      .sort((a, b) => ((Math.max(b.last_user_at || 0, localUserTs.get(b.id) || 0))
-        - (Math.max(a.last_user_at || 0, localUserTs.get(a.id) || 0)))
-        || ((b.last_active || b.started_at || 0) - (a.last_active || a.started_at || 0)))
+      .sort(rowSortCmp)
       .slice(0, 60);
     lastRows = rows;
     for (const r of rows) rememberSrc(r.id, r.source);
@@ -2280,19 +2564,35 @@ async function loadSessionList(){
     S.listAt = Date.now();
     wsListAt = Date.now();
     if (WS_API && WST.up && !WST.off) applyBusyFromList(rows);
-    /* содержимое не изменилось — не перерисовываем: точка и подсветка обновляются отдельно */
-    const sig = rows.map(x => [x.id, x.message_count || 0, x.last_active || x.started_at || 0, x.title || ""].join(":")).join("|");
-    if (sig !== S.listSig || !$("sessions").children.length){
-      S.listSig = sig;
-      renderSessions(rows);
+    if (listView === "projects"){
+      projCrumbs();
+      renderProjects();
+    } else if (listView === "project"){
+      await loadProjectSessions(viewPid);
+    } else if (listView === "edit"){
+      /* открыта форма правки проекта — список за ней не трогаем */
     } else {
-      markCurrent();
-      refreshDots();
+      /* содержимое не изменилось — не перерисовываем: точка и подсветка обновляются отдельно;
+         в подпись входит и проект (назначат в десктопе — тег появится сам) */
+      const sig = rows.map(x => {
+        const p = projOf(x.id);
+        return [x.id, x.message_count || 0, x.last_active || x.started_at || 0, x.title || "",
+          p ? p.id + ":" + (p.name || "") : ""].join(":");
+      }).join("|");
+      if (sig !== S.listSig || !$("sessions").children.length || $("sessions").dataset.view !== "all"){
+        S.listSig = sig;
+        renderSessions(rows);
+      } else {
+        markCurrent();
+        refreshDots();
+      }
     }
   } catch (e){
     S.listAt = Date.now();
-    if (!lastRows) $("sessions").innerHTML = `<div class="srow"><div class="meta"><div class="d">${escapeHtml(e.message)}</div></div></div>`;
-    else $("dfoot-info").textContent = lastRows.length + " шт. · нет связи: " + e.message;
+    if (listView === "all"){
+      if (!lastRows) $("sessions").innerHTML = `<div class="srow"><div class="meta"><div class="d">${escapeHtml(e.message)}</div></div></div>`;
+      else $("dfoot-info").textContent = lastRows.length + " шт. · нет связи: " + e.message;
+    }
   } finally {
     listBusy = false;
   }
@@ -2397,8 +2697,29 @@ sendBtn.addEventListener("click", () => {
 });
 $("btn-del").addEventListener("click", deleteCurrent);
 $("btn-menu").addEventListener("click", openDrawer);
-$("btn-new").addEventListener("click", async () => { closeDrawer(); await newSession(); });
-$("btn-new2").addEventListener("click", async () => { closeDrawer(); await newSession(); });
+/* в проекте обе «＋» создают чат этого проекта; вне проекта — обычный чат без проекта */
+$("btn-new").addEventListener("click", async () => {
+  const pid = (listView === "project" && viewPid) ? viewPid : "";
+  closeDrawer(); await newSession(pid);
+});
+$("btn-new2").addEventListener("click", async () => {
+  const pid = (listView === "project" && viewPid) ? viewPid : "";
+  closeDrawer(); await newSession(pid);
+});
+$("btn-projects").addEventListener("click", openProjectsView);
+$("btn-back").addEventListener("click", async () => {
+  if (listView === "edit"){
+    cancelProjectEdit();
+  } else if (listView === "project"){
+    listView = "projects"; viewPid = ""; projRows = null;
+    projCrumbs(); renderProjects(true);
+  } else {
+    listView = "all"; viewPid = ""; projCrumbs();
+    S.listSig = "";
+    if (lastRows) renderSessions(lastRows);
+    loadSessionList();
+  }
+});
 $("btn-close-drawer").addEventListener("click", closeDrawer);
 
 /* ---------- свайпы: слева-к центру открывает список, влево по списку закрывает ---------- */
