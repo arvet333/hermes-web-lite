@@ -84,6 +84,16 @@ function makeServer() {
       const s = S.sessions.find(x => x.id === sid);
       if (!s) return S.json({ error: { message: "not found" } }, 404);
       if (method === "DELETE") return S.json({ ok: true });
+      if (method === "PATCH") {
+        if (body && "title" in body) {
+          const t = String(body.title || "").trim();
+          if (!t) return S.json({ error: { message: "title must not be empty" } }, 400);
+          if (S.sessions.some(x => x.id !== sid && x.title === t))
+            return S.json({ error: { message: "duplicate title" } }, 400);
+          s.title = t;
+        }
+        return S.json({ object: "hermes.session", session: { ...s, message_count: (S.messages[sid] || []).length } });
+      }
       return S.json({ object: "hermes.session", session: { ...s, message_count: (S.messages[sid] || []).length } });
     }
     if (p === "/v1/runs" && method === "POST") {
@@ -1346,12 +1356,11 @@ async function s18_projects_view_and_tags() {
   check(win.eval("WST.up") === true, "сокет поднялся");
   await ev(dom, "loadSessionList()");
   await sleep(400);
-  /* метка проекта в общем списке: только у привязанной сессии, справочная */
-  const tagged = [...doc.querySelectorAll("#sessions .srow")].filter(r => r.querySelector(".ptag"));
-  check(tagged.length === 1 && tagged[0].dataset.sid === "p1s", "метка проекта только у сессии проекта", tagged.map(r => r.dataset.sid));
-  check(!!tagged[0] && (tagged[0].querySelector(".ptag").textContent || "").trim() === "hermes-lite",
-    "в метке просто название проекта (без #)", tagged[0] && tagged[0].querySelector(".ptag").textContent);
-  check(!doc.querySelector("#sessions .ptag button"), "метка справочная (не кнопка)");
+  /* метка проекта в общем списке: только цветная полоска у привязанной сессии */
+  const tagged = [...doc.querySelectorAll("#sessions .srow")].filter(r => r.classList.contains("proj"));
+  check(tagged.length === 1 && tagged[0].dataset.sid === "p1s", "цветная метка проекта только у сессии проекта", tagged.map(r => r.dataset.sid));
+  check(!!tagged[0] && tagged[0].title === "hermes-lite", "имя проекта — в подсказке строки", tagged[0] && tagged[0].title);
+  check(!doc.querySelector("#sessions .ptag"), "текстовой пилюли проекта в строке нет");
   check(doc.getElementById("btn-projects").hidden === false, "кнопка «Проекты» видна");
   /* экран проектов */
   doc.getElementById("btn-projects").click();
@@ -1366,7 +1375,7 @@ async function s18_projects_view_and_tags() {
   check(win.eval("listView") === "project" && win.eval("viewPid") === "p_1", "открыт проект", win.eval("listView"));
   const srows = doc.querySelectorAll("#sessions .srow[data-sid]");
   check(srows.length === 1 && srows[0].dataset.sid === "p1s", "в проекте только его сессия", [...srows].map(r => r.dataset.sid));
-  check(!doc.querySelector("#sessions .ptag"), "внутри проекта метка не дублируется");
+  check(!doc.querySelector("#sessions .srow.proj"), "внутри проекта цветная метка не дублируется");
   check((doc.getElementById("btn-new2").textContent || "").includes("Чат в проекте"),
     "кнопка создания внутри проекта", doc.getElementById("btn-new2").textContent);
   /* создать чат в проекте: session.create с project_id и cwd */
@@ -1435,8 +1444,8 @@ async function s19_project_edit_name_and_color() {
   await sleep(200);
   await ev(dom, "loadSessionList()");
   await sleep(400);
-  const tag = doc.querySelector("#sessions .srow[data-sid] .ptag");
-  check(!!tag && (tag.textContent || "").trim() === "Веб клиент", "в общем списке метка с новым именем (пробелы как есть)", tag && tag.textContent);
+  const tag = doc.querySelector("#sessions .srow[data-sid]");
+  check(!!tag && tag.classList.contains("proj") && tag.title === "Веб клиент", "в общем списке метка с новым именем проекта", tag && tag.title);
   check(!!tag && /--pc:\s*#c678dd/i.test(tag.getAttribute("style") || ""), "цвет метки — выбранный", tag && tag.getAttribute("style"));
   /* отмена: ничего не отправляется */
   doc.getElementById("btn-projects").click();
@@ -1448,6 +1457,57 @@ async function s19_project_edit_name_and_color() {
   await sleep(200);
   const nUpd = gw.sent.filter(m => m.method === "projects.update").length;
   check(nUpd === 1 && win.eval("listView") === "projects", "«Отмена» не шлёт projects.update", nUpd);
+  dom.window.close();
+}
+
+async function s30_rename_and_footer_version() {
+  console.log("\n30. карандаш в шапке переименовывает чат (PATCH); в подвале списка только версия");
+  const srv = makeServer();
+  srv.addSession("n1", "Старый чат", { started_at: 1000, last_active: 2000 });
+  srv.addMsg("n1", { id: 1, role: "user", content: "привет", timestamp: 1000 });
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "n1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(500);
+  await ev(dom, "loadSessionList()");
+  await sleep(300);
+  const BUILD = win.eval("BUILD");
+  check(doc.getElementById("dfoot-info").textContent === BUILD, "в подвале списка только версия", doc.getElementById("dfoot-info").textContent);
+  const rowMeta = doc.querySelector('#sessions .srow[data-sid="n1"] .meta');
+  check(!!rowMeta && rowMeta.textContent.trim() === "Старый чат",
+    "в строке сессии только название — без даты и счётчика сообщений", rowMeta && rowMeta.textContent);
+  check(!doc.getElementById("btn-new"), "плюса в шапке больше нет");
+  const rb = doc.getElementById("btn-rename");
+  check(!!rb && rb.getAttribute("aria-label") === "Переименовать чат" && !!rb.querySelector("svg path"), "в шапке карандаш переименования");
+  rb.click();
+  await sleep(50);
+  const inp = doc.getElementById("h-rename");
+  check(!inp.hidden && inp.classList.contains("on") && doc.getElementById("h-title").hidden, "поле переименования открылось вместо заголовка");
+  check(inp.value === "Старый чат", "поле заполнено текущим названием", inp.value);
+  inp.value = "Новое имя";
+  inp.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await sleep(300);
+  const patches = srv.requests.filter(r => r.method === "PATCH" && r.path === "/api/sessions/n1");
+  check(patches.length === 1 && patches[0].body && patches[0].body.title === "Новое имя", "PATCH ушёл с новым названием", patches.map(x => x.body));
+  check(doc.getElementById("h-title").textContent === "Новое имя" && inp.hidden && !inp.classList.contains("on"), "заголовок обновился, поле закрылось", doc.getElementById("h-title").textContent);
+  const row = doc.querySelector('#sessions .srow[data-sid="n1"] .t');
+  check(!!row && row.textContent === "Новое имя", "строка списка обновилась сразу", row && row.textContent);
+  check(doc.getElementById("dfoot-info").textContent === BUILD, "подвал по-прежнему только версия", doc.getElementById("dfoot-info").textContent);
+  /* Esc — отмена, без запроса */
+  rb.click(); await sleep(50);
+  inp.value = "Не сохранять";
+  inp.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await sleep(200);
+  check(srv.requests.filter(r => r.method === "PATCH").length === 1 && doc.getElementById("h-title").textContent === "Новое имя", "Esc отменил правку без запроса");
+  /* потеря фокуса сохраняет */
+  rb.click(); await sleep(50);
+  inp.value = "Потеря фокуса";
+  inp.dispatchEvent(new win.Event("blur"));
+  await sleep(300);
+  check(srv.requests.filter(r => r.method === "PATCH").length === 2 && doc.getElementById("h-title").textContent === "Потеря фокуса", "blur сохранил название", doc.getElementById("h-title").textContent);
+  /* кнопка под списком по-прежнему создаёт чат */
+  doc.getElementById("btn-new2").click();
+  await sleep(300);
+  check(srv.requests.some(r => r.method === "POST" && r.path === "/api/sessions"), "кнопка под списком создаёт новый чат");
   dom.window.close();
 }
 
@@ -1481,6 +1541,7 @@ async function s19_project_edit_name_and_color() {
   await s27_wake_and_click_same_session_no_flicker();
   await s28_typing_in_tool_only_chain();
   await s29_final_persisted_while_live_no_duplicate();
+  await s30_rename_and_footer_version();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

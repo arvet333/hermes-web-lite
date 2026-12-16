@@ -45,6 +45,10 @@ header{display:flex;align-items:center;gap:4px;
   border-bottom:1px solid var(--line);position:relative;z-index:6;-webkit-user-select:none;user-select:none}
 .hdr-title{flex:1;min-width:0;text-align:center;padding:0 2px}
 .hdr-title .t{font-weight:600;font-size:16px;line-height:1.2;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hdr-title .t[hidden]{display:none}
+#h-rename{display:none;width:100%;background:var(--panel);color:var(--text);border:1px solid var(--accent);
+  border-radius:10px;padding:5px 9px;font:inherit;font-weight:600;font-size:15px;text-align:center;outline:none}
+#h-rename.on{display:block}
 
 .ibtn{width:36px;height:36px;display:grid;place-items:center;border:0;border-radius:11px;
   background:none;color:var(--text);flex:0 0 auto;transition:transform .12s ease,background .15s ease,opacity .15s}
@@ -165,31 +169,30 @@ button.act.bad{color:var(--bad)}
   stroke-linecap:round;stroke-linejoin:round}
 #send.stop{background:var(--bad)}
 
-#drawer{position:fixed;inset:0;width:100%;height:100%;background:var(--bg2);z-index:22;
+#drawer{position:fixed;inset:0;width:100%;height:100%;background:var(--bg);z-index:22;
   display:flex;flex-direction:column;transform:translateX(-100%);
   transition:transform .24s cubic-bezier(.2,.9,.3,1);will-change:transform;
   padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}
 #drawer.open{transform:none;box-shadow:0 0 40px rgba(0,0,0,.35)}
 #drawer .dhead{display:flex;align-items:center;gap:6px;padding:10px 10px 8px;border-bottom:1px solid var(--line)}
 #drawer .dhead .t{flex:1;font-weight:650;font-size:16px}
-#sessions{flex:1;overflow-y:auto}
-.srow{display:flex;gap:10px;align-items:center;padding:12px 14px;border-bottom:1px solid var(--line);
-  transition:background .15s ease}
+#sessions{flex:1;overflow-y:auto;padding:6px 0 4px}
+.srow{display:flex;gap:10px;align-items:center;padding:11px 12px;margin:2px 8px;
+  border-radius:12px;transition:background .15s ease;position:relative}
+.srow.proj::before{content:"";position:absolute;left:3px;top:50%;transform:translateY(-50%);
+  width:3px;height:18px;border-radius:2px;background:var(--pc,var(--accent))}
 .srow:active{background:var(--panel2)}
-.srow.cur{background:rgba(76,141,255,.1)}
-.srow .meta{flex:1;min-width:0}
-.srow .meta .t{font-size:14.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
-.srow .meta .d{font-size:11.5px;color:var(--dim);margin-top:1px}
+.srow.cur{background:var(--panel);box-shadow:0 1px 2px rgba(16,24,40,.07)}
+.srow.cur .meta .t{font-weight:600}
+.srow .meta{flex:1;min-width:0;display:flex;align-items:center;gap:6px}
+.prow .meta{display:block}
+.srow .meta .t{flex:1 1 auto;min-width:0;font-size:14.5px;line-height:1.3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
+.srow .meta .d{font-size:11.5px;color:var(--dim);margin-top:3px}
 .dot{flex:0 0 auto;width:8px;height:8px;border-radius:50%;background:transparent}
 .dot.run{background:#e5a50a;box-shadow:0 0 0 3px rgba(229,165,10,.18);animation:dotPulse 1.4s ease-in-out infinite}
 .dot.done{background:#2fa84f;box-shadow:0 0 0 3px rgba(47,168,79,.16)}
 @keyframes dotPulse{0%,100%{opacity:1}50%{opacity:.35}}
-.ptag{flex:0 0 auto;display:inline-block;font-size:11px;font-weight:600;line-height:1.45;padding:0 6px;border-radius:999px;
-  color:var(--pc,var(--accent));background:rgba(128,128,128,.14);
-  max-width:40vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .srow .meta .d{display:flex;align-items:center;gap:4px;min-width:0}
-.srow .meta .d .dt{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.prow .pico{flex:0 0 auto;width:10px;height:10px;border-radius:50%;background:var(--pc,var(--accent))}
 .prow .pedit{color:var(--dim);margin:-4px -6px -4px 0}
 .pe-form{padding:6px 14px 16px}
 .pe-form .pe-l{font-size:12px;color:var(--dim);margin:12px 0 6px}
@@ -197,17 +200,31 @@ button.act.bad{color:var(--bad)}
   border-radius:12px;padding:11px 12px;font:inherit;outline:none}
 .pe-form input:focus{border-color:var(--accent)}
 .pe-swatches{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
-.pe-swatches .swatch{width:34px;height:34px;padding:0;border-radius:50%;border:2px solid transparent;background:var(--pc);
-  flex:0 0 auto}
-.pe-swatches .swatch.auto{width:auto;height:30px;padding:0 10px;border-radius:999px;background:var(--panel2);
-  color:var(--text);border-color:var(--line);font-size:12px}
-.pe-swatches .swatch.sel{border-color:var(--text)}
+.pe-swatches .swatch{position:relative;width:36px;height:36px;padding:0;border:0;border-radius:50%;
+  background:var(--pc);flex:0 0 auto;transition:transform .12s ease,box-shadow .12s ease;
+  box-shadow:inset 0 0 0 1px rgba(0,0,0,.06)}
+.pe-swatches .swatch:active{transform:scale(.94)}
+.pe-swatches .swatch:not(.auto).sel{box-shadow:0 0 0 2px var(--bg),0 0 0 4px var(--pc)}
+.pe-swatches .swatch:not(.auto).sel::after{content:"";position:absolute;left:50%;top:47%;width:6px;height:11px;
+  border:solid var(--ink,#fff);border-width:0 2px 2px 0;transform:translate(-50%,-50%) rotate(45deg);
+  filter:drop-shadow(0 1px 2px rgba(0,0,0,.25))}
+.pe-swatches .swatch.auto{width:auto;height:38px;padding:0 12px;border-radius:12px;background:var(--panel);
+  color:var(--text);border:1px solid var(--line);font-size:13px;font-weight:500;
+  display:flex;align-items:center;gap:8px;flex:1 0 100%;box-shadow:none}
+.pe-swatches .swatch.auto .auto-dot{width:16px;height:16px;border-radius:50%;flex:0 0 auto;
+  background:conic-gradient(#4c8dff,#2fa84f,#e5a50a,#e06c75,#c678dd,#4c8dff)}
+.pe-swatches .swatch.auto.sel{border-color:var(--accent);background:rgba(76,141,255,.10)}
+.pe-swatches .swatch.auto.sel::after{content:"✓";margin-left:auto;color:var(--accent);font-size:15px;font-weight:700}
 .pe-actions{display:flex;gap:8px;margin-top:18px}
 .pe-actions .act{flex:1}
 #btn-back[hidden],#btn-projects[hidden],#btn-new2[hidden]{display:none}
-.dfoot{border-top:1px solid var(--line);padding:10px 12px;display:flex;gap:8px;align-items:center}
-.dfoot span{font-size:12px;color:var(--dim);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dfoot{border-top:1px solid var(--line);padding:10px 10px;display:flex;gap:4px;align-items:center}
+.dfoot span{font-size:11px;letter-spacing:.01em;color:var(--dim);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dfoot button{flex:0 0 auto;white-space:nowrap}
+.dfoot button.act{min-width:100px;border-radius:999px;padding:8px 8px;font-size:13px;font-weight:600;text-align:center}
+.dfoot #btn-projects{background:var(--panel);color:var(--text);border:1px solid var(--line)}
+.dfoot #btn-new2{background:var(--accent);border-color:var(--accent);color:#fff;
+  box-shadow:0 1px 2px rgba(16,24,40,.14)}
 
 #setup{padding:26px 18px}
 #setup h1{font-size:20px;margin:0 0 4px}
@@ -227,16 +244,16 @@ button.act.bad{color:var(--bad)}
   body{display:grid;grid-template-columns:296px minmax(0,1fr);
        grid-template-rows:auto minmax(0,1fr) auto;
        grid-template-areas:"side head" "side log" "side comp"}
-  header{grid-area:head;padding:12px max(20px, calc((100% - 860px) / 2)) 11px}
+  header{grid-area:head;padding:0 max(20px, calc((100% - 860px) / 2));height:60px;min-height:60px}
   #composer{padding-bottom:12px}
   #log{grid-area:log;width:100%;max-width:860px;margin:0 auto;padding:20px 24px 12px;min-height:0}
   #log .pbar{margin:-20px -24px 10px}
   #composer{grid-area:comp;width:100%;max-width:860px;margin:0 auto}
   #drawer{grid-area:side;position:static;transform:none;transition:none;width:auto;height:auto;z-index:1;
           border-right:1px solid var(--line);padding-top:0;padding-bottom:0}
-  #drawer .dhead{padding:14px 14px 10px}
+  #drawer .dhead{height:60px;min-height:60px;padding:0 14px;align-items:center}
   #btn-menu,#btn-close-drawer{display:none}
-  .srow{padding:10px 14px}
+  .srow{padding:10px 12px}
   .msg.agent{max-width:86%}
   #log .hint-desk{display:block}
 }
@@ -248,11 +265,13 @@ button.act.bad{color:var(--bad)}
   <button class="ibtn" id="btn-menu" aria-label="Сессии">
     <svg viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/></svg>
   </button>
-  <button class="ibtn" id="btn-new" aria-label="Новый чат">
-    <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+  <button class="ibtn" id="btn-rename" aria-label="Переименовать чат" title="Переименовать чат">
+    <svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16v4zM13 7l4 4"/></svg>
   </button>
   <div class="hdr-title">
     <div class="t" id="h-title">Hermes</div>
+    <input id="h-rename" type="text" hidden autocomplete="off" autocapitalize="off" spellcheck="false"
+           enterkeyhint="done" aria-label="Название чата">
   </div>
   <button class="ibtn danger" id="btn-del" aria-label="Удалить чат">
     <svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>
@@ -293,7 +312,7 @@ button.act.bad{color:var(--bad)}
   </div>
   <div id="sessions"></div>
   <div class="dfoot"><span id="dfoot-info"></span>
-    <button class="act" id="btn-projects" hidden>Проекты</button>
+    <button class="act" id="btn-projects">Проекты</button>
     <button class="act" id="btn-new2">＋ Новый чат</button>
   </div>
 </div>
@@ -306,7 +325,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 82";
+const BUILD = "ver: 93";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -320,6 +339,7 @@ const S = {
 };
 
 const $ = (id) => document.getElementById(id);
+$("dfoot-info").textContent = BUILD;
 const log = $("log"), input = $("input"), sendBtn = $("send");
 
 let toastT;
@@ -2583,10 +2603,89 @@ async function refreshTitle(){
     if (s && s.title) setTitle(s.title);
   } catch {}
 }
+/* Переименование открытого чата: карандаш в шапке превращает заголовок в поле.
+   Сохраняем по Enter/потере фокуса, Esc — отмена. PATCH /api/sessions/{id} {title}:
+   заголовок и история и так ходят через REST (у сокета ручки для title нет). */
+let renaming = false, renameSaving = false;
+function startRename(){
+  if (renaming || renameSaving) return;
+  if (!S.sessionId){ toast("Сначала открой чат"); return; }
+  const titleEl = $("h-title"), inp = $("h-rename");
+  const cur = String(titleEl.textContent || "").trim();
+  renaming = true;
+  /* «Новый чат»/«Hermes» — не имя, которое хочется править: начинаем с пустого поля */
+  inp.value = (cur && cur !== "Новый чат" && cur !== "Hermes") ? cur : "";
+  titleEl.hidden = true; inp.hidden = false; inp.classList.add("on");
+  inp.focus();
+  try { inp.select(); } catch {}
+}
+function stopRename(){
+  renaming = false;
+  const titleEl = $("h-title"), inp = $("h-rename");
+  inp.classList.remove("on"); inp.hidden = true; titleEl.hidden = false;
+  inp.disabled = false;
+  if (document.activeElement === inp) inp.blur();
+}
+function cancelRename(){ if (renaming && !renameSaving) stopRename(); }
+function applyTitleLocal(sid, t){
+  for (const arr of [lastRows, projRows]){
+    if (!Array.isArray(arr)) continue;
+    const row = arr.find(x => x.id === sid);
+    if (row) row.title = t;
+  }
+  if (sid === S.sessionId) setTitle(t);
+  S.listSig = ""; projSig = "";
+  /* строку в списке обновляем сразу, не дожидаясь опроса (renderSessions хранит прокрутку) */
+  if (listView === "all" && Array.isArray(lastRows)) renderSessions(lastRows);
+  else if (listView === "project" && Array.isArray(projRows)) renderProjectRows();
+}
+async function commitRename(){
+  if (!renaming || renameSaving) return;
+  const inp = $("h-rename");
+  const t = String(inp.value || "").replace(/\s+/g, " ").trim();
+  const cur = String($("h-title").textContent || "").trim();
+  if (!t || t === cur){ stopRename(); return; }
+  const sid = S.sessionId;
+  if (!sid){ stopRename(); return; }
+  renameSaving = true;
+  inp.disabled = true;
+  try {
+    const r = await api(`/api/sessions/${encodeURIComponent(sid)}`, {
+      method: "PATCH",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ title: t })
+    });
+    if (!r.ok){
+      let msg = "HTTP " + r.status;
+      try {
+        const d = await r.json();
+        const er = d && d.error;
+        msg = (er && (er.message || er.code)) || (typeof er === "string" ? er : "") || (d && d.message) || msg;
+      } catch {}
+      toast("Не удалось переименовать: " + msg);
+      inp.disabled = false;
+      return;
+    }
+    let saved = t;
+    try {
+      const d = await r.json(); const s = d && (d.session || d);
+      if (s && typeof s.title === "string" && s.title) saved = s.title;
+    } catch {}
+    applyTitleLocal(sid, saved);
+    stopRename();
+    toast("Чат переименован", 1400);
+  } catch (e){
+    toast("Не удалось переименовать: " + e.message);
+    inp.disabled = false;
+  } finally {
+    renameSaving = false;
+  }
+}
 
 let newBusy = false;
 async function newSession(projectId){
   if (newBusy) return;          /* двойной тап плодил пустые сессии */
+  cancelRename();
   newBusy = true;
   try {
     /* без title: имя сессии генерирует сам Hermes по первому сообщению (как в телеграме) */
@@ -2703,6 +2802,7 @@ async function loadSessionNow(id, opts){
   /* silent: обновление в фоне (ход закончился в другом клиенте) — без блюра и без
      полной перерисовки, если история не изменилась */
   const silent = !!(opts && opts.silent);
+  if (S.sessionId && S.sessionId !== id) cancelRename();
   /* уходя из сессии, отцепляем её пузыри: прогон продолжается в фоне */
   const prev = S.runs.get(S.sessionId);
   if (prev && S.sessionId !== id){
@@ -3021,13 +3121,16 @@ function srowEl(s, marks, withTag){
   const row = document.createElement("div");
   row.className = "srow" + (s.id === S.sessionId ? " cur" : "");
   row.dataset.sid = s.id;
-  const when = s.last_active || s.started_at;
-  const d = when ? new Date(when * 1000).toLocaleString("ru-RU",
-    { day:"2-digit", month:"short", hour:"2-digit", minute:"2-digit" }) : "";
-  /* метка проекта — только в общем списке (внутри проекта она лишняя), только справочная */
-  const tag = withTag ? projTag(s.id) : "";
-  row.innerHTML = `<div class="meta"><div class="t">${escapeHtml(s.title || "Новый чат")}</div>
-    <div class="d"><span class="dt">${escapeHtml(d)} · ${s.message_count || 0} сообщ.</span>${tag}</div></div>
+  /* проект в общем списке — только цветная полоска слева (справочно, не кнопка);
+     точка справа остаётся за статусом «в работе/готово» */
+  const p = withTag ? projOf(s.id) : null;
+  if (p){
+    row.classList.add("proj");
+    row.style.setProperty("--pc", projColor(p));
+    const pn = String(p.name || p.slug || "").trim();
+    if (pn) row.title = pn;
+  }
+  row.innerHTML = `<div class="meta"><div class="t">${escapeHtml(s.title || "Новый чат")}</div></div>
     <span class="${dotClass(s.id, marks)}"></span>`;
   row.querySelector(".meta").addEventListener("click", async () => {
     closeDrawer();
@@ -3044,7 +3147,7 @@ function renderSessions(rows){
   const keep = box.scrollTop;
   box.innerHTML = "";
   box.dataset.view = "all";
-  $("dfoot-info").textContent = rows.length + " шт. · " + BUILD;
+  $("dfoot-info").textContent = BUILD;
   if (!rows.length){ box.innerHTML = `<div class="srow"><div class="meta"><div class="d">пока пусто</div></div></div>`; return; }
   const marks = loadMarks();
   for (const s of rows) box.appendChild(srowEl(s, marks, true));
@@ -3088,13 +3191,6 @@ function projOf(sid){
   const pid = projData.membership[String(sid)];
   return pid ? projById(pid) : null;
 }
-function projTag(sid){
-  const p = projOf(sid);
-  if (!p) return "";
-  /* просто пилюля с именем проекта, не хештег: пробелы как есть */
-  const name = String(p.name || p.slug || "").trim();
-  return `<span class="ptag" style="--pc:${projColor(p)}">${escapeHtml(name)}</span>`;
-}
 async function loadProjects(){
   if (projOff) return false;
   try {
@@ -3124,7 +3220,7 @@ function projCrumbs(){
     bp.hidden = true; bn.hidden = false; bn.textContent = "＋ Чат в проекте";
   } else {
     back.hidden = true; $("dhead-title").textContent = "Сессии";
-    bp.hidden = projOff || !projData; bn.hidden = false; bn.textContent = "＋ Новый чат";
+    bp.hidden = projOff; bn.hidden = false; bn.textContent = "＋ Новый чат";
   }
 }
 function renderProjects(force){
@@ -3135,17 +3231,17 @@ function renderProjects(force){
   projListSig = sig;
   box.dataset.view = "projects";
   box.innerHTML = "";
-  $("dfoot-info").textContent = ps.length + " " + plural(ps.length, ["проект","проекта","проектов"]) + " · " + BUILD;
+  $("dfoot-info").textContent = BUILD;
   if (!ps.length){
     box.innerHTML = `<div class="srow"><div class="meta"><div class="d">проектов пока нет</div></div></div>`;
     return;
   }
   for (const p of ps){
     const row = document.createElement("div");
-    row.className = "srow prow"; row.dataset.pid = p.id;
+    row.className = "srow prow proj"; row.dataset.pid = p.id;
+    row.style.setProperty("--pc", projColor(p));
     const n = p.count || 0;
-    row.innerHTML = `<span class="pico" style="--pc:${projColor(p)}"></span>
-      <div class="meta"><div class="t">${escapeHtml(p.name || p.slug || p.id)}</div>
+    row.innerHTML = `<div class="meta"><div class="t">${escapeHtml(p.name || p.slug || p.id)}</div>
       <div class="d">${n} ${plural(n, ["чат","чата","чатов"])}</div></div>
       <button class="ibtn pedit" aria-label="Изменить проект" title="Изменить">
         <svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16v4zM13 7l4 4"/></svg>
@@ -3166,6 +3262,13 @@ async function openProjectsView(){
 function safeHexColor(v){
   const v2 = typeof v === "string" ? v.trim() : "";
   return /^#[0-9a-fA-F]{3,8}$/.test(v2) ? v2 : "";
+}
+function swatchInk(c){
+  const h = safeHexColor(c);
+  if (h.length < 7) return "#fff";
+  const n = parseInt(h.slice(1, 7), 16);
+  const l = 0.299 * ((n >> 16) & 255) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255);
+  return l > 160 ? "#11151c" : "#fff";
 }
 function openProjectEdit(pid){
   listView = "edit"; editPid = pid;
@@ -3192,8 +3295,10 @@ function renderProjectEdit(pid){
     <input id="pe-name" type="text" value="${escapeHtml(p.name || p.slug || "")}" autocomplete="off" autocapitalize="off" spellcheck="false">
     <div class="pe-l">Цвет</div>
     <div class="pe-swatches" id="pe-swatches">
-      <button class="swatch auto" data-color="">авто</button>
-      ${colors.map(c => `<button class="swatch" data-color="${c}" style="--pc:${c}" aria-label="${c}"></button>`).join("")}
+      ${colors.map(c => `<button class="swatch" data-color="${c}" style="--pc:${c};--ink:${swatchInk(c)}" aria-label="${c}"></button>`).join("")}
+      <button class="swatch auto" data-color="" aria-label="Авто" title="Авто — цвет по названию проекта">
+        <span class="auto-dot"></span>Авто
+      </button>
     </div>
     <div class="pe-actions">
       <button class="act" id="pe-cancel">Отмена</button>
@@ -3250,7 +3355,7 @@ function renderProjectRows(){
     .sort(rowSortCmp);
   box.dataset.view = "project";
   box.innerHTML = "";
-  $("dfoot-info").textContent = (rows.length ? rows.length + " " + plural(rows.length, ["чат","чата","чатов"]) : "пусто") + " · " + BUILD;
+  $("dfoot-info").textContent = BUILD;
   if (!rows.length){
     box.innerHTML = `<div class="srow"><div class="meta"><div class="d">в проекте пока нет сессий</div></div></div>`;
     return;
@@ -3347,7 +3452,7 @@ async function loadSessionList(){
       const why = res.status ? "HTTP " + res.status : (res.error || "нет связи");
       if (listView === "all"){
         if (!lastRows) $("sessions").innerHTML = `<div class="srow"><div class="meta"><div class="d">${escapeHtml(why)}</div></div></div>`;
-        else $("dfoot-info").textContent = lastRows.length + " шт. · не обновилось (" + why + ")";
+        else $("dfoot-info").textContent = "не обновилось (" + why + ") · " + BUILD;
       }
       return;
     }
@@ -3359,7 +3464,7 @@ async function loadSessionList(){
     S.listAt = Date.now();
     if (listView === "all"){
       if (!lastRows) $("sessions").innerHTML = `<div class="srow"><div class="meta"><div class="d">${escapeHtml(e.message)}</div></div></div>`;
-      else $("dfoot-info").textContent = lastRows.length + " шт. · нет связи: " + e.message;
+      else $("dfoot-info").textContent = "нет связи: " + e.message + " · " + BUILD;
     }
   } finally {
     listBusy = false;
@@ -3465,11 +3570,14 @@ sendBtn.addEventListener("click", () => {
 });
 $("btn-del").addEventListener("click", deleteCurrent);
 $("btn-menu").addEventListener("click", openDrawer);
-/* в проекте обе «＋» создают чат этого проекта; вне проекта — обычный чат без проекта */
-$("btn-new").addEventListener("click", async () => {
-  const pid = (listView === "project" && viewPid) ? viewPid : "";
-  closeDrawer(); await newSession(pid);
+/* карандаш в шапке — переименовать открытый чат (новый чат — кнопкой под списком) */
+$("btn-rename").addEventListener("click", startRename);
+$("h-rename").addEventListener("keydown", (e) => {
+  if (e.key === "Enter"){ e.preventDefault(); commitRename(); }
+  else if (e.key === "Escape"){ e.preventDefault(); cancelRename(); }
 });
+$("h-rename").addEventListener("blur", () => { if (renaming && !renameSaving) commitRename(); });
+/* «＋» под списком создаёт чат открытого проекта (вне проекта — обычный чат без проекта) */
 $("btn-new2").addEventListener("click", async () => {
   const pid = (listView === "project" && viewPid) ? viewPid : "";
   closeDrawer(); await newSession(pid);
