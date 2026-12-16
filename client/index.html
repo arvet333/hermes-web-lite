@@ -280,7 +280,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 60";
+const BUILD = "ver: 61";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -347,6 +347,14 @@ function wsConnect(){
   ws.onclose = () => { if (gen !== WST.gen) return; wsDown(); };
   ws.onerror = () => { try { ws.close(); } catch {} };
 }
+let wsListSyncT = 0, wsEverUp = false, wsListAt = 0;
+function wsListSyncSoon(){
+  /* sessions.changed летит не чаще раза в 2 с (floor гейтвея), а session.list стоит ~1.3 с:
+     не чаще одного запроса в 4 с — хвост событий догоняет последний запланированный вызов */
+  if (wsListSyncT) return;
+  const wait = Math.max(350, 4000 - (Date.now() - wsListAt));
+  wsListSyncT = setTimeout(() => { wsListSyncT = 0; loadSessionList(); }, wait);
+}
 function wsDown(){
   const wasUp = WST.up;
   WST.up = false; WST.ws = null;
@@ -356,7 +364,14 @@ function wsDown(){
   WST.sreq.clear();
   if (wasUp) wsRetry(); else WST.triesInRow = (WST.triesInRow || 0) + 1;
   /* ни разу не поднялись за две попытки — сокета тут нет, работаем старым путём */
-  if (!wasUp && (WST.triesInRow || 0) >= 2) WST.off = true;
+  if (!wasUp && (WST.triesInRow || 0) >= 2){ WST.off = true; startLegacyPolls(); }
+}
+let legacyPollTimer = null;
+function startLegacyPolls(){
+  /* сокета нет (REST-режим ?api=1 или он умер) — старый опрос /live и списка */
+  if (legacyPollTimer) return;
+  syncLive();
+  legacyPollTimer = setInterval(syncLive, LIVE_POLL_MS);
 }
 function wsRetry(){
   if (WST.off || WST.timer) return;
@@ -454,7 +469,8 @@ function termOf(outcome){
 }
 function wsOnEvent(ev){
   const t = ev.type;
-  if (t === "sessions.changed" || t === "platforms.changed") return;   /* список и так опрашивается */
+  if (t === "sessions.changed"){ wsListSyncSoon(); return; }   /* state.db изменилась — перечитать список */
+  if (t === "platforms.changed") return;
   const sid = ev.session_id || "";
   const rid = WST.bySid.get(sid);
   const run = rid ? WST.runs.get(rid) : null;
@@ -597,6 +613,14 @@ async function wsOnReady(){
       }
     } catch {}
   }
+  /* свежий список — уже по сокету (после старта и после реконнекта) */
+  loadSessionList();
+  /* после реконнекта (сон/фон) база могла уйти вперёд — перечитать и открытый чат */
+  if (wsEverUp){
+    const sid = S.sessionId;
+    if (sid && !S.runs.has(sid) && !getText() && !pending) loadSession(sid, { silent: true });
+  }
+  wsEverUp = true;
 }
 
 function jres(obj, status){
@@ -1726,7 +1750,6 @@ async function syncLive(){
     refreshDots();
   }
 }
-setInterval(syncLive, LIVE_POLL_MS);
 
 /* Виден ли список: на телефоне — открытая шторка, на десктопе — постоянная колонка.
    Раньше проверяли только класс .open, и на компе список не обновлялся никогда. */
@@ -1809,6 +1832,18 @@ async function newSession(){
     markCurrent();
     setTitle(s.title || "Новый чат");
     log.innerHTML = "";
+    /* в список — сразу, не дожидаясь ни сокета с session.list, ни базы (раньше строка
+       появлялась через 3-5 с: ждали опрос + кеш serve.py) */
+    const nowS = Date.now() / 1000;
+    localUserTs.set(S.sessionId, nowS);
+    if (Array.isArray(lastRows)){
+      lastRows = [{ id: S.sessionId, title: s.title || "Новый чат", source: "local", started_at: nowS,
+        last_active: nowS, last_user_at: nowS, message_count: 0, running: false },
+        ...lastRows.filter(r => r.id !== S.sessionId)];
+      S.listSig = "";
+      renderSessions(lastRows);
+      markCurrent();
+    }
   } catch (e){ toast("Не удалось создать сессию: " + e.message); }
   finally { newBusy = false; }
 }
@@ -2090,7 +2125,70 @@ function legacySessions(){
 }
 function cachedRows(){ return (lastRows && lastRows.length) ? lastRows : (legacySessions() || []); }
 
+/* ---- список через сокет (WS-режим): session.list scope=stored + live (running) ---- */
+function wsRow(s){
+  const t = typeof s.started_at === "number" ? s.started_at : 0;
+  return {
+    id: s.id || s.session_id || "",
+    title: s.title || "",
+    source: s.source || "",
+    started_at: t,
+    last_active: (typeof s.last_active_at === "number" && s.last_active_at) || t,
+    last_user_at: 0,                 /* в session.list его нет — сортируем по last_active/localUserTs */
+    message_count: s.message_count || 0,
+    running: !!s.running,
+    model: s.model || null,
+  };
+}
+async function wsSessionsList(){
+  /* stored — все сессии из базы (как /api/sessions?limit=120), сортировка по последней активности.
+     live — кто реально «в работе» сейчас: running в stored-строке не актуален (проверено). */
+  /* limit 60/picker:false: на нашем сервере 60 строк ≈ 1.3 с, 200 строк ≈ 4 с (замер),
+     а показываем мы всё равно топ-60; preview/last_reply из picker нам не нужны */
+  const r = await rpc("session.list", { scope: "stored", limit: 60, picker: false }, 25000);
+  const rows = ((r && r.sessions) || []).map(wsRow);
+  try {
+    const lv = await rpc("session.list", { limit: 200 }, 15000);
+    const live = new Map(((lv && lv.sessions) || []).map(x => [x.session_id || x.id, x]));
+    for (const row of rows){
+      const l = live.get(row.id);
+      row.running = !!(l && l.running);
+    }
+    for (const [id, l] of live){ if (l.running && !rows.some(x => x.id === id)) rows.unshift(wsRow(l)); }
+  } catch {}
+  return rows;
+}
+/* WS-режим: индикатор «в работе» и «ход закончился не у нас» — из running в session.list.
+   Заменяет опрос /live (serve.py), который ходил в api_server за статусами прогонов. */
+function applyBusyFromList(rows){
+  const now = Date.now();
+  const busy = new Set((rows || []).filter(r => r.running).map(r => String(r.id || "")));
+  for (const id of [...busy]){
+    if (now - (S.finishedAt.get(id) || 0) < BUSY_SUPPRESS_MS) busy.delete(id);
+  }
+  const prev = S.busyPrev || new Set();
+  let changed = busy.size !== prev.size;
+  if (!changed) for (const id of busy){ if (!prev.has(id)){ changed = true; break; } }
+  S.busy = busy;
+  /* чужой ход (телеграм/крон/другое устройство) только что закончился — перечитать открытый чат */
+  const cur = S.sessionId;
+  if (cur && prev.has(cur) && !busy.has(cur) && !S.runs.has(cur)){
+    const fresh = now - (S.finishedAt.get(cur) || 0) < FINISH_GRACE_MS;
+    if (!pending && !getText() && !fresh) loadSession(cur, { silent: true });
+  }
+  S.busyPrev = busy;
+  syncBusyMark(prev);
+  updateSendButton();
+}
+
 async function fetchSessions(){
+  /* WS: список берём по сокету (session.list), без опроса и без кеша serve.py */
+  if (WS_API && WST.up && !WST.off){
+    try {
+      const rows = await wsSessionsList();
+      return { ok: true, data: { data: rows } };
+    } catch {}
+  }
   try {
     const r = await fetch("sessions", { cache: "no-store" });
     if (r.ok){
@@ -2175,9 +2273,11 @@ async function loadSessionList(){
     for (const r of rows) rememberSrc(r.id, r.source);
     for (const [id, ts] of localUserTs){
       const row = rows.find(r => r.id === id);
-      if (!row || (row.last_user_at || 0) >= ts) localUserTs.delete(id);
+      if (!row || (row.last_user_at || 0) >= ts || (row.last_active || 0) >= ts) localUserTs.delete(id);
     }
     S.listAt = Date.now();
+    wsListAt = Date.now();
+    if (WS_API && WST.up && !WST.off) applyBusyFromList(rows);
     /* содержимое не изменилось — не перерисовываем: точка и подсветка обновляются отдельно */
     const sig = rows.map(x => [x.id, x.message_count || 0, x.last_active || x.started_at || 0, x.title || ""].join(":")).join("|");
     if (sig !== S.listSig || !$("sessions").children.length){
@@ -2468,17 +2568,20 @@ async function boot(){
 
   if (WS_API) wsConnect();   /* сокет гейтвея — параллельно с первым рендером */
   restoreRuns();
-  syncLive();
+  /* список и «в работе»: в WS-режиме — по сокету (session.list + события sessions.changed),
+     опрос /live и /sessions остался только для REST-режима (?api=1) и как откат при мёртвом сокете */
+  if (!WS_API) startLegacyPolls();
   loadSessionList();
 
   /* вернулись из фона (блокировка экрана) — подхватываем прогоны, которых уже нет в памяти */
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible"){
       restoreRuns();
-      syncLive();
+      if (!WS_API || WST.off) syncLive();
       /* вернулись из фона: висящий поток переустанавливаем */
       kickRuns(true);
-      refreshListIfOpen();
+      if (WS_API && WST.up) loadSessionList();   /* сокет мог отстать за время сна */
+      else refreshListIfOpen();
     } else {
       /* уходя в фон, отпускаем SSE: iOS всё равно его усыпит, а так цикл сразу начнёт переподключение */
       for (const ctx of S.runs.values()){ if (ctx.abort){ try { ctx.abort.abort(); } catch {} } }

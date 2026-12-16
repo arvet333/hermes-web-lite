@@ -164,6 +164,13 @@ function makeGateway(srv) {
       if (m.method === "session.interrupt") return this._reply(m.id, { status: "interrupted" });
       if (m.method === "session.steer") return this._reply(m.id, { status: "queued", text: m.params.text,
         execution_generation: m.params.execution_generation });
+      if (m.method === "session.list") {
+        const stored = m.params && m.params.scope === "stored";
+        return this._reply(m.id, { scope: stored ? "stored" : "live", next_cursor: null,
+          sessions: srv.sessions.map(x => ({ id: x.id, session_id: x.id, title: x.title || "", source: x.source || "api_server",
+            started_at: x.started_at || 0, last_active_at: x.last_active || 0,
+            message_count: (srv.messages[x.id] || []).length, running: !!x.running })) });
+      }
       if (m.method === "prompt.receipt") return this._reply(m.id, Object.assign({ admission_id: m.params.admission_id }, G.receipt));
       this._reply(m.id, {});
     }
@@ -722,6 +729,55 @@ async function s16_archived_rows_load_with_include_compacted() {
   dom.window.close();
 }
 
+async function s17_list_via_ws() {
+  console.log("\n17. список сессий и «в работе» — по сокету: session.list + событие sessions.changed, без REST-опроса");
+  const srv = makeServer();
+  srv.addSession("a1", "Первый чат"); srv.addMsg("a1", { id: 1, role: "user", content: "раз", timestamp: 1000 });
+  srv.addSession("a2", "Второй чат"); srv.addMsg("a2", { id: 2, role: "user", content: "два", timestamp: 2000 });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, {
+    url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "a1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install,
+  });
+  const win = W(dom), doc = win.document;
+  await sleep(500);
+  check(win.eval("WST.up") === true, "сокет поднялся");
+  const before = gw.sent.filter(m => m.method === "session.list").length;
+  /* просим список заново уже при поднятом сокете */
+  await ev(dom, "loadSessionList()");
+  await sleep(400);
+  const after = gw.sent.filter(m => m.method === "session.list").length;
+  check(after > before, "при обновлении списка ушёл session.list по сокету, а не REST", after - before);
+  check(!srv.requests.some(r => r.path === "/api/sessions" && /limit=120/.test(r.search || "")),
+    "REST /api/sessions?limit=120 не вызывался");
+  check(doc.querySelectorAll("#sessions .srow").length === 2, "в списке 2 строки", doc.querySelectorAll("#sessions .srow").length);
+
+  /* sessions.changed -> список обновляется сам */
+  srv.addSession("a3", "Третий чат"); srv.addMsg("a3", { id: 3, role: "user", content: "три", timestamp: 3000 });
+  srv.sessions.find(x => x.id === "a1").running = true;
+  gw.emit({ type: "sessions.changed", payload: { profiles: ["default"],
+    changes: [{ profile: "default", seq: 1, session_ids: ["a3"] }] } });
+  await sleep(4800);   /* session.list троттлится: не чаще раза в 4 с (он стоит ~1.3 с на сервере) */
+  check(doc.querySelectorAll("#sessions .srow").length === 3, "по sessions.changed строка добавилась сама", doc.querySelectorAll("#sessions .srow").length);
+  check(win.eval("S.busy.has('a1')") === true, "running из session.list попал в S.busy (точка «в работе»)", win.eval("[...S.busy]"));
+  check(!!doc.querySelector("#sessions .dot.run") || win.eval("S.runs.has('a1')"),
+    "в списке есть жёлтая точка «в работе»");
+  srv.sessions.find(x => x.id === "a1").running = false;
+  gw.emit({ type: "sessions.changed", payload: {} });
+  await sleep(4800);
+  check(win.eval("S.busy.has('a1')") === false, "running снят — точка ушла");
+
+  /* новый чат появляется в списке сразу, а не через 3-5 с */
+  await ev(dom, "newSession()");
+  const sid = win.eval("S.sessionId");
+  check(String(sid).startsWith("local-"), "новый chat создан", sid);
+  const hasRow = [...doc.querySelectorAll("#sessions .srow")].some(e => (e.textContent || "").includes("Новый чат"));
+  check(hasRow && doc.querySelectorAll("#sessions .srow").length === 4,
+    "строка нового чата в списке сразу, без ожидания session.list", doc.querySelectorAll("#sessions .srow").length);
+  dom.window.close();
+}
+
 (async () => {
   await s1_boot_and_chips();
   await s2_run_and_steer();
@@ -739,6 +795,7 @@ async function s16_archived_rows_load_with_include_compacted() {
   await s14_autoload_older_on_scroll_top();
   await s15_chatty_session_trims_to_60_bubbles();
   await s16_archived_rows_load_with_include_compacted();
+  await s17_list_via_ws();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

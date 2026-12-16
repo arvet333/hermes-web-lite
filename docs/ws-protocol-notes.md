@@ -131,3 +131,24 @@
   только ACTIVE-строки (после автосжатия 276), архив сжатого — отдельный вид. Без параметра
   «листаю вверх — дальше пусто» (одна пачка и стоп). С ним — display-вид: живые + архивные
   (у этой сессии 989 строк → 87 пузырей; догрузка прошла 100 → 580 → 760 → 989).
+
+## Список сессий по сокету (ver 61, 16.12)
+
+- `session.list {scope:"stored", limit:60, picker:false}` — все сессии из базы (как
+  `/api/sessions?limit=120`), поля: id, title, source, started_at, message_count, model,
+  running, last_active_at. Порядок — LAST_ACTIVE (last_user_at в WS-ответе нет; клиент
+  сортирует по last_active + локальный localUserTs для своих отправок).
+- `session.list {limit:200}` (scope=live) — кто реально «в работе»: `running` только live-скоуп
+  честный (в stored-строке running бывает false у идущего прогона!). `S.busy` теперь из этого.
+- Замеры (968 МБ, наши 2000+ сессий): stored limit 200 ≈ 4.0–4.3 с, limit 120 ≈ 2.2 с,
+  limit 60 ≈ 1.3–1.4 с (picker:true/даже без preview почти то же). Поэтому limit=60 и
+  троттл `sessions.changed` → перезапрос не чаще раза в 4 с (floor события на гейтвее 2 с).
+- `sessions.changed` (payload: profiles/changes[{profile,seq,session_ids,deleted_ids}]) больше
+  не игнорируется: 350 мс дебаунс + троттл 4 с → loadSessionList().
+- Опрос `GET /live` (1.5 с) и `/sessions` (4 с) в WS-режиме выключен совсем; остался для
+  `?api=1` и как откат, если сокет умер (WST.off → startLegacyPolls()).
+- `newSession()` сразу вставляет строку «Новый чат» в lastRows и перерисовывает список —
+  раньше строка появлялась через 3–5 с (ждали опрос + кеш serve.py).
+- Из «чужого» хода: `sessions.changed` → список обновлён → у открытой сессии running
+  сменился true→false (и это не наш прогон) → silent-перечитка чата (замена busy→idle
+  из старого syncLive).
