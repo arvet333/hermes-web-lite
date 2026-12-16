@@ -77,6 +77,10 @@ header{display:flex;align-items:center;gap:4px;
 @media (max-width:560px){ .msg.agent{max-width:100%} }
 
 #log.bulk .msg{animation:none}
+/* пузыри, нарисованные renderHistory (вся история при загрузке/переключении), НЕ
+   анимируются pop-ом: раньше bulk снимался в rAF и CSS-анимация запускалась у всех
+   сразу — выглядело как «лента моргает/перерисовывается» при каждом переходе */
+.msg.nopop{animation:none}
 @keyframes pop{from{opacity:0;transform:translateY(8px) scale(.98)}to{opacity:1;transform:none}}
 
 .msg>*:first-child{margin-top:0} .msg>*:last-child{margin-bottom:0}
@@ -325,7 +329,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 94";
+const BUILD = "ver: 96";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -1144,6 +1148,16 @@ log.addEventListener("scroll", () => {
   }
 }, { passive: true });
 for (const ev of ["touchstart", "pointerdown"]) log.addEventListener(ev, grabStart, { passive: true });
+/* Mac: колесо/трекпад не даёт pointerdown — без этого автоскролл на каждой дельте
+   возвращал к низу, и пролистнуть вверх во время ответа было нельзя (дёргалось).
+   Пока идёт прокрутка колесом — follow() молчит, как и при пальце на экране. */
+let wheelT = 0;
+log.addEventListener("wheel", (e) => {
+  touching = true;
+  clearTimeout(wheelT);
+  wheelT = setTimeout(() => { touching = false; S.stick = nearBottom(); }, 240);
+  if (e && e.deltaY < 0) S.stick = false;
+}, { passive: true });
 for (const ev of ["touchend", "touchcancel", "pointerup", "pointercancel"]) log.addEventListener(ev, grabEnd, { passive: true });
 /* картинки дорисовывают высоту уже после замера — иначе лента остаётся выше конца */
 log.addEventListener("load", (e) => { if (e.target && e.target.tagName === "IMG") follow(); }, true);
@@ -1496,7 +1510,7 @@ function rememberHist(sid, msgs, more){
     histCache.delete(sid);
     histCache.set(sid, { msgs: msgs.slice(), more: !!more });
   } catch {}
-  while (histCache.size > 4){
+  while (histCache.size > 10){
     const k = histCache.keys().next().value;
     if (k === sid) break;
     histCache.delete(k);
@@ -1605,6 +1619,7 @@ function renderHistory(msgs, animate, more){
   flushPending();   /* ход в процессе/прерван: записанные шаги видны отдельным пузырём с чипами */
   renderTarget = null;
   const anchor = renderAnchor; renderAnchor = 0;
+  for (const el of frag.querySelectorAll(".msg")) el.classList.add("nopop");
   log.replaceChildren(frag);   /* единственная подмена: лента не бывает пустой или недорисованной */
   logOwner = S.sessionId;
   const settle = () => {
@@ -1649,7 +1664,13 @@ const RUN_TERMINAL_EVENTS = new Set(["run.completed", "run.failed", "run.cancell
 function paintText(el, text, final){
   if (!el) return;
   if (final){ el.classList.remove("streaming"); el.innerHTML = md(text || ""); }
-  else { el.classList.add("streaming"); el.textContent = text || ""; }
+  else {
+    el.classList.add("streaming");
+    /* как markdown на финише: ведущие/хвостовые пустые строки не показываем — иначе
+       отступ между чипами и текстом в стриме больше, чем после рендера, и лента
+       подпрыгивает вверх в момент финала */
+    el.textContent = String(text || "").replace(/^\s+/, "").replace(/\s+$/, "");
+  }
 }
 
 /* Элементы берём из ctx на каждом шаге: историю могли перерисовать посреди прогона,
@@ -2702,7 +2723,9 @@ async function newSession(projectId){
     if (!r.ok){ toast("Не удалось создать сессию: HTTP " + r.status); return; }
     const data = await r.json();
     const s = data.session || data;
+    if (S.sessionId && S.sessionId !== s.id) saveDraft(S.sessionId);
     S.sessionId = s.id; localStorage.setItem(LS.sess, S.sessionId);
+    restoreDraft(S.sessionId);       /* новый чат: пустое поле; старый черновик остался за старой */
     /* свой проект нового чата знаем сразу — не ждём /projects */
     if (p && projData) projData.membership[String(S.sessionId)] = p.id;
     markCurrent();
@@ -2804,6 +2827,9 @@ async function loadSessionNow(id, opts){
      полной перерисовки, если история не изменилась */
   const silent = !!(opts && opts.silent);
   if (S.sessionId && S.sessionId !== id) cancelRename();
+  /* черновик: уходя из сессии — сохранить за ней, придя в другую — вернуть её черновик */
+  const draftFrom = S.sessionId;
+  if (draftFrom && draftFrom !== id) saveDraft(draftFrom);
   /* уходя из сессии, отцепляем её пузыри: прогон продолжается в фоне */
   const prev = S.runs.get(S.sessionId);
   if (prev && S.sessionId !== id){
@@ -2814,6 +2840,7 @@ async function loadSessionNow(id, opts){
   const same = S.runs.get(id);
   if (same && !same.done){ same.detached = true; }
   S.sessionId = id; localStorage.setItem(LS.sess, id);
+  if (draftFrom !== id) restoreDraft(id);
   /* поток сессии — и для «чужого» хода: подписываемся на открытый чат (идемпотентно;
      старые api_* гейтвей не резюмит — тихо игнорируем, у них остаётся список/откат) */
   let resumeP = null;
@@ -2903,7 +2930,11 @@ async function loadSessionNow(id, opts){
         }
         if (cut > 0){ page = page.slice(cut); more = true; }
       }
-      histMsgs = (!silent || histSid !== id) ? page : mergeMsgs(histMsgs, page);
+      /* на переключении в уже открывавшийся чат histMsgs уже из кэша (histSid===id):
+         сливаем со свежей страницей, а не заменяем — иначе догруженные старые страницы
+         терялись, подпись менялась и лента перерисовывалась второй раз (мигание) */
+      const keepOld = histSid === id && Array.isArray(histMsgs) && histMsgs.length;
+      histMsgs = keepOld ? mergeMsgs(histMsgs, page) : page;
       histSid = id;
       histMore = more && page.length > 0;
       /* (A/B) ход уже идёт (resume: running+pending) — заводим живой пузырь ДО отрисовки
@@ -2923,7 +2954,9 @@ async function loadSessionNow(id, opts){
       /* история та же И лента уже показывает эту сессию — только тогда не трогаем */
       if (known !== sig || logOwner !== id){
         histSig[id] = sig;
-        renderHistory(histMsgs, !silent && !booting, histMore);
+        /* без анимации ленты на переключении/догрузке: animate у renderHistory = фейд
+           всей ленты, который и выглядел как «моргает/перерисовалось» */
+        renderHistory(histMsgs, false, histMore);
       }
     }
   } catch (e){
@@ -3564,7 +3597,58 @@ async function attachFile(file){
   try { pending = await scaleImage(file); showAttach(); }
   catch { toast("Не удалось прочитать картинку"); }
 }
-function clearInput(){ input.innerHTML = ""; autoGrow(); }
+/* Черновики по сессиям: набрал в A, переключился в B — текст остаётся за A и
+   возвращается при возврате; в B поле пустое (или его черновик). Храним в памяти и
+   localStorage (переживает перезагрузку), чистим при отправке. */
+const DRAFTS_LS = "hl_drafts";
+const drafts = (() => {
+  try {
+    const o = JSON.parse(localStorage.getItem(DRAFTS_LS) || "{}");
+    const m = new Map();
+    if (o && typeof o === "object") for (const [k, v] of Object.entries(o))
+      if (k && typeof v === "string" && v.trim()) m.set(k, v);
+    return m;
+  } catch { return new Map(); }
+})();
+function persistDrafts(){
+  try {
+    const o = {};
+    for (const [k, v] of drafts) if (k && v && v.trim()) o[k] = v;
+    localStorage.setItem(DRAFTS_LS, JSON.stringify(o));
+  } catch {}
+}
+function saveDraft(sid){
+  if (!sid) return;
+  const t = String(input.innerText || "").replace(/\u00a0/g, " ");
+  const prev = drafts.get(sid) || "";
+  if (t.trim()){
+    if (t !== prev){ drafts.set(sid, t); persistDrafts(); }
+  } else if (prev){ drafts.delete(sid); persistDrafts(); }
+}
+let draftSaveT = 0;
+function draftSoon(){
+  clearTimeout(draftSaveT);
+  draftSaveT = setTimeout(() => saveDraft(S.sessionId), 300);
+}
+function restoreDraft(sid){
+  const t = (sid && drafts.get(sid)) || "";
+  if (getText() === t.trim()) return;
+  input.innerHTML = "";
+  if (t){
+    const lines = t.replace(/\r\n?/g, "\n").split("\n");
+    lines.forEach((ln, i) => {
+      if (i) input.appendChild(document.createElement("br"));
+      if (ln) input.appendChild(document.createTextNode(ln));
+    });
+  }
+  autoGrow(); updateSendButton();
+}
+function clearInput(){
+  input.innerHTML = "";
+  autoGrow();
+  clearTimeout(draftSaveT);
+  if (S.sessionId && drafts.has(S.sessionId)){ drafts.delete(S.sessionId); persistDrafts(); }
+}
 function autoGrow(){ input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 132) + "px"; }
 input.addEventListener("input", () => {
   /* contenteditable после стирания оставляет <br>, и :empty перестаёт работать:
@@ -3572,6 +3656,7 @@ input.addEventListener("input", () => {
   if (input.textContent === "" && input.innerHTML) input.innerHTML = "";
   autoGrow();
   updateSendButton();
+  draftSoon();   /* черновик за текущей сессией */
 });
 input.addEventListener("focus", () => {
   /* клавиатура отнимает высоту — если читаю конец, остаюсь на нём, иначе не трогаю */
@@ -3814,8 +3899,10 @@ async function boot(){
       toast("Список сессий не ответил — открыл последнюю из кеша", 2600);
     }
   }
-  if (target) await loadSession(target);
-  else await newSession();
+  if (target){
+    restoreDraft(target);   /* черновик с прошлого визита (localStorage), если был */
+    await loadSession(target);
+  } else await newSession();
   booting = false;
 
   if (WS_API) wsConnect();   /* сокет гейтвея — параллельно с первым рендером */

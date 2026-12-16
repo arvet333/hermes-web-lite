@@ -1362,6 +1362,70 @@ async function s31_sort_by_last_user_message() {
   dom.window.close();
 }
 
+async function s32_drafts_per_session_and_switch_no_rerender() {
+  console.log("\n32. черновик закреплён за сессией; возврат в чат — один рендер из кэша, без анимации/второй перерисовки");
+  const srv = makeServer();
+  srv.addSession("qa", "Чат A");
+  srv.addMsg("qa", { id: 1, role: "user", content: "вопрос A", timestamp: 1000 });
+  srv.addMsg("qa", { id: 2, role: "assistant", content: "ответ A", timestamp: 1001 });
+  srv.addSession("qb", "Чат B");
+  srv.addMsg("qb", { id: 3, role: "user", content: "вопрос B", timestamp: 1500 });
+  srv.addMsg("qb", { id: 4, role: "assistant", content: "ответ B", timestamp: 1501 });
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "qa", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  const inp = doc.getElementById("input");
+  inp.textContent = "черновик для A";
+  inp.dispatchEvent(new win.Event("input", { bubbles: true }));
+  await sleep(450);   /* дебаунс сохранения черновика */
+  await win.eval("loadSession('qb')");
+  await sleep(400);
+  check(!doc.getElementById("log").textContent.includes("ответ A") && doc.getElementById("log").textContent.includes("ответ B"), "переключились в B");
+  check((inp.innerText || inp.textContent || "").trim() === "", "в B поле пустое (черновик A не уехал)", (inp.innerText || "").slice(0, 20));
+  /* возврат в A: считаем вызовы renderHistory и флаг анимации */
+  win.eval("window.__rh=[]; window.__origRH = renderHistory; renderHistory = function(m,a,mo){ window.__rh.push(!!a); return window.__origRH(m,a,mo); };");
+  await win.eval("loadSession('qa')");
+  await sleep(500);
+  check((inp.innerText || inp.textContent || "").trim() === "черновик для A", "вернулись в A — черновик вернулся", (inp.innerText || "").slice(0, 30));
+  check(!!doc.getElementById("log").textContent.includes("ответ A"), "лента A на месте");
+  const rh = win.eval("JSON.stringify(window.__rh)");
+  check(rh === "[false]", "возврат в A: ровно один рендер (из кэша) и без анимации (не моргает)", rh);
+  check(win.eval("[...document.querySelectorAll('#log .msg')].every(e => e.classList.contains('nopop'))") === true,
+    "все пузыри истории без pop-анимации (nopop) — при снятии bulk ничего не всплывает/не моргает");
+  dom.window.close();
+}
+
+async function s33_streaming_trim_and_wheel_unstick() {
+  console.log("\n33. стрим текста без лишних пустых строк (отступ как после финала); wheel снимает прилипание");
+  const srv = makeServer();
+  srv.addSession("w1", "Чат W");
+  srv.addMsg("w1", { id: 1, role: "user", content: "го", timestamp: 1000 });
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "w1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(500);
+  const res = win.eval(`(() => {
+    const el = document.createElement("div"); document.body.appendChild(el);
+    paintText(el, "\\n\\n  привет\\nмир\\n\\n", false);
+    const streamed = el.textContent;
+    paintText(el, "\\n\\n  привет\\nмир\\n\\n", true);
+    const finalHtml = el.innerHTML;
+    el.remove();
+    /* wheel вверх во время стрима: прилипание снимается, автопрокрутка молчит */
+    S.stick = true;
+    const w = new WheelEvent("wheel", { deltaY: -120, bubbles: true });
+    log.dispatchEvent(w);
+    const stickAfterWheel = S.stick;
+    const touchingAfterWheel = touching;
+    return JSON.stringify({ streamed, finalHasPrivet: finalHtml.includes("привет"), stickAfterWheel, touchingAfterWheel });
+  })()`);
+  const o = JSON.parse(res);
+  check(o.streamed === "привет\nмир", "в стриме ведущие/хвостовые пустые строки срезаны (отступ как у markdown)", o.streamed);
+  check(o.finalHasPrivet === true, "финальный markdown рисуется");
+  check(o.stickAfterWheel === false, "wheel вверх снимает прилипание к низу (Mac-скролл не прибивает)", o.stickAfterWheel);
+  check(o.touchingAfterWheel === true, "пока крутится колесо, follow() молчит", o.touchingAfterWheel);
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -1572,6 +1636,8 @@ async function s30_rename_and_footer_version() {
   await s29_final_persisted_while_live_no_duplicate();
   await s30_rename_and_footer_version();
   await s31_sort_by_last_user_message();
+  await s32_drafts_per_session_and_switch_no_rerender();
+  await s33_streaming_trim_and_wheel_unstick();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
