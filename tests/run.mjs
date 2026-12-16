@@ -179,6 +179,10 @@ function makeGateway(srv) {
       if (m.method === "session.interrupt") return this._reply(m.id, { status: "interrupted" });
       if (m.method === "session.steer") return this._reply(m.id, { status: "queued", text: m.params.text,
         execution_generation: m.params.execution_generation });
+      if (m.method === "session.active_list") {
+        return this._reply(m.id, { sessions: srv.sessions.map(x => ({ id: x.id, session_key: x.id,
+          status: x.running ? "working" : "idle" })) });
+      }
       if (m.method === "session.list") {
         /* как настоящий гейтвей: stored-фид НЕ отдаёт сессии, которые сейчас «смотрят» (они в live) */
         const stored = m.params && m.params.scope === "stored";
@@ -750,14 +754,13 @@ async function s16_archived_rows_load_with_include_compacted() {
 }
 
 async function s17_list_via_ws() {
-  console.log("\n17. список сессий и «в работе» — по сокету: session.list + событие sessions.changed, без REST-опроса");
+  console.log("\n17. список: REST /api/sessions, точечный патч по sessions.changed, «в работе» из active_list, зелёная точка");
   const srv = makeServer();
-  /* a1 старше по началу, но последняя активность у него свежее (как у открытого чата):
-     сортировка обязана идти по last_active_at, а не по started_at */
-  srv.addSession("a1", "Первый чат", { started_at: 1000, last_active: 9000 });
-  srv.addMsg("a1", { id: 1, role: "user", content: "раз", timestamp: 1000 });
-  srv.addSession("a2", "Второй чат", { started_at: 5000, last_active: 4000 });
-  srv.addMsg("a2", { id: 2, role: "user", content: "два", timestamp: 2000 });
+  /* a1 старше по началу, но последняя активность свежее — сортировка по last_active, не по started_at */
+  srv.addSession("a1", "Первый чат", { started_at: 1000, last_active: 9000, source: "telegram" });
+  srv.addMsg("a1", { id: 1, role: "user", content: "раз", timestamp: 8000 });
+  srv.addSession("a2", "Второй чат", { started_at: 5000, last_active: 4000, source: "telegram" });
+  srv.addMsg("a2", { id: 2, role: "user", content: "два", timestamp: 3900 });
   const gw = makeGateway(srv);
   const dom = await boot(srv, {
     url: "http://127.0.0.1:8080/",
@@ -765,57 +768,66 @@ async function s17_list_via_ws() {
     beforeParse: gw.install,
   });
   const win = W(dom), doc = win.document;
-  await sleep(500);
+  await sleep(800);
   check(win.eval("WST.up") === true, "сокет поднялся");
-  const before = gw.sent.filter(m => m.method === "session.list").length;
-  /* просим список заново уже при поднятом сокете */
-  await ev(dom, "loadSessionList()");
-  await sleep(400);
-  const after = gw.sent.filter(m => m.method === "session.list").length;
-  check(after > before, "при обновлении списка ушёл session.list по сокету, а не REST", after - before);
-  check(!srv.requests.some(r => r.path === "/api/sessions" && /limit=120/.test(r.search || "")),
-    "REST /api/sessions?limit=120 не вызывался");
+  const fullList = () => srv.requests.filter(r => r.method === "GET" && r.path === "/api/sessions" && (r.search || "").includes("limit=200")).length;
+  check(fullList() >= 1, "список запрошен REST /api/sessions?limit=200 (как у официального)", fullList());
+  check(!gw.sent.some(m => m.method === "session.list"), "WS session.list для списка не используется");
   check(doc.querySelectorAll("#sessions .srow").length === 2, "в списке 2 строки", doc.querySelectorAll("#sessions .srow").length);
-  check(gw.sent.filter(m => m.method === "session.list" && m.params && m.params.picker === true).length >= 2,
-    "session.list запрошен с picker:true (иначе нет last_active_at — список сортируется неверно)");
   const row1 = doc.querySelector("#sessions .srow");
   check(!!row1 && (row1.textContent || "").includes("Первый чат"),
-    "первой стоит свежая по last_active_at строка (а не по started_at)", row1 && row1.textContent.slice(0, 40));
+    "первой — свежая по last_active (а не по started_at)", row1 && row1.textContent.slice(0, 40));
 
-  /* сессия, которую сейчас смотрит другой клиент, есть только в live-фиде (stored её не отдаёт):
-     список обязан её показывать (иначе она «мигает» и пропадает) */
-  srv.liveOnly = new Set(["a4"]);
-  srv.addSession("a4", "Открыт в другом клиенте", { started_at: 4000, last_active: 9500, source: "local" });
-  srv.addMsg("a4", { id: 4, role: "user", content: "тут", timestamp: 3000 });
-  await ev(dom, "loadSessionList()");
-  await sleep(350);
-  const hasA4 = [...doc.querySelectorAll("#sessions .srow")].some(e => (e.textContent || "").includes("Открыт в другом клиенте"));
-  check(hasA4, "сессия из live-фида (открыта в другом клиенте) не пропадает", [...doc.querySelectorAll("#sessions .srow")].map(e => (e.textContent || "").slice(0, 20)));
-  check([...doc.querySelectorAll("#sessions .srow")][0].textContent.includes("Открыт в другом клиенте"),
-    "и стоит по last_active_at сверху");
-
-  /* sessions.changed -> список обновляется сам */
-  srv.addSession("a3", "Третий чат"); srv.addMsg("a3", { id: 3, role: "user", content: "три", timestamp: 3000 });
+  /* sessions.changed: патчим ТОЛЬКО изменившиеся сессии, полный список не перезапрашиваем */
+  const before = fullList();
+  srv.addSession("a3", "Третий чат", { source: "telegram", started_at: 6000, last_active: 9999 });
+  srv.addMsg("a3", { id: 3, role: "user", content: "три", timestamp: 9990 });
   srv.sessions.find(x => x.id === "a1").running = true;
   gw.emit({ type: "sessions.changed", payload: { profiles: ["default"],
-    changes: [{ profile: "default", seq: 1, session_ids: ["a3"] }] } });
-  await sleep(4800);   /* session.list троттлится: не чаще раза в 4 с (он стоит ~1.3 с на сервере) */
-  check(doc.querySelectorAll("#sessions .srow").length === 4, "по sessions.changed строка добавилась сама", doc.querySelectorAll("#sessions .srow").length);
-  check(win.eval("S.busy.has('a1')") === true, "running из session.list попал в S.busy (точка «в работе»)", win.eval("[...S.busy]"));
-  check(!!doc.querySelector("#sessions .dot.run") || win.eval("S.runs.has('a1')"),
-    "в списке есть жёлтая точка «в работе»");
-  srv.sessions.find(x => x.id === "a1").running = false;
-  gw.emit({ type: "sessions.changed", payload: {} });
-  await sleep(4800);
-  check(win.eval("S.busy.has('a1')") === false, "running снят — точка ушла");
+    changes: [{ profile: "default", seq: 1, session_ids: ["a3", "a1"] }] } });
+  await sleep(1000);
+  check(srv.requests.some(r => r.method === "GET" && r.path === "/api/sessions/a3"), "изменившаяся сессия дозапрошена точечно (/api/sessions/a3)");
+  check(fullList() === before, "полный список по событию не перезапрашивался (только дельта)", [before, fullList()]);
+  check(doc.querySelectorAll("#sessions .srow").length === 3, "новая сессия появилась по событию", doc.querySelectorAll("#sessions .srow").length);
+  check([...doc.querySelectorAll("#sessions .srow")][0].textContent.includes("Третий чат"), "и встала наверх (свежий last_active)");
+  check(gw.sent.some(m => m.method === "session.active_list"), "статусы «в работе» — из session.active_list");
+  check(win.eval("S.busy.has('a1')") === true, "a1 в работе → S.busy", win.eval("[...S.busy]"));
+  const a1dot = doc.querySelector('#sessions .srow[data-sid="a1"] .dot');
+  check(!!a1dot && a1dot.className === "dot run", "жёлтая точка у a1", a1dot && a1dot.className);
 
-  /* новый чат появляется в списке сразу, а не через 3-5 с */
+  /* a1 закончил, но он открыт на экране → «увидено», зелёной точки нет */
+  srv.sessions.find(x => x.id === "a1").running = false;
+  gw.emit({ type: "sessions.changed", payload: { changes: [{ profile: "default", seq: 2, session_ids: ["a1"] }] } });
+  await sleep(1000);
+  check(win.eval("S.busy.has('a1')") === false, "running снят — S.busy пуст по a1");
+  check(win.eval("dotClass('a1')") === "dot", "открытый чат просмотрен — зелёной точки нет", win.eval("dotClass('a1')"));
+
+  /* a2 (не открыт): закончил ход → зелёная точка «готово, не прочитано» — всегда, не «через раз» */
+  srv.sessions.find(x => x.id === "a2").running = true;
+  gw.emit({ type: "sessions.changed", payload: { changes: [{ profile: "default", seq: 3, session_ids: ["a2"] }] } });
+  await sleep(1000);
+  check(win.eval("S.busy.has('a2')") === true, "a2 в работе");
+  srv.sessions.find(x => x.id === "a2").running = false;
+  gw.emit({ type: "sessions.changed", payload: { changes: [{ profile: "default", seq: 4, session_ids: ["a2"] }] } });
+  await sleep(1000);
+  check(win.eval("dotClass('a2')") === "dot done", "a2 закончил в фоне → зелёная точка done", win.eval("dotClass('a2')"));
+  const a2dot = doc.querySelector('#sessions .srow[data-sid="a2"] .dot');
+  check(!!a2dot && a2dot.className === "dot done", "и в DOM точка a2 зелёная", a2dot && a2dot.className);
+
+  /* удалённая сессия уходит из списка по deleted_ids */
+  srv.sessions = srv.sessions.filter(x => x.id !== "a3");
+  gw.emit({ type: "sessions.changed", payload: { changes: [{ profile: "default", seq: 5, deleted_ids: ["a3"] }] } });
+  await sleep(700);
+  check(![...doc.querySelectorAll("#sessions .srow")].some(e => (e.textContent || "").includes("Третий чат")),
+    "удалённая сессия пропала из списка");
+
+  /* новый чат появляется в списке сразу */
   await ev(dom, "newSession()");
   const sid = win.eval("S.sessionId");
   check(String(sid).startsWith("local-"), "новый chat создан", sid);
   const hasRow = [...doc.querySelectorAll("#sessions .srow")].some(e => (e.textContent || "").includes("Новый чат"));
-  check(hasRow && doc.querySelectorAll("#sessions .srow").length === 5,
-    "строка нового чата в списке сразу, без ожидания session.list", doc.querySelectorAll("#sessions .srow").length);
+  check(hasRow && doc.querySelectorAll("#sessions .srow").length === 3,
+    "строка нового чата в списке сразу", doc.querySelectorAll("#sessions .srow").length);
   dom.window.close();
 }
 

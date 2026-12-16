@@ -261,3 +261,37 @@
   `session.steer`, ctx жив → стоп на месте (тест 21).
 - Тест 21 (всё вместе): фильтр internal_notification, метка steer, steer в чужом ходе с
   execution_generation и живым ctx/«стоп», сервисный WS-ход не рисуется. Итог 123 ok, 0 fail.
+
+## Список сессий по-официальному (ver 71, 16.12) — REST-строки + дельта + active_list
+
+Разбор официального клиента (apps/desktop, в браузере тот же фронт; `web/` — дашборд):
+- строки списка — REST (`/api/profiles/sessions/sidebar` на 9120; внутри тот же листинг с
+  `min_messages=1`, `exclude_sources`; в gateway api_server 8642 — `/api/sessions`);
+- обновления — `sessions.changed` → точечный патч изменившихся id (`getSession` = GET /api/sessions/{id}),
+  удаление `deleted_ids`; полная перечитка не чаще 10 с (`SESSIONS_LIST_TICK_GAP_MS = 10_000`);
+- «в работе» — WS `session.active_list` (статусы working/waiting/starting/idle из памяти;
+  BACKSTOP 30 с при событиях, POLL 1.5 с без событий), на каждое событие;
+- зелёная точка «готово» — на любом busy→idle (сохранённый маркер + «водяной знак» seen);
+
+Наш клиент (ver 71):
+- `fetchSessions` в WS-режиме: REST `GET /api/sessions?limit=200` (~0.6–0.9 с; 200 строк → после
+  фильтров ровно 60 видимых: у WS session.list не было min_messages → 37 из 60). Кеш fullRows
+  (10 с), `buildListViewRows` (фильтры: HIDDEN_SOURCES, !archived, !hidden, message_count>0,
+  sort rowSortCmp, slice 60), `drawListView` (all/projects/project/edit).
+- `wsOnSessionsChanged(payload)`: разбирает changes[].session_ids/deleted_ids; пустой payload
+  или full_refresh/tree_changed → полная перечитка (wsFullSoon, ≥ WS_FULL_GAP_MS=10 с);
+  иначе wsDeltaSoon → `wsApplyDelta`: GET /api/sessions/{id} + /messages?limit=1 (в одиночном
+  GET нет last_active — берём timestamp последнего сообщения; нет → старый last_active) → патч
+  строки в fullRows; 404/403/410/archived/hidden → удалить. Нет fullRows → полная перечитка.
+- `wsActiveSync`: rpc `session.active_list` {current_session_id} → applyBusySet (busy = status ≠ idle;
+  свой только что законченный (finishedAt < BUSY_SUPPRESS_MS) не считается). Бэкап 30 с при visible.
+- `applyBusySet`: busy→idle для ЛЮБОЙ сессии (кроме своих ctx) → если этот чат на экране
+  (chatOnScreen: visible && drawer не open) markSeen, иначе markDone → зелёная точка «готово»
+  (раньше метка ставилась только для прогонов со своим ctx → «через раз»). markDone/markSeen
+  зовут refreshDots() сразу. `finishMark(sid, watched)` — финал своего/чужого ctx: снять busy
+  из S.busy/busyPrev + метка (иначе точка оставалась жёлтой, пока active_list не догонит).
+- В live-проверке: fullRows=200 → lastRows=60 → 60 строк в DOM; на sessions.changed уходят
+  только GET /api/sessions/{id} + /messages?limit=1 (не полный список); busy=[наша сессия], dot run.
+- Тест 17 переписан: REST limit=200, нет rpc session.list, дельта по session_ids, deleted_ids,
+  active_list → S.busy → жёлтая точка, busy→idle: открытый чат → нет точки, фоновый a2 → dot done;
+  новый чат сразу в списке. Итог 129 ok, 0 fail.

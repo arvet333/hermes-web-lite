@@ -306,7 +306,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 70";
+const BUILD = "ver: 71";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -374,13 +374,150 @@ function wsConnect(){
   ws.onclose = () => { if (gen !== WST.gen) return; wsDown(); };
   ws.onerror = () => { try { ws.close(); } catch {} };
 }
-let wsListSyncT = 0, wsEverUp = false, wsListAt = 0;
-function wsListSyncSoon(){
-  /* sessions.changed летит не чаще раза в 2 с (floor гейтвея), а session.list стоит ~1.3 с:
-     не чаще одного запроса в 4 с — хвост событий догоняет последний запланированный вызов */
-  if (wsListSyncT) return;
-  const wait = Math.max(350, 4000 - (Date.now() - wsListAt));
-  wsListSyncT = setTimeout(() => { wsListSyncT = 0; loadSessionList(); }, wait);
+let wsEverUp = false;
+/* ---- список сессий ----------
+   Механика как у официального клиента (apps/desktop):
+   • строки — REST GET /api/sessions?limit=200 (у него тот же листинг через sidebar-эндпоинт);
+     WS session.list для списка не годится: 60 строк ≈1.3 с (200 ≈4 с), нет серверного
+     min_messages (пустые «новые чаты» и cron съедали лимит — оставалось 37 из 60) и он делит
+     сессии на stored/live по «кто смотрит» (строки мигали). limit=200 ≈0.6–0.9 с: после
+     фильтров остаётся стабильно 60 видимых;
+   • обновления — по sessions.changed ТОЧЕЧНО: изменившиеся id из payload.changes дозапрашиваются
+     по одной (GET /api/sessions/{id} + последнее сообщение для last_active), удалённые выкидываются;
+     полная перечитка — не чаще WS_FULL_GAP_MS (у официала SESSIONS_LIST_TICK_GAP_MS = 10 000);
+   • «в работе» — WS session.active_list (статусы из памяти гейтвея, ~30 мс; official так же):
+     на каждое sessions.changed + бэкап раз в 30 с; это также источник зелёной точки «готово». */
+const WS_FULL_GAP_MS = 10000;
+let fullRows = null;          /* все строки REST-листинга (до 200) — из них строится видимый lastRows */
+let wsFullAt = 0, wsFullT = 0, wsDeltaT = 0, wsDeltaBusy = false;
+let wsActT = 0, wsActiveBusy = false;
+const wsDeltaIds = new Set(), wsDeltaDel = new Set();
+function wsFullSoon(){
+  if (wsFullT) return;
+  const wait = Math.max(250, WS_FULL_GAP_MS - (Date.now() - wsFullAt) + 200);
+  wsFullT = setTimeout(() => { wsFullT = 0; loadSessionList(); }, wait);
+}
+function wsDeltaSoon(){
+  if (wsDeltaT) return;
+  wsDeltaT = setTimeout(() => { wsDeltaT = 0; wsApplyDelta(); }, 250);
+}
+function wsOnSessionsChanged(payload){
+  let full = false, n = 0;
+  const changes = payload && Array.isArray(payload.changes) ? payload.changes : null;
+  if (!changes || payload.full_refresh) full = true;   /* пустой payload = старый гейтвей: полный refresh */
+  else for (const c of changes){
+    if (!c) continue;
+    if (c.full_refresh || c.tree_changed) full = true;
+    for (const id of c.session_ids || []){ if (id){ wsDeltaIds.add(String(id)); n++; } }
+    for (const id of c.deleted_ids || []){ if (id){ wsDeltaDel.add(String(id)); n++; } }
+  }
+  wsActiveSoon();                       /* статусы «в работе» — дешёвый active_list */
+  if (full || n === 0 || wsDeltaIds.size + wsDeltaDel.size > 12){ wsFullSoon(); return; }
+  wsDeltaSoon();
+}
+async function wsPatchOne(id, oldActive){
+  /* точечный патч одной сессии (как applySessionsChangeDelta у официала: getSession by id).
+     Мета — GET /api/sessions/{id} (~0.01–0.1 с); last_active в одиночном GET нет (поле только
+     у строк листинга) — берём время последнего сообщения (limit=1&order=latest). */
+  let meta;
+  try {
+    const r = await api(`/api/sessions/${encodeURIComponent(id)}`, { headers: authHeaders() });
+    if (r.status === 404 || r.status === 403 || r.status === 410) return { gone: true };
+    if (!r.ok) return null;
+    const d = await r.json();
+    meta = d.session || d;
+  } catch { return null; }
+  if (!meta || !(meta.id || meta.session_id)) return null;
+  if (meta.archived || meta.hidden) return { gone: true };
+  let ts = 0;
+  try {
+    const rm = await api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=1&order=latest&include_compacted=1`, { headers: authHeaders() });
+    if (rm.ok){
+      const dm = await rm.json();
+      for (const m of dm.data || []) if (typeof m.timestamp === "number" && m.timestamp > ts) ts = m.timestamp;
+    }
+  } catch {}
+  const row = wsRow(Object.assign({}, meta, { last_active: (ts || oldActive || undefined) }));
+  return { row };
+}
+async function wsApplyDelta(){
+  if (!WS_API || !WST.up || WST.off){ wsDeltaIds.clear(); wsDeltaDel.clear(); return; }
+  if (wsDeltaBusy){ wsDeltaSoon(); return; }
+  const ids = [...wsDeltaIds]; wsDeltaIds.clear();
+  const dels = [...wsDeltaDel]; wsDeltaDel.clear();
+  if (!ids.length && !dels.length) return;
+  if (!Array.isArray(fullRows)){ for (const id of ids) wsDeltaIds.add(id); for (const id of dels) wsDeltaDel.add(id); wsFullSoon(); return; }
+  wsDeltaBusy = true;
+  try {
+    const cur = fullRows;
+    let changed = false;
+    if (dels.length){
+      const del = new Set(dels);
+      for (let i = cur.length - 1; i >= 0; i--) if (del.has(cur[i].id)){ cur.splice(i, 1); changed = true; }
+    }
+    for (const id of ids){
+      const idx = cur.findIndex(x => x.id === id);
+      const old = idx >= 0 ? cur[idx] : null;
+      const res = await wsPatchOne(id, old ? (old.last_active || 0) : 0);
+      if (!res) continue;             /* не прочитали (сеть?) — полная перечитка догонит */
+      if (res.gone){ if (idx >= 0){ cur.splice(idx, 1); changed = true; } continue; }
+      if (idx >= 0){ cur[idx] = res.row; changed = true; }
+      else { cur.push(res.row); changed = true; }
+    }
+    if (changed){
+      const rows = buildListViewRows(cur);
+      S.listAt = Date.now();
+      if (listView === "all") await drawListView(rows);
+    }
+  } finally { wsDeltaBusy = false; }
+}
+function wsActiveSoon(){
+  if (wsActT) return;
+  wsActT = setTimeout(() => { wsActT = 0; wsActiveSync(); }, 200);
+}
+async function wsActiveSync(){
+  if (!WS_API || !WST.up || WST.off || wsActiveBusy) return;
+  if (document.visibilityState !== "visible") return;
+  wsActiveBusy = true;
+  try {
+    const r = await rpc("session.active_list", { current_session_id: S.sessionId || "" }, 15000);
+    const ids = new Set();
+    for (const x of (r && r.sessions) || []){
+      if (x && x.status && x.status !== "idle") ids.add(String(x.id || x.session_key || ""));
+    }
+    applyBusySet(ids);
+  } catch {} finally { wsActiveBusy = false; }
+}
+function chatOnScreen(){
+  return document.visibilityState === "visible" && !$("drawer").classList.contains("open");
+}
+/* busy-статусы: S.busy из активных, плюс зелёная точка «готово» на КАЖДОМ переходе
+   busy → idle (как в официальном клиенте): если этот чат прямо сейчас на экране — сразу
+   «увидено», иначе метка done (до просмотра). Свой/подхваченный прогон ставит метку сам. */
+function applyBusySet(ids){
+  const now = Date.now();
+  const busy = new Set();
+  for (const id of ids || []){
+    if (!id) continue;
+    if (now - (S.finishedAt.get(id) || 0) < BUSY_SUPPRESS_MS) continue;   /* свой только что законченный */
+    busy.add(String(id));
+  }
+  const prev = S.busyPrev || new Set();
+  const cur = S.sessionId;
+  S.busy = busy;
+  for (const id of prev){
+    if (busy.has(id) || S.runs.has(id)) continue;
+    if (id === cur && chatOnScreen()) markSeen(id); else markDone(id);
+  }
+  if (cur && prev.has(cur) && !busy.has(cur) && !S.runs.has(cur)){
+    clearBusyMark();
+    const fresh = now - (S.finishedAt.get(cur) || 0) < FINISH_GRACE_MS;
+    if (!pending && !getText() && !fresh) loadSession(cur, { silent: true });
+  }
+  S.busyPrev = busy;
+  syncBusyMark(prev);
+  updateSendButton();
+  refreshDots();
 }
 function wsDown(){
   const wasUp = WST.up;
@@ -550,8 +687,7 @@ async function wsForeignFinish(ctx, runId, textEl, toolsEl, typingEl){
   const watching = sid === S.sessionId && !$("drawer").classList.contains("open")
     && document.visibilityState === "visible" && !ctx.detached;
   S.finishedAt.set(sid, Date.now());
-  markDone(sid);
-  if (watching) markSeen(sid);
+  finishMark(sid, watching);
   clearBusyMark();
   refreshListIfOpen();
   if (sid === S.sessionId){
@@ -569,7 +705,7 @@ async function wsForeignFinish(ctx, runId, textEl, toolsEl, typingEl){
 }
 function wsOnEvent(ev){
   const t = ev.type;
-  if (t === "sessions.changed"){ wsListSyncSoon(); return; }   /* state.db изменилась — перечитать список */
+  if (t === "sessions.changed"){ wsOnSessionsChanged(ev.payload || {}); return; }   /* state.db изменилась */
   if (t === "platforms.changed") return;
   const sid = ev.session_id || "";
   let rid = WST.bySid.get(sid);
@@ -719,8 +855,10 @@ async function wsOnReady(){
   }
   /* переподписка на открытый чат (соединение новое — подписки старого сброшены) */
   if (S.sessionId) wsSub(S.sessionId).catch(() => {});
-  /* свежий список — уже по сокету (после старта и после реконнекта) */
+  /* свежий список (после старта/реконнекта — без 10-секундного кеша) и статусы «в работе» */
+  wsFullAt = 0;
   loadSessionList();
+  wsActiveSoon();
   /* после реконнекта (сон/фон) база могла уйти вперёд — перечитать и открытый чат */
   if (wsEverUp){
     const sid = S.sessionId;
@@ -1387,14 +1525,13 @@ async function send(){
     if (sid === S.sessionId){
       setRunning(false);
       if (ctx.detached){
- markDone(sid);
+        finishMark(sid, false);
         await loadSession(sid, { silent: true });
         return;
       }
 
       S.finishedAt.set(sid, Date.now());
-      markDone(sid);
-      if (watching) markSeen(sid);
+      finishMark(sid, watching);
       refreshListIfOpen();
       clearBusyMark();
       if (ctx.typingEl && ctx.typingEl.parentNode) ctx.typingEl.remove();
@@ -1417,7 +1554,7 @@ async function send(){
       setTimeout(refreshTitle, 4000);
     } else {
 
-      markDone(sid);
+      finishMark(sid, false);
       refreshListIfOpen();
       if (ctx.whenDone) ctx.whenDone();
     }
@@ -1574,9 +1711,18 @@ function pruneMarks(m){
 }
 function markDone(sid){
   const m = loadMarks(); m[sid] = Object.assign({}, m[sid], { done: Date.now() }); saveMarks(pruneMarks(m));
+  refreshDots();     /* точка должна смениться сразу, а не ждать перерисовки списка */
 }
 function markSeen(sid){
   const m = loadMarks(); m[sid] = Object.assign({}, m[sid], { seen: Date.now() }); saveMarks(m);
+  refreshDots();
+}
+/* финал прогона (свой/подхваченный): метка + сразу снять busy, иначе точка осталась бы
+   жёлтой «в работе», пока session.active_list не догонит (официальный делает так же) */
+function finishMark(sid, watched){
+  if (S.busy.has(sid)){ S.busy.delete(sid); if (S.busyPrev) S.busyPrev.delete(sid); }
+  if (watched) markSeen(sid); else markDone(sid);
+  refreshDots();
 }
 async function runStatus(runId){
   try {
@@ -1702,8 +1848,7 @@ async function attachRun(sid, runId){
   clearRun(sid);
   const watching = sid === S.sessionId && !$("drawer").classList.contains("open")
     && document.visibilityState === "visible" && !ctx.detached;
-  markDone(sid);
-  if (watching) markSeen(sid);
+  finishMark(sid, watching);
   clearBusyMark();
   refreshListIfOpen();
   if (sid === S.sessionId){
@@ -2265,80 +2410,38 @@ function legacySessions(){
 }
 function cachedRows(){ return (lastRows && lastRows.length) ? lastRows : (legacySessions() || []); }
 
-/* ---- список через сокет (WS-режим): session.list scope=stored + live (running) ---- */
+/* строка списка из REST-ответа (/api/sessions): поля id,title,source,started_at,last_active,... */
 function wsRow(s){
   const t = typeof s.started_at === "number" ? s.started_at : 0;
+  const la = (typeof s.last_active === "number" && s.last_active)
+    || (typeof s.last_active_at === "number" && s.last_active_at) || t;
   return {
     id: s.id || s.session_id || "",
     title: s.title || "",
     source: s.source || "",
     started_at: t,
-    last_active: (typeof s.last_active_at === "number" && s.last_active_at) || t,
-    last_user_at: 0,                 /* в session.list его нет — сортируем по last_active/localUserTs */
+    last_active: la,
+    last_user_at: 0,                 /* REST-список его не отдаёт — сортируем по last_active/localUserTs */
     message_count: s.message_count || 0,
-    running: !!s.running,
+    running: false,                  /* «в работе» — отдельно, из session.active_list */
     model: s.model || null,
   };
 }
-async function wsSessionsList(){
-  /* Гейтвей делит сессии на ДВА фида, и один и тот же чат «мигает» между ними:
-     stored — сессии из базы, которые сейчас никто не смотрит (закрытые/без зрителей);
-     live   — смонтированные в памяти, которые прямо сейчас смотрит кто-то (открыт чат
-     на другом устройстве/в другом клиенте/идёт ход). Раньше брали только stored →
-     открытая где-то ещё сессия пропадала из списка и через время возвращалась
-     (проверено: один и тот же вызов то отдавал local-1e45, то нет). Поэтому берём ОБА
-     и склеиваем: stored (limit 60, свежие по last_active) + live (все смонтированные,
-     до 200) — live-строки дают и running (в stored-строке он врёт), и «висящие» чаты.
-     picker:true обязателен в обоих (иначе нет last_active_at → сортировка падает на
-     started_at). Замер: 60 stored-строк ≈ 1.3–1.4 с, live обычно 3–10 строк — дёшево. */
-  const r = await rpc("session.list", { scope: "stored", limit: 60, picker: true }, 25000);
-  const rows = ((r && r.sessions) || []).map(wsRow);
-  const byId = new Map(rows.map(x => [x.id, x]));
-  try {
-    const lv = await rpc("session.list", { limit: 200, picker: true }, 15000);
-    for (const x of (lv && lv.sessions) || []){
-      const row = wsRow(x);
-      if (!row.id) continue;
-      const has = byId.get(row.id);
-      if (has){ has.running = row.running; continue; }
-      /* api_server-сессии stored-фид не показывает (у них свой restore) — не тянем их и из live */
-      if (String(row.source || "").toLowerCase() === "api_server") continue;
-      byId.set(row.id, row); rows.push(row);
-    }
-  } catch {}
-  return rows;
-}
-/* WS-режим: индикатор «в работе» и «ход закончился не у нас» — из running в session.list.
-   Заменяет опрос /live (serve.py), который ходил в api_server за статусами прогонов. */
-function applyBusyFromList(rows){
-  const now = Date.now();
-  const busy = new Set((rows || []).filter(r => r.running).map(r => String(r.id || "")));
-  for (const id of [...busy]){
-    if (now - (S.finishedAt.get(id) || 0) < BUSY_SUPPRESS_MS) busy.delete(id);
-  }
-  const prev = S.busyPrev || new Set();
-  let changed = busy.size !== prev.size;
-  if (!changed) for (const id of busy){ if (!prev.has(id)){ changed = true; break; } }
-  S.busy = busy;
-  /* чужой ход (телеграм/крон/другое устройство) только что закончился — перечитать открытый чат */
-  const cur = S.sessionId;
-  if (cur && prev.has(cur) && !busy.has(cur) && !S.runs.has(cur)){
-    clearBusyMark();
-    const fresh = now - (S.finishedAt.get(cur) || 0) < FINISH_GRACE_MS;
-    if (!pending && !getText() && !fresh) loadSession(cur, { silent: true });
-  }
-  S.busyPrev = busy;
-  syncBusyMark(prev);
-  updateSendButton();
-}
-
 async function fetchSessions(){
-  /* WS: список берём по сокету (session.list), без опроса и без кеша serve.py */
   if (WS_API && WST.up && !WST.off){
+    /* ещё свежо (полный список моложе WS_FULL_GAP_MS) — отдаём кеш, сервер не дёргаем */
+    if (fullRows && Date.now() - wsFullAt < WS_FULL_GAP_MS){
+      return { ok: true, data: { data: fullRows } };
+    }
     try {
-      const rows = await wsSessionsList();
+      const r = await api("/api/sessions?limit=200", { headers: authHeaders() });
+      if (!r.ok) return { ok: false, status: r.status };
+      const d = await r.json();
+      const rows = (d.data || []).map(wsRow);
+      fullRows = rows; wsFullAt = Date.now();
       return { ok: true, data: { data: rows } };
     } catch {}
+    /* REST не ответил — старый путь через serve.py-кеш ниже */
   }
   try {
     const r = await fetch("sessions", { cache: "no-store" });
@@ -2628,6 +2731,50 @@ async function loadProjectSessions(pid, force){
 
 /* список: один лёгкий запрос к своей статике, тяжёлую ручку API она дёргает сама */
 let listBusy = false;
+/* видимый список (топ-60) из сырых строк: фильтры клиента, сортировка, срез */
+function buildListViewRows(rawRows){
+  const rows = (rawRows || [])
+    /* кроны/субагенты/скрытые/архивные — клиент: у REST-списка нет серверного exclude
+       (в официальном это делает sidebar-эндпоинт: exclude_sources + min_messages=1) */
+    .filter(s => !HIDDEN_SOURCES.has(String(s.source || "").toLowerCase()) && !s.archived && !s.hidden)
+    /* брошенные пустые «новые чаты» в список не показываем (кроме текущего) */
+    .filter(s => (s.message_count || 0) > 0 || s.id === S.sessionId)
+    .sort(rowSortCmp)
+    .slice(0, 60);
+  lastRows = rows;
+  for (const r of rows) rememberSrc(r.id, r.source);
+  for (const [id, ts] of localUserTs){
+    const row = rows.find(r => r.id === id);
+    if (!row || (row.last_user_at || 0) >= ts || (row.last_active || 0) >= ts) localUserTs.delete(id);
+  }
+  return rows;
+}
+/* отрисовать список в текущем виде (all / projects / project / edit) */
+async function drawListView(rows){
+  if (listView === "projects"){
+    projCrumbs();
+    renderProjects();
+  } else if (listView === "project"){
+    await loadProjectSessions(viewPid);
+  } else if (listView === "edit"){
+    /* открыта форма правки проекта — список за ней не трогаем */
+  } else {
+    /* содержимое не изменилось — не перерисовываем: точка и подсветка обновляются отдельно;
+       в подпись входит и проект (назначат в десктопе — тег появится сам) */
+    const sig = rows.map(x => {
+      const p = projOf(x.id);
+      return [x.id, x.message_count || 0, x.last_active || x.started_at || 0, x.title || "",
+        p ? p.id + ":" + (p.name || "") : ""].join(":");
+    }).join("|");
+    if (sig !== S.listSig || !$("sessions").children.length || $("sessions").dataset.view !== "all"){
+      S.listSig = sig;
+      renderSessions(rows);
+    } else {
+      markCurrent();
+      refreshDots();
+    }
+  }
+}
 async function loadSessionList(){
   /* запрос уже в работе — второй не нужен: два ответа подряд дают мигание списка */
   if (listBusy) return;
@@ -2649,48 +2796,10 @@ async function loadSessionList(){
       }
       return;
     }
-    /* кроны и субагенты отсекаем на клиенте: на сервере фильтра по источнику нет */
-    const rows = (res.data.data || [])
-      .filter(s => !HIDDEN_SOURCES.has(String(s.source || "").toLowerCase()))
-      /* брошенные пустые «новые чаты» в список не показываем (кроме текущего) */
-      .filter(s => (s.message_count || 0) > 0 || s.id === S.sessionId)
-      /* Сортировка по МОЕМУ последнему сообщению, а не по активности: пока агент
-         работает в нескольких сессиях, last_active скачет и строки прыгают.
-         last_user_at считает serve.py из state.db. */
-      .sort(rowSortCmp)
-      .slice(0, 60);
-    lastRows = rows;
-    for (const r of rows) rememberSrc(r.id, r.source);
-    for (const [id, ts] of localUserTs){
-      const row = rows.find(r => r.id === id);
-      if (!row || (row.last_user_at || 0) >= ts || (row.last_active || 0) >= ts) localUserTs.delete(id);
-    }
+    const rows = buildListViewRows(res.data.data || []);
     S.listAt = Date.now();
-    wsListAt = Date.now();
-    if (WS_API && WST.up && !WST.off) applyBusyFromList(rows);
-    if (listView === "projects"){
-      projCrumbs();
-      renderProjects();
-    } else if (listView === "project"){
-      await loadProjectSessions(viewPid);
-    } else if (listView === "edit"){
-      /* открыта форма правки проекта — список за ней не трогаем */
-    } else {
-      /* содержимое не изменилось — не перерисовываем: точка и подсветка обновляются отдельно;
-         в подпись входит и проект (назначат в десктопе — тег появится сам) */
-      const sig = rows.map(x => {
-        const p = projOf(x.id);
-        return [x.id, x.message_count || 0, x.last_active || x.started_at || 0, x.title || "",
-          p ? p.id + ":" + (p.name || "") : ""].join(":");
-      }).join("|");
-      if (sig !== S.listSig || !$("sessions").children.length || $("sessions").dataset.view !== "all"){
-        S.listSig = sig;
-        renderSessions(rows);
-      } else {
-        markCurrent();
-        refreshDots();
-      }
-    }
+    if (WS_API && WST.up && !WST.off) wsActiveSoon();   /* «в работе» — дешёвый active_list */
+    await drawListView(rows);
   } catch (e){
     S.listAt = Date.now();
     if (listView === "all"){
@@ -2998,6 +3107,10 @@ async function boot(){
   /* список и «в работе»: в WS-режиме — по сокету (session.list + события sessions.changed),
      опрос /live и /sessions остался только для REST-режима (?api=1) и как откат при мёртвом сокете */
   if (!WS_API) startLegacyPolls();
+  /* бэкап статусов «в работе» раз в 30 с (как у официала: события + редкий опрос active_list) */
+  if (WS_API) setInterval(() => {
+    if (document.visibilityState === "visible" && WST.up && !WST.off) wsActiveSync();
+  }, 30000);
   loadSessionList();
 
   /* вернулись из фона (блокировка экрана) — подхватываем прогоны, которых уже нет в памяти */
@@ -3007,7 +3120,7 @@ async function boot(){
       if (!WS_API || WST.off) syncLive();
       /* вернулись из фона: висящий поток переустанавливаем */
       kickRuns(true);
-      if (WS_API && WST.up) loadSessionList();   /* сокет мог отстать за время сна */
+      if (WS_API && WST.up){ wsFullAt = 0; loadSessionList(); wsActiveSoon(); }   /* сокет мог отстать за время сна */
       else refreshListIfOpen();
     } else {
       /* уходя в фон, отпускаем SSE: iOS всё равно его усыпит, а так цикл сразу начнёт переподключение */
