@@ -306,7 +306,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 79";
+const BUILD = "ver: 80";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -1467,6 +1467,18 @@ function rememberHist(sid, msgs, more){
   }
 }
 
+/* Подпись ленты для «не перерисовывать зря»: считается по ВИДИМЫМ строкам (скрытые
+   строки текущего хода, которые и так идут в живой пузырь, не должны триггерить
+   полную перерисовку истории — иначе моргание на каждом шаге/возврате из фона). */
+function histSigFor(id, msgs){
+  const lc = S.runs.get(id);
+  /* только то, что реально рисует renderHistory: user/assistant, не скрытые служебные
+     и не строки идущего хода (их рисует живой пузырь) — tool-строки не считаем */
+  const vis = (msgs || []).filter(m => m && (m.role === "user" || m.role === "assistant")
+    && !machineryRow(m) && !liveHidesRow(lc, m));
+  return sigOf(vis);
+}
+
 function renderHistory(msgs, animate, more){
   const frag = document.createDocumentFragment();
   renderTarget = frag;
@@ -1668,9 +1680,12 @@ function liveNewTextPart(ctx){
 }
 function liveCloseText(ctx){
   const part = ctx.curTextPart;
-  if (!part) return;
-  if (!part.done){ part.done = true; if (part.text) paintText(part.el, part.text, true); }
-  ctx.curTextPart = null;
+  if (part){
+    if (!part.done){ part.done = true; if (part.text) paintText(part.el, part.text, true); }
+    ctx.curTextPart = null;
+  }
+  /* даже если текстовой части не было (цепочка инструментов без текста) — точки
+     «печатает» должны вернуться: работа идёт, модель думает */
   liveSetTyping(ctx, true);
 }
 function liveToolsBox(ctx){
@@ -1809,6 +1824,7 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
           mark.textContent = bad ? "✗" : "✓";
           mark.className = bad ? "err" : "tick";
         }
+        liveSetTyping(ctx, true);   /* инструмент отработал — модель думает дальше */
       } else if (event === "assistant.completed"){
         if (ev.content){
           const part = liveNewTextPart(ctx);
@@ -2694,7 +2710,7 @@ async function loadSessionNow(id, opts){
       histMsgs = cached.msgs.slice();
       histSid = id; histMore = !!cached.more;
       renderHistory(histMsgs, false, histMore);
-      histSig[id] = sigOf(histMsgs);
+      histSig[id] = histSigFor(id, histMsgs);
       logOwner = id;
     }
     /* (C/A) идущий ход: живой пузырь возвращаем в ленту немедленно, не дожидаясь REST */
@@ -2776,7 +2792,7 @@ async function loadSessionNow(id, opts){
       }
       if (livePre && !livePre.done) liveSetTurnAfter(livePre, histMsgs);
       rememberHist(id, histMsgs, histMore);
-      const sig = sigOf(histMsgs);
+      const sig = histSigFor(id, histMsgs);
       const known = histSig[id];
       finished = true; clearTimeout(spinT); dropBar();
       /* история та же И лента уже показывает эту сессию — только тогда не трогаем */
@@ -2990,7 +3006,12 @@ function srowEl(s, marks, withTag){
     <div class="d"><span class="dt">${escapeHtml(d)} · ${s.message_count || 0} сообщ.</span>${tag}</div></div>
     <span class="${dotClass(s.id, marks)}"></span>`;
   row.querySelector(".meta").addEventListener("click", async () => {
-    closeDrawer(); await loadSession(s.id);
+    closeDrawer();
+    if (s.id === S.sessionId){      /* уже открытый чат: не перерисовываем ленту зря */
+      if (!S.runs.has(s.id)) loadSession(s.id, { silent: true });
+      return;
+    }
+    await loadSession(s.id);
   });
   return row;
 }
