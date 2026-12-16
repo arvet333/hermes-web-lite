@@ -306,7 +306,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 77";
+const BUILD = "ver: 78";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -354,6 +354,7 @@ const WST = {
   bySid: new Map(),         /* session_id -> runId */
   sreq: new Map(),          /* id серверного запроса -> {id, kind, sid, qid, questions} */
   execGen: new Map(),       /* session_id -> execution_generation (нужен session.steer/respond) */
+  resumeInfo: new Map(),    /* session_id -> результат session.resume (running/pending — «ход идёт») */
   svcAdm: new Set(),        /* admission_id сервисных ходов (internal_notification и пр.) — в ленту не рисуем */
 };
 
@@ -537,6 +538,7 @@ function wsDown(){
   for (const [, p] of WST.pend) p.rej(Object.assign(new Error("ws closed"), { wsClosed: true }));
   WST.pend.clear();
   WST.subs.clear();   /* подписка живёт только в пределах соединения */
+  WST.resumeInfo.clear();
   WST.sreq.clear();
   if (wasUp) wsRetry(); else WST.triesInRow = (WST.triesInRow || 0) + 1;
   /* ни разу не поднялись за две попытки — сокета тут нет, работаем старым путём */
@@ -684,9 +686,51 @@ function wsForeignRun(sid, admissionId){
   if (sid === S.sessionId){
     clearBusyMark();   /* отдельный «чужой» пузырь из точек больше не нужен — есть живой */
     log.querySelectorAll(".msg.agent.busy, .typing.placeholder").forEach(n => n.remove());
+    /* ход уже шёл, пока мы не смотрели: граница хода — последнее user-сообщение,
+       записанные шаги хода забираем в живой пузырь (один пузырь на ход), историю
+       перерисуем без них */
+    if (histSid === sid && histMsgs && histMsgs.length){
+      liveSetTurnAfter(ctx, histMsgs);
+      wsSyncCtxChips(ctx, histMsgs);
+      histSig[sid] = null;
+      const adoptHere = histMsgs;
+      setTimeout(() => {
+        if (S.sessionId !== sid || ctx.done) return;
+        loadSession(sid, { silent: true });
+      }, 60);
+    } else if (S.sessionId === sid && logOwner === sid){
+      histSig[sid] = null;
+      setTimeout(() => { if (S.sessionId === sid && !ctx.done) loadSession(sid, { silent: true }); }, 300);
+    }
     log.appendChild(agentEl); scrollBottom(true); setRunning(true); flushCards();
   }
   wsForeignFinish(ctx, admissionId, textEl, toolsEl, typingEl);
+}
+/* ---- подхват идущего хода по session.resume (как у официального: resume отдаёт
+   running + pending admission; раньше мы ждали первого события — пока инструмент
+   молча работал, процесса на экране не было, потом «моргало» его появление) ---- */
+function wsPendingAdmission(r){
+  const list = r && Array.isArray(r.pending) ? r.pending : [];
+  for (const x of list){
+    if (!x || !x.admission_id) continue;
+    if (x.status && x.status !== "started" && x.status !== "queued") continue;
+    if (x.display_kind) continue;
+    if (machineryRow(x)) continue;
+    return String(x.admission_id);
+  }
+  return "";
+}
+function wsResumeAdopt(sid, r){
+  if (!WS_API || WST.off) return false;
+  if (!sid || sid !== S.sessionId) return false;
+  if (!r || !r.running) return false;
+  if (S.runs.has(sid) || S.attaching.has(sid)) return false;
+  const ad = wsPendingAdmission(r);
+  if (!ad || WST.svcAdm.has(ad) || WST.runs.get(ad)) return false;
+  wsForeignRun(sid, ad);
+  const c = S.runs.get(sid);
+  if (c && histSid === sid && histMsgs && histMsgs.length) liveSetTurnAfter(c, histMsgs);
+  return true;
 }
 async function wsForeignFinish(ctx, runId, textEl, toolsEl, typingEl){
   const sid = ctx.sid;
@@ -823,11 +867,13 @@ function sseFromRun(run, lastSeq, signal){
 }
 
 async function wsSub(sid){
-  if (WST.subs.has(sid)) return;
+  if (WST.subs.has(sid)) return WST.resumeInfo.get(sid) || null;
   try {
     const r = await rpc("session.resume", { session_id: sid, omit_messages: true, defer_history: true }, 30000);
     WST.subs.add((r && r.session_id) || sid);
+    if (r) WST.resumeInfo.set(sid, r);
     if (r && typeof r.execution_generation === "number") WST.execGen.set(sid, r.execution_generation);
+    return r || null;
   } catch (e){
     /* старые api_* сессии канонический гейтвей не знает — им родной api_server */
     if (e && (e.code === 4001 || /not_found|permission_denied|resume required/i.test(e.message || ""))){
@@ -872,8 +918,9 @@ async function wsOnReady(){
       }
     } catch {}
   }
-  /* переподписка на открытый чат (соединение новое — подписки старого сброшены) */
-  if (S.sessionId) wsSub(S.sessionId).catch(() => {});
+  /* переподписка на открытый чат (соединение новое — подписки старого сброшены);
+     resume уже знает running/pending — подхватываем идущий ход, не дожидаясь события */
+  if (S.sessionId) wsSub(S.sessionId).then(r => { if (r && S.sessionId) wsResumeAdopt(S.sessionId, r); }).catch(() => {});
   /* свежий список (после старта/реконнекта — без 10-секундного кеша) и статусы «в работе» */
   wsFullAt = 0;
   loadSessionList();
@@ -1281,12 +1328,11 @@ function chipsAnchor(msgs, liveNow){
    segment»; у нас роль segment-идентификатора играют id инструмента и текст + ts). */
 function wsSyncCtxChips(ctx, msgs){
   if (!ctx || ctx.done || !ctx.agentEl || !Array.isArray(msgs)) return;
-  const from = (ctx.startedAt || 0) / 1000 - 1;
   const chipsById = chipsFromHistory(msgs);
   const persisted = [];
   for (const m of msgs){
     if (machineryRow(m)) continue;
-    if (m.role !== "assistant" || !(typeof m.timestamp === "number" && m.timestamp >= from)) continue;
+    if (m.role !== "assistant" || !liveIsTurnRow(ctx, m)) continue;
     const raw = typeof m.content === "string" ? m.content
       : (Array.isArray(m.content) ? m.content.map(p => p && p.text ? p.text : "").join("\n") : "");
     const text = cleanText(raw);
@@ -1316,8 +1362,14 @@ function wsSyncCtxChips(ctx, msgs){
     }
     if (dup){
       usedLive.add(dup);
-      /* закрытая персистентная версия важнее недостримленной живой */
-      merged.push(Object.assign({}, pp));
+      /* идёт поток и живая часть длиннее/равна записанной — оставляем живую,
+         иначе следующая дельта создала бы вторую часть с продолжением текста */
+      if (pp.t === "text" && dup.t === "text" && !dup.done && String(dup.text || "").length >= String(pp.text || "").length){
+        merged.push(dup);
+      } else {
+        /* закрытая персистентная версия важнее недостримленной живой */
+        merged.push(Object.assign({}, pp));
+      }
     } else {
       merged.push(pp);
     }
@@ -1325,6 +1377,12 @@ function wsSyncCtxChips(ctx, msgs){
   for (const lp of live){ if (lp && !usedLive.has(lp)) merged.push(lp); }
   const byTs = (a, b) => ((a.ts || 0) - (b.ts || 0));
   merged.sort(byTs);
+
+  /* ничего не изменилось — не трогаем DOM (не мигаем и не рвём стримящуюся часть) */
+  const partsSig = (arr) => (arr || []).map(p => !p ? "" : p.t === "text"
+    ? `t${p.done ? 1 : 0}:${p.text || ""}`
+    : `k:${p.id || ""}:${p.ok === true ? 1 : p.ok === false ? 0 : "-"}`).join("\u0001");
+  if (partsSig(merged) === partsSig(live) && live.length) return;
 
   /* перерисовываем пузырь частями (текст → чипы → текст …) */
   const typ = ctx.typingEl;
@@ -1353,6 +1411,62 @@ function wsSyncCtxChips(ctx, msgs){
   if (typ){ typ.remove(); if (!openText && !ctx.runEnded) ctx.agentEl.appendChild(typ); }
 }
 
+/* Границы текущего хода: последнее обычное user-сообщение (steer/скрытые уведомления —
+   не граница). Строки-ассистенты ПОСЛЕ него принадлежат идущему ходу: из истории они
+   скрыты, а в живом пузыре идут частями — один ход = один пузырь, как у официального. */
+function turnAfterIdOf(msgs){
+  for (let i = (msgs || []).length - 1; i >= 0; i--){
+    const m = msgs[i];
+    if (!m || machineryRow(m)) continue;
+    if (m.role === "user" && m.display_kind !== "steer" && m.id != null) return m.id;
+  }
+  return null;
+}
+function liveSetTurnAfter(ctx, msgs){
+  if (!ctx || !msgs || !msgs.length) return;
+  /* если история заканчивается готовым ответом ассистента (без tool_calls) — идущий ход
+     ещё не записал в базу ни одного своего шага: граница ПОСЛЕ последней строки, иначе
+     в живой пузырь затянуло бы ответ прошлого хода (ложно «текущий» по последнему user) */
+  let last = null;
+  for (let i = msgs.length - 1; i >= 0; i--){
+    const m = msgs[i];
+    if (!m || machineryRow(m)) continue;
+    last = m; break;
+  }
+  if (last && last.role === "assistant" && !(Array.isArray(last.tool_calls) && last.tool_calls.length)
+      && typeof last.content === "string" && cleanText(last.content)){
+    if (last.id != null) ctx.turnAfterId = last.id;
+    return;
+  }
+  const after = turnAfterIdOf(msgs);
+  if (after != null) ctx.turnAfterId = after;
+}
+function liveIsTurnRow(ctx, m){
+  if (!ctx || !m) return false;
+  if (ctx.turnAfterId != null && m.id != null) return Number(m.id) > Number(ctx.turnAfterId);
+  if (ctx.startedAt) return typeof m.timestamp === "number" && m.timestamp >= ctx.startedAt / 1000 - 1;
+  return false;
+}
+function liveHidesRow(ctx, m){
+  if (!ctx || ctx.done || !m || m.role !== "assistant") return false;
+  return liveIsTurnRow(ctx, m);
+}
+
+/* (C) кэш последних лент по сессиям: переключение чатов без пустого экрана */
+const histCache = new Map();
+function rememberHist(sid, msgs, more){
+  if (!sid || !msgs || !msgs.length) return;
+  try {
+    histCache.delete(sid);
+    histCache.set(sid, { msgs: msgs.slice(), more: !!more });
+  } catch {}
+  while (histCache.size > 4){
+    const k = histCache.keys().next().value;
+    if (k === sid) break;
+    histCache.delete(k);
+  }
+}
+
 function renderHistory(msgs, animate, more){
   const frag = document.createDocumentFragment();
   renderTarget = frag;
@@ -1364,9 +1478,7 @@ function renderHistory(msgs, animate, more){
      пишутся по шагам, и если нарисовать их ещё и историей, получится тот же текст дважды
      и сбитый порядок. Поэтому такие ответы из истории выкидываем до конца прогона. */
   const liveCtx = S.runs.get(S.sessionId);
-  const liveFrom = (liveCtx && !liveCtx.done && liveCtx.startedAt) ? liveCtx.startedAt / 1000 : 0;
-  const shownMsgs = (msgs || []).filter(m => !(liveFrom && m.role === "assistant"
-    && typeof m.timestamp === "number" && m.timestamp >= liveFrom - 1));
+  const shownMsgs = (msgs || []).filter(m => !liveHidesRow(liveCtx, m));
   /* Сборка как у официального (hydration.ts: pendingToolParts + foldContinuing):
      • шаг-тулкол без текста копится в pending и прилипает к следующему ответу;
      • части идут в хронологическом порядке: [чипы прошлых шагов][текст][свои чипы];
@@ -2543,7 +2655,8 @@ async function loadSessionNow(id, opts){
   S.sessionId = id; localStorage.setItem(LS.sess, id);
   /* поток сессии — и для «чужого» хода: подписываемся на открытый чат (идемпотентно;
      старые api_* гейтвей не резюмит — тихо игнорируем, у них остаётся список/откат) */
-  if (WS_API && WST.up && !WST.off) wsSub(id).catch(() => {});
+  let resumeP = null;
+  if (WS_API && WST.up && !WST.off) resumeP = wsSub(id).catch(() => null);
   /* вложение не трогаем при фоновом обновлении: иначе приложенное фото исчезает,
      когда в это время заканчивается чужой прогон */
   if (!silent) clearAttach();
@@ -2554,6 +2667,27 @@ async function loadSessionNow(id, opts){
   if (!silent){
     log.replaceChildren();
     logOwner = null;
+    /* (C) возврат в уже открывавшийся чат: рисуем сохранённую ленту сразу, не дожидаясь
+       сети (официальный тоже держит состояние сессии в памяти) */
+    const cached = histCache.get(id);
+    if (cached && cached.msgs && cached.msgs.length){
+      histMsgs = cached.msgs.slice();
+      histSid = id; histMore = !!cached.more;
+      renderHistory(histMsgs, false, histMore);
+      histSig[id] = sigOf(histMsgs);
+      logOwner = id;
+    }
+    /* (C/A) идущий ход: живой пузырь возвращаем в ленту немедленно, не дожидаясь REST */
+    const liveEarly = S.runs.get(id);
+    if (liveEarly && !liveEarly.done && liveEarly.agentEl){
+      liveEarly.detached = false;
+      const nrm = (t) => String(t || "").replace(/\s+/g, " ").trim();
+      const userText = liveEarly.userEl ? nrm(liveEarly.userEl.textContent) : "";
+      const shown = userText && [...log.querySelectorAll(".msg.user")].some(e => nrm(e.textContent) === userText);
+      if (liveEarly.userEl && !shown) log.appendChild(liveEarly.userEl);
+      if (liveEarly.agentEl.parentNode !== log) log.appendChild(liveEarly.agentEl);
+      setRunning(true);
+    }
   }
   /* Переключение: если история не пришла за 150 мс — тонкая полоска сверху.
      Ленту не сметаем (иначе мигает пустотой), полоска живёт поверх содержимого.
@@ -2569,11 +2703,12 @@ async function loadSessionNow(id, opts){
   /* заголовок и история — параллельно: раньше это были два запроса подряд по ~0,7 с */
   const pageSize = Math.min(500, (!silent && histSid !== id) ? HIST_OPEN : Math.max(HIST_PAGE, histMsgs.length));
   try {
-    const [meta, r] = await Promise.all([
+    const [meta, r, resumeR] = await Promise.all([
       api(`/api/sessions/${encodeURIComponent(id)}`, { headers: authHeaders() }).catch(() => null),
-      api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${pageSize}&order=latest&include_compacted=1`, { headers: authHeaders() }).catch(() => null)
+      api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${pageSize}&order=latest&include_compacted=1`, { headers: authHeaders() }).catch(() => null),
+      resumeP || Promise.resolve(null)
     ]);
-    if (meta && meta.ok){
+    if (meta && meta.ok && S.sessionId === id){
       try { const d = await meta.json(); const s = d.session || d; if (s){ setTitle(s.title || "Новый чат"); rememberSrc(id, s.source); } } catch {}
     }
     if (!r){
@@ -2590,6 +2725,12 @@ async function loadSessionNow(id, opts){
       const pg = data.pagination || {};
       let more = (typeof pg.has_more === "boolean") ? pg.has_more
         : (page.length > 0 && page.length >= pageSize);
+      /* пока грузили, пользователь уже ушёл в другой чат — не рисуем чужую ленту
+         поверх открытой (гонка тихих перечиток при переключении = мигание) */
+      if (S.sessionId !== id){
+        if (silent) rememberHist(id, page, more && page.length > 0);
+        return;
+      }
       markSeen(id);   /* история реально пришла — только теперь «прочитано» */
       /* болтливый чат (мало тул-колов): в 100 строках может быть >60 пузырей — старые
          отрезаем, их доберёт автодогрузка; смещение потом считается от histMsgs.length */
@@ -2604,6 +2745,17 @@ async function loadSessionNow(id, opts){
       histMsgs = (!silent || histSid !== id) ? page : mergeMsgs(histMsgs, page);
       histSid = id;
       histMore = more && page.length > 0;
+      /* (A/B) ход уже идёт (resume: running+pending) — заводим живой пузырь ДО отрисовки
+         истории: тогда история спрячет строки этого хода, а живой пузырь покажет их
+         частями — один пузырь на ход, как в официальном; плюс виден процесс сразу */
+      let livePre = S.runs.get(id);
+      if (!livePre || livePre.done){
+        const rinfo = resumeR || WST.resumeInfo.get(id) || null;
+        if (rinfo) wsResumeAdopt(id, rinfo);
+        livePre = S.runs.get(id);
+      }
+      if (livePre && !livePre.done) liveSetTurnAfter(livePre, histMsgs);
+      rememberHist(id, histMsgs, histMore);
       const sig = sigOf(histMsgs);
       const known = histSig[id];
       finished = true; clearTimeout(spinT); dropBar();
@@ -2657,9 +2809,9 @@ async function loadSessionNow(id, opts){
   } else {
     setRunning(false);
   }
-  /* подхвачен/идущий прогон: досыпаем в живой пузырь чипы, которые уже в истории */
+  /* подхвачен/идущий прогон: досыпаем в живой пузырь записанные шаги хода (текст + чипы) */
   const liveNow = S.runs.get(id);
-  if (liveNow && !liveNow.done) wsSyncCtxChips(liveNow, histMsgs);
+  if (liveNow && !liveNow.done){ liveSetTurnAfter(liveNow, histMsgs); wsSyncCtxChips(liveNow, histMsgs); }
   updateSendButton();
   flushCards();
   pinBottom();

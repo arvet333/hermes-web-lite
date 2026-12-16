@@ -166,8 +166,9 @@ function makeGateway(srv) {
         const row = srv.sessions.find(x => x.id === sid);
         if (!row || row.resume_not_found) return this._deliver(JSON.stringify({ jsonrpc: "2.0", id: m.id,
           error: { code: 4001, message: "not_found", data: { reason: "not_found" } } }));
-        return this._reply(m.id, { session_id: sid, stored_session_id: sid, messages: [], message_count: 0,
-          execution_generation: 7 });
+        const rx = typeof srv.resumeFor === "function" ? (srv.resumeFor(sid) || {}) : (srv.resumeExtra || {});
+        return this._reply(m.id, Object.assign({ session_id: sid, stored_session_id: sid, messages: [], message_count: 0,
+          execution_generation: 7 }, rx));
       }
       if (m.method === "prompt.submit") {
         const aid = "adm" + (++G.adm);
@@ -872,7 +873,11 @@ async function s20_foreign_turn_streams() {
   check(!!chip && chip.textContent.includes("terminal") && chip.querySelector(".pv").textContent.includes("ls -la"),
     "чип инструмента виден на лету (не после конца хода)", chip && chip.textContent);
   check(doc.getElementById("log").textContent.includes("смотрю файлы"), "текст ответа стримится в ленту");
-  check(!doc.getElementById("log").textContent.includes("вопрос с телефона"), "историю до конца хода не перечитывали");
+  /* тихая перечитка подтянула сообщение с телефона в ленту (как у официального: новый
+     user-месседж виден сразу), при этом живой пузырь и его текст на месте */
+  check((doc.getElementById("log").textContent.match(/вопрос с телефона/g) || []).length === 1,
+    "тихая перечитка добавила сообщение с телефона (один раз, без дубля)",
+    (doc.getElementById("log").textContent.match(/вопрос с телефона/g) || []).length);
   emit({ type: "tool.complete", seq: 5, payload: { tool_id: "c1", name: "terminal", is_error: false } });
   emit({ type: "message.complete", seq: 6, payload: { text: "смотрю файлы — готово", status: "complete" } });
   const tEnd = nowS + 2;
@@ -1002,8 +1007,14 @@ async function s22_chips_history_and_live_sync() {
   await sleep(300);
   check(win.eval("S.runs.has('c1')") === true, "чужой ход подхвачен (живой пузырь)");
   const liveBubble = () => [...doc.querySelectorAll("#log .msg.agent")].find(a => (a.textContent || "").includes("pwd"));
-  check(!!liveBubble() && liveBubble().querySelectorAll(".chip").length === 1, "в живом пузыре только новый чип k4", liveBubble() && liveBubble().querySelectorAll(".chip").length);
-  /* вернулись в ленту / тихая перечитка: k3 из истории должен досыпаться в живой пузырь */
+  /* (B) после перечитки шаги хода уже в базе — они сразу в том же живом пузыре,
+     а не отдельным пузырём в истории */
+  const lb0 = liveBubble();
+  check(!!lb0 && lb0.querySelectorAll(".chip").length === 2 && lb0.textContent.includes("pip list"),
+    "записанные шаги хода досыпаны в живой пузырь (k4 + k3)", lb0 && lb0.querySelectorAll(".chip").length);
+  check([...doc.querySelectorAll("#log .msg.agent")].filter(a => (a.textContent || "").includes("pip list")).length === 1,
+    "шаг k3 не нарисован отдельным пузырём истории (один пузырь на ход)");
+  /* вернулись в ленту / тихая перечитка: k3 остаётся в живом пузыре, без дублей */
   await ev(dom, "loadSession('c1', {silent: true})");
   await sleep(400);
   const lb = liveBubble();
@@ -1126,6 +1137,82 @@ async function s24_chip_previews_and_final_no_dup() {
   check(nText === 1, "ответ в живом пузыре ровно один раз (без дубля до перечитки)", nText);
   const txtParts = bubble ? [...bubble.children].filter(c => c.className !== "tools").length : 0;
   check(txtParts === 1, "одна текстовая часть с ответом", txtParts);
+  dom.window.close();
+}
+
+async function s25_resume_adopt_single_turn_bubble() {
+  console.log("\n25. ход идёт (resume running/pending): живой пузырь сразу, один пузырь на ход");
+  const srv = makeServer();
+  srv.addSession("r1", "Идёт ход", { source: "telegram" });
+  srv.addMsg("r1", { id: 1, role: "user", content: "раньше", timestamp: 1000 });
+  srv.addMsg("r1", { id: 2, role: "assistant", content: "старый ответ", timestamp: 1001 });
+  srv.addMsg("r1", { id: 3, role: "user", content: "сейчас", timestamp: 1002 });
+  srv.addMsg("r1", { id: 4, role: "assistant", content: "погнали", timestamp: 1003,
+    tool_calls: [{ id: "k1", function: { name: "terminal", arguments: JSON.stringify({ command: "cd /x && pytest -q" }) } }] });
+  srv.addMsg("r1", { id: 5, role: "tool", tool_call_id: "k1", tool_name: "terminal", content: '{"output":"ok"}', timestamp: 1004 });
+  srv.addMsg("r1", { id: 6, role: "assistant", content: "ещё текст", timestamp: 1005,
+    tool_calls: [{ id: "k2", function: { name: "terminal", arguments: JSON.stringify({ command: "cd /x && ls" }) } }] });
+  srv.addMsg("r1", { id: 7, role: "tool", tool_call_id: "k2", tool_name: "terminal", content: '{"output":"ok"}', timestamp: 1006 });
+  srv.resumeFor = (sid) => sid === "r1" ? { running: true,
+    pending: [{ admission_id: "admR", status: "started", display_kind: null }], execution_generation: 5 } : {};
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "r1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" }, beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(800);
+  const agents = [...doc.querySelectorAll("#log .msg.agent")];
+  check(agents.length === 2, "два пузыря: старый ход (история) + идущий ход (живой)", agents.length);
+  const oldB = agents[0], liveB = agents[1];
+  check(oldB.textContent.includes("старый ответ") && oldB.querySelectorAll(".chip").length === 0, "старый ход как был");
+  const lk = [...liveB.children].map(c => c.className === "tools" ? "tools" : (c.className.includes("typing") ? "typing" : "txt"));
+  check(JSON.stringify(lk) === JSON.stringify(["txt","tools","txt","tools","typing"]), "живой пузырь: текст → чипы → текст → чипы → «печатает»", lk);
+  check(liveB.textContent.includes("погнали") && liveB.textContent.includes("ещё текст"), "записанные шаги хода внутри живого пузыря");
+  const pv = liveB.querySelector(".chip .pv");
+  check(pv && pv.textContent === "pytest -q", "чип шага с превью", pv && pv.textContent);
+  check(win.eval("S.runs.has('r1')") === true, "живой прогон заведён без единого события (по resume)");
+  check(win.eval("S.runs.get('r1').runId") === "admR", "admission взят из pending");
+  gw.emit({ session_id: "r1", admission_id: "admR", execution_generation: 5, seq: 1, type: "message.start", payload: {} });
+  gw.emit({ session_id: "r1", admission_id: "admR", execution_generation: 5, seq: 2, type: "message.delta", payload: { text: "продолжаю" } });
+  await sleep(200);
+  check(liveB.textContent.includes("продолжаю") && !liveB.querySelector(".typing"), "дельта дописалась в тот же пузырь, «печатает» скрыт");
+  dom.window.close();
+}
+
+async function s26_switch_cache_and_live_reattach() {
+  console.log("\n26. переключение чатов: кэш ленты и живой пузырь возвращаются сразу, без пустого экрана");
+  const srv = makeServer();
+  srv.addSession("r1", "Идёт ход", { source: "telegram" });
+  srv.addMsg("r1", { id: 1, role: "user", content: "сейчас", timestamp: 1002 });
+  srv.addMsg("r1", { id: 2, role: "assistant", content: "погнали", timestamp: 1003,
+    tool_calls: [{ id: "k1", function: { name: "terminal", arguments: JSON.stringify({ command: "cd /x && pytest -q" }) } }] });
+  srv.addMsg("r1", { id: 3, role: "tool", tool_call_id: "k1", tool_name: "terminal", content: '{"output":"ok"}', timestamp: 1004 });
+  srv.addSession("r2", "Другой чат", { source: "telegram" });
+  srv.addMsg("r2", { id: 1, role: "user", content: "привет", timestamp: 2000 });
+  srv.addMsg("r2", { id: 2, role: "assistant", content: "другой ответ", timestamp: 2001 });
+  srv.resumeFor = (sid) => sid === "r1" ? { running: true,
+    pending: [{ admission_id: "admR", status: "started", display_kind: null }], execution_generation: 5 } : {};
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "r1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" }, beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(800);
+  check(doc.querySelectorAll("#log .msg.agent").length === 1 && !!doc.querySelector("#log .msg.agent .typing"),
+    "r1: один живой пузырь с «печатает»");
+  const P = win.eval("loadSession('r2')");
+  await sleep(600);
+  check(doc.getElementById("log").textContent.includes("другой ответ"), "перешли в r2");
+  check(win.eval("S.runs.has('r1')") === true, "r1 остался живым прогоном в фоне (detached)");
+  const orig = srv.fetch;
+  srv.fetch = async (url, opts) => { if (String(url).includes("/messages")) await sleep(400); return orig(url, opts); };
+  win.eval("loadSession('r1')");
+  await sleep(40);
+  check(doc.getElementById("log").textContent.includes("погнали"), "кэш ленты r1 отрисован сразу, до ответа сети");
+  check(!!doc.querySelector("#log .msg.agent .typing"), "живой пузырь (точки «печатает») вернулся сразу");
+  await sleep(700);
+  const txt = doc.getElementById("log").textContent;
+  check(txt.includes("погнали") && txt.includes("сейчас"), "после свежей истории шаги на месте");
+  check(doc.querySelectorAll("#log .msg.agent").length === 1, "идущий ход — ровно один пузырь (без дублей)", doc.querySelectorAll("#log .msg.agent").length);
+  check(!!doc.querySelector("#log .msg.agent .typing"), "«печатает» на месте и после перечитки");
   dom.window.close();
 }
 
@@ -1282,6 +1369,8 @@ async function s19_project_edit_name_and_color() {
   await s22_chips_history_and_live_sync();
   await s23_live_parts_and_segment_sync();
   await s24_chip_previews_and_final_no_dup();
+  await s25_resume_adopt_single_turn_bubble();
+  await s26_switch_cache_and_live_reattach();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
