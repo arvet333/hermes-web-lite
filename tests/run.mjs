@@ -599,6 +599,66 @@ async function s12_steer_passes_generation() {
   dom.window.close();
 }
 
+function hhRows(srv, sid, turns) {
+  for (let i = 0; i < turns; i++) {
+    srv.addMsg(sid, { id: i * 5 + 1, role: "user", content: "вопрос " + i, timestamp: 1000 + i });
+    srv.addMsg(sid, { id: i * 5 + 2, role: "assistant", content: "", timestamp: 1000 + i });
+    srv.addMsg(sid, { id: i * 5 + 3, role: "tool", tool_call_id: "c" + i, tool_name: "terminal", content: '{"output":"ok"}', timestamp: 1000 + i });
+    srv.addMsg(sid, { id: i * 5 + 4, role: "tool", tool_call_id: "c" + i + "b", tool_name: "terminal", content: '{"output":"ok"}', timestamp: 1000 + i });
+    srv.addMsg(sid, { id: i * 5 + 5, role: "assistant", content: "ответ " + i, timestamp: 1000 + i });
+  }
+}
+
+async function s13_history_counts_visible_bubbles() {
+  console.log("\n13. история: добираем старые страницы до ~30 ВИДИМЫХ пузырей (тул-колы не считаются)");
+  const srv = makeServer();
+  srv.addSession("hh", "Длинный чат");
+  hhRows(srv, "hh", 20);
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, {
+    url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_sess: "hh", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install,
+  });
+  const win = W(dom), doc = win.document;
+  await sleep(1200);
+  const pages = srv.requests.filter(r => r.path.startsWith("/api/sessions/hh/messages")).length;
+  const bubbles = doc.querySelectorAll("#log .msg").length;
+  check(pages >= 2, "догружены старые страницы (запросов /messages ≥ 2)", pages);
+  check(bubbles >= 30, "в ленте ≥ 30 пузырей (а не 7–8 из 60 строк)", bubbles);
+  check(win.eval("histMsgs.length") === 100, "загружена вся история (100 строк)", win.eval("histMsgs.length"));
+  check(!doc.querySelector("#log .more button"), "старее ничего нет — кнопка не нужна", doc.querySelector("#log .more button"));
+  dom.window.close();
+}
+
+async function s14_autoload_older_on_scroll_top() {
+  console.log("\n14. автодогрузка: прокрутка к верху сама догружает предыдущую порцию");
+  const srv = makeServer();
+  srv.addSession("hh2", "Длинный чат 2");
+  hhRows(srv, "hh2", 40);
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, {
+    url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_sess: "hh2", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install,
+  });
+  const win = W(dom), doc = win.document;
+  await sleep(1200);
+  const before = doc.querySelectorAll("#log .msg").length;
+  const rowsBefore = win.eval("histMsgs.length");
+  check(win.eval("histMore") === true, "история загружена не вся — есть ещё", rowsBefore);
+  const logEl = doc.getElementById("log");
+  logEl.scrollTop = 0;
+  logEl.dispatchEvent(new win.Event("scroll"));
+  await sleep(1800);
+  const after = doc.querySelectorAll("#log .msg").length;
+  const rowsAfter = win.eval("histMsgs.length");
+  check(rowsAfter > rowsBefore, "при скролле к верху догрузились старые строки", rowsBefore + " -> " + rowsAfter);
+  check(after > before, "и пузырей стало больше", before + " -> " + after);
+  check(win.eval("histMore") === false, "дошли до начала истории — кнопок/догрузки больше нет");
+  dom.window.close();
+}
+
 (async () => {
   await s1_boot_and_chips();
   await s2_run_and_steer();
@@ -612,6 +672,8 @@ async function s12_steer_passes_generation() {
   await s10_telegram_session_goes_ws();
   await s11_api_session_falls_back_to_rest();
   await s12_steer_passes_generation();
+  await s13_history_counts_visible_bubbles();
+  await s14_autoload_older_on_scroll_top();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

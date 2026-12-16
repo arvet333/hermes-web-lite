@@ -280,7 +280,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 57";
+const BUILD = "ver: 58";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -761,7 +761,17 @@ function grabEnd(){
   /* после отпускания инерция ещё едет: решаем не в момент touchend, а когда встало */
   touchT = setTimeout(() => { touching = false; S.stick = nearBottom(); }, 260);
 }
-log.addEventListener("scroll", () => { if (!touching) S.stick = nearBottom(); }, { passive: true });
+let autoOlderAt = 0;
+log.addEventListener("scroll", () => {
+  if (!touching) S.stick = nearBottom();
+  /* автодогрузка у верха вместо тычка в «Показать раньше»; пауза 600 мс — чтобы
+     перерисовка после самой подгрузки не запускала следующую по кругу */
+  if (log.scrollTop < 140 && histMore && !histBusy && logOwner === S.sessionId
+      && Date.now() - autoOlderAt > 600){
+    autoOlderAt = Date.now();
+    loadOlder();
+  }
+}, { passive: true });
 for (const ev of ["touchstart", "pointerdown"]) log.addEventListener(ev, grabStart, { passive: true });
 for (const ev of ["touchend", "touchcancel", "pointerup", "pointercancel"]) log.addEventListener(ev, grabEnd, { passive: true });
 /* картинки дорисовывают высоту уже после замера — иначе лента остаётся выше конца */
@@ -1816,8 +1826,18 @@ async function newSession(){
 const loadPending = new Map();
 const loadAgain = new Set();
 
-/* окно истории: сколько сообщений держим в ленте и сколько добираем кнопкой */
-const HIST_PAGE = 60;
+/* окно истории. Страница режется по СТРОКАМ таблицы, а в ленту рисуются только
+   user/assistant с текстом: среди строк полно тул-вызовов и результатов (у нас на 60
+   строк — 7–8 пузырей). Поэтому старые страницы добираем, пока не наберём примерно
+   HIST_VISIBLE видимых пузырей — и при открытии чата, и в «Показать раньше»/автодогрузке. */
+const HIST_PAGE = 60;      /* строк за один запрос */
+const HIST_VISIBLE = 30;   /* видимых пузырей добираем за раз */
+function visibleRow(m){
+  if (!m || (m.role !== "user" && m.role !== "assistant")) return false;
+  const raw = typeof m.content === "string" ? m.content : "";
+  return raw.trim().length > 0;
+}
+const msgKey = (m) => (m.id != null ? "id:" + m.id : "ts:" + m.timestamp + ":" + m.role);
 let histMsgs = [];       /* загруженные сообщения текущей сессии, по возрастанию */
 let histMore = false;    /* выше есть ещё страницы */
 let histSid = "";        /* для какой сессии накоплено */
@@ -1831,7 +1851,7 @@ function sigOf(msgs){
 /* новые сообщения приходят сверху стека — склеиваем по id, страница важнее старой копии */
 function mergeMsgs(oldList, page){
   const byId = new Map();
-  const key = (m) => (m.id != null ? "id:" + m.id : "ts:" + m.timestamp + ":" + m.role);
+  const key = msgKey;
   for (const m of oldList) byId.set(key(m), m);
   for (const m of page) byId.set(key(m), m);
   return [...byId.values()].sort((a, b) => {
@@ -1911,11 +1931,25 @@ async function loadSessionNow(id, opts){
       if (!silent){ log.innerHTML = ""; logOwner = null; }
     } else {
       const data = await r.json();
-      const page = data.data || [];
+      let page = data.data || [];
+      let more = page.length > 0 && page.length >= pageSize;
       markSeen(id);   /* история реально пришла — только теперь «прочитано» */
+      /* 60 строк могут дать 7 пузырей (остальное — тул-вызовы): догружаем старые
+         страницы, пока не наберём ~HIST_VISIBLE видимых или не кончится история */
+      let vis = page.filter(visibleRow).length, guard = 0;
+      while (!silent && more && vis < HIST_VISIBLE && guard++ < 8){
+        const rr = await api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${HIST_PAGE}&offset=${page.length}&order=latest`,
+          { headers: authHeaders() }).catch(() => null);
+        if (!rr || !rr.ok) break;
+        const olderPage = ((await rr.json()).data || []);
+        if (!olderPage.length){ more = false; break; }
+        page = olderPage.concat(page);
+        more = olderPage.length >= HIST_PAGE;
+        vis += olderPage.filter(visibleRow).length;
+      }
       histMsgs = (!silent || histSid !== id) ? page : mergeMsgs(histMsgs, page);
       histSid = id;
-      histMore = page.length > 0 && page.length >= pageSize;
+      histMore = more && page.length > 0;
       const sig = sigOf(histMsgs);
       const known = histSig[id];
       finished = true; clearTimeout(spinT); dropBar();
@@ -1974,31 +2008,39 @@ async function loadSessionNow(id, opts){
   pinBottom();
 }
 
-/* «Показать раньше»: предыдущая страница с конца, вставка сверху без скачка */
+/* «Показать раньше» и автодогрузка у верха: предыдущая порция, пока не наберётся
+   ~HIST_VISIBLE видимых пузырей; вставка сверху без скачка (renderAnchor). */
 async function loadOlder(){
   const sid = S.sessionId;
   if (!sid || !histMore || histBusy) return;
   histBusy = true;
-  const offset = histMsgs.length;
   try {
-    const r = await api(`/api/sessions/${encodeURIComponent(sid)}/messages?limit=${HIST_PAGE}&offset=${offset}&order=latest`,
-      { headers: authHeaders() });
-    if (!r.ok){ toast("Раньше: HTTP " + r.status); return; }
-    const d = await r.json();
-    const page = d.data || [];
-    const seen = new Set(histMsgs.map(m => (m.id != null ? "id:" + m.id : "ts:" + m.timestamp + ":" + m.role)));
-    const older = page.filter(m => !seen.has(m.id != null ? "id:" + m.id : "ts:" + m.timestamp + ":" + m.role));
-    if (!older.length){
-      histMore = false;
+    let more = histMore, added = 0, guard = 0, gotAny = false;
+    while (more && added < HIST_VISIBLE && guard++ < 8){
+      const offset = histMsgs.length;
+      const r = await api(`/api/sessions/${encodeURIComponent(sid)}/messages?limit=${HIST_PAGE}&offset=${offset}&order=latest`,
+        { headers: authHeaders() });
+      if (!r.ok){ toast("Раньше: HTTP " + r.status); break; }
+      const d = await r.json();
+      const page = d.data || [];
+      if (!page.length){ more = false; break; }
+      const seen = new Set(histMsgs.map(msgKey));
+      const older = page.filter(m => !seen.has(msgKey(m)));
+      more = page.length >= HIST_PAGE;
+      if (!older.length) break;
+      histMsgs = older.concat(histMsgs);
+      added += older.filter(visibleRow).length;
+      gotAny = true;
+    }
+    histMore = more && histMsgs.length > 0;
+    if (gotAny){
+      histSig[sid] = sigOf(histMsgs);
+      renderAnchor = Math.max(0, log.scrollHeight - log.scrollTop);   /* держим позицию чтения */
+      renderHistory(histMsgs, false, histMore);
+    } else {
       const b = log.querySelector(".more");
       if (b) b.remove();
-      return;
     }
-    histMsgs = older.concat(histMsgs);
-    histMore = page.length >= HIST_PAGE;
-    histSig[sid] = sigOf(histMsgs);
-    renderAnchor = Math.max(0, log.scrollHeight - log.scrollTop);   /* держим позицию чтения */
-    renderHistory(histMsgs, false, histMore);
   } catch (e){
     toast("Раньше не загрузилось: " + e.message);
   } finally {
