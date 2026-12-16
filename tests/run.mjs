@@ -180,10 +180,13 @@ function makeGateway(srv) {
       if (m.method === "session.steer") return this._reply(m.id, { status: "queued", text: m.params.text,
         execution_generation: m.params.execution_generation });
       if (m.method === "session.list") {
+        /* как настоящий гейтвей: stored-фид НЕ отдаёт сессии, которые сейчас «смотрят» (они в live) */
         const stored = m.params && m.params.scope === "stored";
         const picker = !!(m.params && m.params.picker);
+        const liveOnly = srv.liveOnly || new Set();
+        const list = srv.sessions.filter(x => !stored || !liveOnly.has(x.id));
         return this._reply(m.id, { scope: stored ? "stored" : "live", next_cursor: null,
-          sessions: srv.sessions.map(x => Object.assign({ id: x.id, session_id: x.id, title: x.title || "",
+          sessions: list.map(x => Object.assign({ id: x.id, session_id: x.id, title: x.title || "",
             source: x.source || "api_server", started_at: x.started_at || 0,
             message_count: (srv.messages[x.id] || []).length, running: !!x.running },
             picker ? { last_active_at: x.last_active || 0, preview: "", last_reply: "" } : {})) });
@@ -779,13 +782,25 @@ async function s17_list_via_ws() {
   check(!!row1 && (row1.textContent || "").includes("Первый чат"),
     "первой стоит свежая по last_active_at строка (а не по started_at)", row1 && row1.textContent.slice(0, 40));
 
+  /* сессия, которую сейчас смотрит другой клиент, есть только в live-фиде (stored её не отдаёт):
+     список обязан её показывать (иначе она «мигает» и пропадает) */
+  srv.liveOnly = new Set(["a4"]);
+  srv.addSession("a4", "Открыт в другом клиенте", { started_at: 4000, last_active: 9500, source: "local" });
+  srv.addMsg("a4", { id: 4, role: "user", content: "тут", timestamp: 3000 });
+  await ev(dom, "loadSessionList()");
+  await sleep(350);
+  const hasA4 = [...doc.querySelectorAll("#sessions .srow")].some(e => (e.textContent || "").includes("Открыт в другом клиенте"));
+  check(hasA4, "сессия из live-фида (открыта в другом клиенте) не пропадает", [...doc.querySelectorAll("#sessions .srow")].map(e => (e.textContent || "").slice(0, 20)));
+  check([...doc.querySelectorAll("#sessions .srow")][0].textContent.includes("Открыт в другом клиенте"),
+    "и стоит по last_active_at сверху");
+
   /* sessions.changed -> список обновляется сам */
   srv.addSession("a3", "Третий чат"); srv.addMsg("a3", { id: 3, role: "user", content: "три", timestamp: 3000 });
   srv.sessions.find(x => x.id === "a1").running = true;
   gw.emit({ type: "sessions.changed", payload: { profiles: ["default"],
     changes: [{ profile: "default", seq: 1, session_ids: ["a3"] }] } });
   await sleep(4800);   /* session.list троттлится: не чаще раза в 4 с (он стоит ~1.3 с на сервере) */
-  check(doc.querySelectorAll("#sessions .srow").length === 3, "по sessions.changed строка добавилась сама", doc.querySelectorAll("#sessions .srow").length);
+  check(doc.querySelectorAll("#sessions .srow").length === 4, "по sessions.changed строка добавилась сама", doc.querySelectorAll("#sessions .srow").length);
   check(win.eval("S.busy.has('a1')") === true, "running из session.list попал в S.busy (точка «в работе»)", win.eval("[...S.busy]"));
   check(!!doc.querySelector("#sessions .dot.run") || win.eval("S.runs.has('a1')"),
     "в списке есть жёлтая точка «в работе»");
@@ -799,7 +814,7 @@ async function s17_list_via_ws() {
   const sid = win.eval("S.sessionId");
   check(String(sid).startsWith("local-"), "новый chat создан", sid);
   const hasRow = [...doc.querySelectorAll("#sessions .srow")].some(e => (e.textContent || "").includes("Новый чат"));
-  check(hasRow && doc.querySelectorAll("#sessions .srow").length === 4,
+  check(hasRow && doc.querySelectorAll("#sessions .srow").length === 5,
     "строка нового чата в списке сразу, без ожидания session.list", doc.querySelectorAll("#sessions .srow").length);
   dom.window.close();
 }

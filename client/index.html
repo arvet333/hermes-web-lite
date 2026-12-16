@@ -306,7 +306,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 67";
+const BUILD = "ver: 68";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -2263,22 +2263,30 @@ function wsRow(s){
   };
 }
 async function wsSessionsList(){
-  /* stored — все сессии из базы (как /api/sessions?limit=120), сортировка по последней активности.
-     live — кто реально «в работе» сейчас: running в stored-строке не актуален (проверено). */
-  /* limit 60: 60 строк ≈ 1.3–1.4 с, 200 строк ≈ 4 с (замер), показываем всё равно топ-60.
-     picker:true ОБЯЗАТЕЛЕН — без него в строках нет last_active_at (и preview/last_reply),
-     и сортировка/даты в списке ломаются (у нас так пропала открытая сессия: сортировка
-     ушла на started_at и строка выпала из топ-60). По времени picker ±0.1 с. */
+  /* Гейтвей делит сессии на ДВА фида, и один и тот же чат «мигает» между ними:
+     stored — сессии из базы, которые сейчас никто не смотрит (закрытые/без зрителей);
+     live   — смонтированные в памяти, которые прямо сейчас смотрит кто-то (открыт чат
+     на другом устройстве/в другом клиенте/идёт ход). Раньше брали только stored →
+     открытая где-то ещё сессия пропадала из списка и через время возвращалась
+     (проверено: один и тот же вызов то отдавал local-1e45, то нет). Поэтому берём ОБА
+     и склеиваем: stored (limit 60, свежие по last_active) + live (все смонтированные,
+     до 200) — live-строки дают и running (в stored-строке он врёт), и «висящие» чаты.
+     picker:true обязателен в обоих (иначе нет last_active_at → сортировка падает на
+     started_at). Замер: 60 stored-строк ≈ 1.3–1.4 с, live обычно 3–10 строк — дёшево. */
   const r = await rpc("session.list", { scope: "stored", limit: 60, picker: true }, 25000);
   const rows = ((r && r.sessions) || []).map(wsRow);
+  const byId = new Map(rows.map(x => [x.id, x]));
   try {
-    const lv = await rpc("session.list", { limit: 200 }, 15000);
-    const live = new Map(((lv && lv.sessions) || []).map(x => [x.session_id || x.id, x]));
-    for (const row of rows){
-      const l = live.get(row.id);
-      row.running = !!(l && l.running);
+    const lv = await rpc("session.list", { limit: 200, picker: true }, 15000);
+    for (const x of (lv && lv.sessions) || []){
+      const row = wsRow(x);
+      if (!row.id) continue;
+      const has = byId.get(row.id);
+      if (has){ has.running = row.running; continue; }
+      /* api_server-сессии stored-фид не показывает (у них свой restore) — не тянем их и из live */
+      if (String(row.source || "").toLowerCase() === "api_server") continue;
+      byId.set(row.id, row); rows.push(row);
     }
-    for (const [id, l] of live){ if (l.running && !rows.some(x => x.id === id)) rows.unshift(wsRow(l)); }
   } catch {}
   return rows;
 }
