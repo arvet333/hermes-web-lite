@@ -238,3 +238,26 @@
   `last_active_at`; без picker — нет). live обычно 3–10 строк, дёшево.
 - Тест 17: `srv.liveOnly` — фейковый stored-фид не отдаёт a4, live отдаёт; список обязан
   её показать и поставить по last_active_at. 108 ok, 0 fail.
+
+## История: сервисные уведомления и «на ходу» (ver 69–70, 16.12)
+
+- Гейтвей персистит сервисные ходы (фоновый процесс/делегация) как role=user с
+  `display_kind`: `internal_notification` (и `process_complete` / `async_delegation_complete`,
+  см. `agent/turn_empty_response.py::_MACHINERY_DISPLAY_KINDS`). В ленту они попадать не
+  должны: `machineryRow(m)` (MACHINERY_KINDS) → `visibleRow()` false и фильтр в
+  `renderHistory`; в WS сервисный ход не подхватывается: в `wsForeignAdopt` при
+  `message.start` с machinery display_kind admission_id кладётся в `WST.svcAdm` и все
+  события этого хода глушатся (display_kind есть только у message.start).
+- Сообщения «на ходу» (steer) в базе: `display_kind: "steer"` + обёртка
+  `[OUT-OF-BAND USER MESSAGE — …] … [/OUT-OF-BAND USER MESSAGE]` (cleanText срезает).
+  `renderHistory` теперь ставит класс `steer` (CSS `.msg.user.steer::before` — «на ходу»)
+  по display_kind=steer или префиксу обёртки — до этого метка была только у живого
+  steer() и пропадала после перечитки истории.
+- Порядок: steer-строка лежит в базе по времени отправки (посреди хода, между tool-строками),
+  поэтому после reload встаёт не в низ, как в живом виде, а на своё место — с меткой это ок.
+- «Пропала кнопка стоп» (до ver 67): если ход начат из Telegram, а клиент старый — ctx не
+  было, send() шёл новым POST /v1/runs → гейтвей превращал в OOB-уточнение, а локальный
+  прогон «завершался» → S.runs пуст → стоп исчезал. С ver 67 чужой ctx есть, send() идёт
+  `session.steer`, ctx жив → стоп на месте (тест 21).
+- Тест 21 (всё вместе): фильтр internal_notification, метка steer, steer в чужом ходе с
+  execution_generation и живым ctx/«стоп», сервисный WS-ход не рисуется. Итог 123 ok, 0 fail.

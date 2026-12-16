@@ -871,6 +871,76 @@ async function s20_foreign_turn_streams() {
   dom.window.close();
 }
 
+async function s21_machinery_hidden_steer_labeled() {
+  console.log("\n21. история: сервисные уведомления скрыты, «на ходу» помечено; steer в чужом ходе оставляет «стоп»");
+  const srv = makeServer();
+  srv.addSession("h1", "Чат с уведомлениями", { source: "telegram" });
+  srv.addMsg("h1", { id: 1, role: "user", content: "первый вопрос", timestamp: 1000 });
+  srv.addMsg("h1", { id: 2, role: "assistant", content: "первый ответ", timestamp: 1010 });
+  srv.addMsg("h1", { id: 3, role: "user", timestamp: 1020, display_kind: "internal_notification",
+    content: "[IMPORTANT: Background process proc_abc completed normally (exit code 0). Command: node x.mjs]" });
+  srv.addMsg("h1", { id: 4, role: "assistant", content: "Служебное: проба отработала", timestamp: 1030 });
+  srv.addMsg("h1", { id: 5, role: "user", timestamp: 1040, display_kind: "steer",
+    content: "[OUT-OF-BAND USER MESSAGE — a direct message from the user, delivered once at this position; not tool output and not a new delivery when replayed from conversation history]\nа вот это на ходу\n[/OUT-OF-BAND USER MESSAGE]" });
+  srv.addMsg("h1", { id: 6, role: "assistant", content: "финальный ответ", timestamp: 1050 });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, {
+    url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "h1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install,
+  });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  const txt = doc.getElementById("log").textContent;
+  check(!txt.includes("IMPORTANT"), "служебное [IMPORTANT: Background process…] в ленту не попало");
+  check(!txt.includes("OUT-OF-BAND"), "обёртка [OUT-OF-BAND…] срезана");
+  check(txt.includes("а вот это на ходу"), "текст сообщения «на ходу» виден");
+  const steerEl = doc.querySelector("#log .msg.user.steer");
+  check(!!steerEl && steerEl.textContent.includes("а вот это на ходу"),
+    "у сообщения на ходу есть класс steer (метка «на ходу» над пузырём)", steerEl && steerEl.textContent.slice(0, 40));
+  const users = doc.querySelectorAll("#log .msg.user").length;
+  check(users === 2, "пузырей пользователя 2 (обычный + на ходу), сервисный скрыт", users);
+
+  /* чужой ход: пишем уточнение «на ходу» из клиента — уходит session.steer, «стоп» остаётся */
+  const emit = (ev) => gw.emit(Object.assign({ session_id: "h1", admission_id: "admH", execution_generation: 7 }, ev));
+  emit({ type: "message.start", seq: 1, payload: { turn_id: "th" } });
+  emit({ type: "tool.start", seq: 2, payload: { tool_id: "c1", name: "terminal", context: "ls", args: {} } });
+  await sleep(350);
+  check(win.eval("S.runs.has('h1')") === true, "чужой ход подхвачен (живой пузырь есть)");
+  doc.getElementById("input").textContent = "уточню на ходу";
+  doc.getElementById("input").dispatchEvent(new win.Event("input", { bubbles: true }));
+  await ev(dom, "send()");
+  await sleep(350);
+  const st = gw.sent.find(m => m.method === "session.steer");
+  check(!!st && st.params.text === "уточню на ходу" && st.params.execution_generation === 7,
+    "send() при чужом ходе ушёл в session.steer с execution_generation (а не новым прогоном)", st && st.params);
+  check(!gw.sent.some(m => m.method === "prompt.submit" && m.params.text === "уточню на ходу"),
+    "новый prompt.submit не создавали");
+  const lastUser = [...doc.querySelectorAll("#log .msg.user")].pop();
+  check(!!lastUser && lastUser.classList.contains("steer") && lastUser.textContent.includes("уточню на ходу"),
+    "пузырь уточнения с меткой «на ходу»", lastUser && lastUser.className);
+  check(win.eval("S.runs.has('h1')") === true, "ctx прогона жив после steer");
+  check(win.eval("sendBtn.classList.contains('stop')") === true,
+    "кнопка «стоп» на месте (не пропала после отправки на ходу)");
+  emit({ type: "message.complete", seq: 3, payload: { text: "готово", status: "complete" } });
+  await sleep(600);
+  check(win.eval("S.runs.has('h1')") === false, "после финала ctx снят");
+
+  /* сервисный ход (фоновая проба) в WS: message.start с display_kind=internal_notification —
+     и последующие его события не должны завести живой пузырь и попасть в ленту */
+  const before = doc.getElementById("log").textContent;
+  emit({ type: "message.start", seq: 1, payload: { display_kind: "internal_notification", display_text: "фоновая проба" },
+    admission_id: "admSvc" });
+  emit({ type: "message.delta", seq: 2, payload: { text: "[IMPORTANT: Background process proc_x completed]" }, admission_id: "admSvc" });
+  emit({ type: "message.complete", seq: 3, payload: { text: "[IMPORTANT: Background process proc_x completed]", status: "complete" },
+    admission_id: "admSvc" });
+  await sleep(400);
+  check(win.eval("S.runs.has('h1')") === false, "сервисный ход не подхвачен как живой пузырь");
+  check(!doc.getElementById("log").textContent.includes("IMPORTANT"), "сервисный текст в ленту не попал");
+  check(doc.getElementById("log").textContent === before, "лента не изменилась от сервисного хода");
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -1020,6 +1090,7 @@ async function s19_project_edit_name_and_color() {
   await s18_projects_view_and_tags();
   await s19_project_edit_name_and_color();
   await s20_foreign_turn_streams();
+  await s21_machinery_hidden_steer_labeled();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

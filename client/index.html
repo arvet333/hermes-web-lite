@@ -306,7 +306,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 68";
+const BUILD = "ver: 70";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -354,6 +354,7 @@ const WST = {
   bySid: new Map(),         /* session_id -> runId */
   sreq: new Map(),          /* id серверного запроса -> {id, kind, sid, qid, questions} */
   execGen: new Map(),       /* session_id -> execution_generation (нужен session.steer/respond) */
+  svcAdm: new Set(),        /* admission_id сервисных ходов (internal_notification и пр.) — в ленту не рисуем */
 };
 
 function wsUrl(){
@@ -510,6 +511,11 @@ function wsForeignAdopt(ev){
   if (!FOREIGN_EVENTS.has(ev.type)) return false;
   const ad = ev.admission_id;
   if (typeof ad !== "string" || !ad) return false;
+  /* сервисный ход (фоновый процесс и т.п.): display_kind приходит только в message.start —
+     запоминаем admission и глушим весь ход, иначе его message.delta/tool.start подхватились бы */
+  if (ev.type === "message.start" && machineryRow(ev.payload)){ WST.svcAdm.add(ad); return false; }
+  if (WST.svcAdm.has(ad)) return false;
+  if (machineryRow(ev.payload)) return false;
   if (WST.runs.get(ad)) return false;    /* транспорт этого хода уже заведён (обрыв/реплей) */
   wsForeignRun(sid, ad);
   return true;
@@ -1043,7 +1049,7 @@ function renderHistory(msgs, animate, more){
      и сбитый порядок. Поэтому такие ответы из истории выкидываем до конца прогона. */
   const liveCtx = S.runs.get(S.sessionId);
   const liveFrom = (liveCtx && !liveCtx.done && liveCtx.startedAt) ? liveCtx.startedAt / 1000 : 0;
-  const shownMsgs = (msgs || []).filter(m => !(liveFrom && m.role === "assistant"
+  const shownMsgs = (msgs || []).filter(m => !machineryRow(m) && !(liveFrom && m.role === "assistant"
     && typeof m.timestamp === "number" && m.timestamp >= liveFrom - 1));
   const chipsById = chipsFromHistory(shownMsgs);
   /* Один ход = один пузырь с чипами, как в живом виде: у хода бывает 4–10 ассистентских
@@ -1070,6 +1076,11 @@ function renderHistory(msgs, animate, more){
     /* ответ без текста (весь ход — тулколы) не выбрасываем, если к нему есть чипы */
     if (!text && !(chips && chips.length)) return;
     const el = bubble(m.role === "user" ? "user" : "agent");
+    /* «на ходу» (уточнение в идущий ход): в базе это display_kind=steer с обёрткой
+       [OUT-OF-BAND USER MESSAGE …] — cleanText её срезает, а метку над пузырём
+       (CSS .msg.user.steer::before) возвращаем здесь, иначе после перечитки истории
+       индикатор пропадал (живой steer() метку ставил, история — нет). */
+    if (m.role === "user" && (m.display_kind === "steer" || /^\[OUT-OF-BAND USER MESSAGE/.test(raw))) el.classList.add("steer");
     if (chips && chips.length){
       const box = document.createElement("div");
       box.className = "tools";
@@ -1986,8 +1997,15 @@ const HIST_OPEN = 100;     /* строк в первом запросе при �
 const HIST_RENDER = 60;    /* больше стольких пузырей сразу не рисуем */
 const HIST_PAGE = 60;      /* строк за один запрос автодогрузки */
 const HIST_VISIBLE = 30;   /* видимых пузырей добираем за раз */
+/* Служебные строки-уведомления (фоновый процесс, асинхронная делегация) — не сообщения
+   человека: гейтвей пишет их role=user с display_kind, REST отдаёт это поле. В ленте им
+   не место (в чат «подтянулось [IMPORTANT: Background process …]»). Набор — как в
+   agent/turn_empty_response.py::_MACHINERY_DISPLAY_KINDS. */
+const MACHINERY_KINDS = new Set(["internal_notification", "process_complete", "async_delegation_complete"]);
+function machineryRow(m){ return !!(m && m.display_kind && MACHINERY_KINDS.has(String(m.display_kind))); }
 function visibleRow(m){
   if (!m || (m.role !== "user" && m.role !== "assistant")) return false;
+  if (machineryRow(m)) return false;
   const raw = typeof m.content === "string" ? m.content : "";
   return raw.trim().length > 0;
 }
