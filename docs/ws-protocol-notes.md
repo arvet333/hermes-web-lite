@@ -194,3 +194,30 @@
   не затирается). Тест 19.
 - (ver 66) Метка-пилюля показывает имя проекта как есть: без `#` и без замены пробелов на `-`
   («Веб клиент»). Заголовок открытого проекта в шторке — тоже просто имя (без `#`).
+
+## Чужой ход в открытом чате — живой стрим (ver 67, 16.12)
+
+- Раньше: подписка `session.resume` делалась только при своей отправке (`wsSub` в
+  `prompt.submit`), события без локального run отбрасывались. Ход с другого устройства
+  (телефон/планшет/Telegram) был виден только по списку: «печатает» с задержкой
+  (session.list ≤4 с + ~1.3 с), чипы/текст — разом после конца (busy→idle → silent reload).
+- Теперь: `loadSessionNow` подписывается на открытый чат (`wsSub(id)`, идемпотентно;
+  после реконнекта `wsOnReady` переподписывает; старые api_* → 4001, тихо игнорим).
+- `wsOnEvent`: если события хода пришли для открытого чата без своего ctx и в конверте есть
+  `admission_id` (message.start/message.delta/tool.start/tool.complete/message.complete/
+  message.interim/agent.step/status.update) → `wsForeignRun`: `mkRun(sid, admission_id)` +
+  свой ctx (тот же, что в send()) + `streamUntilDone`. Т.е. тот же конвейер кадров
+  (`frame()` → `sseFromRun` → `streamEvents`), только без POST /v1/runs.
+- По контракту конверт события несёт `admission_id` и `execution_generation` (проверено
+  вживую: tool.start/tool.complete/agent.step с ad=…, gen=47 при подписке на телеграмный ход).
+- Финал: message.complete → runFinish → streamUntilDone выходит → снимаем ctx, ставим
+  S.finishedAt/markDone/markSeen, через ~1.2 с принудительный silent-перечет истории
+  (`histSig[sid]=null`) — подтягивает сообщение с другого устройства и полный ход.
+- Stop/steer/approval работают и для чужого ctx: runId = admission_id, wsSidOfRun находит sid
+  через WST.runs.
+- Побочно: `applyBusyFromList` при busy→idle теперь зовёт `clearBusyMark()` (как старый
+  syncLive), иначе точки-заглушка могли зависнуть.
+- Тест 20 (фейковый гейтвей): session.resume на открытый чат, bubble без POST, чип и текст
+  на лету, ✓ по tool.complete, снятие ctx, перечитка истории (сообщение «с телефона»),
+  старая история не задваивается. Живая проверка: подписка на свою же сессию из jsdom —
+  subs=1, runCtx=true, чип «sleep 10» с превью появился на лету, REST /v1/runs не вызывался.

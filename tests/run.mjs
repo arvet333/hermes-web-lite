@@ -804,6 +804,58 @@ async function s17_list_via_ws() {
   dom.window.close();
 }
 
+async function s20_foreign_turn_streams() {
+  console.log("\n20. ход с другого устройства в открытом чате: подписка, стрим и чипы на лету");
+  const srv = makeServer();
+  srv.addSession("f1", "Чат на двух устройствах", { source: "telegram" });
+  srv.addMsg("f1", { id: 1, role: "user", content: "старое", timestamp: 1000 });
+  srv.addMsg("f1", { id: 2, role: "assistant", content: "старый ответ", timestamp: 1010 });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, {
+    url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "f1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install,
+  });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  check(win.eval("WST.up") === true, "сокет поднялся");
+  check(gw.sent.some(m => m.method === "session.resume" && m.params.session_id === "f1"),
+    "открытый чат подписан на поток сессии (session.resume без нашего POST)", gw.sent.filter(m => m.method === "session.resume").map(m => m.params && m.params.session_id));
+  check(!srv.requests.some(r => r.path === "/v1/runs"), "REST /v1/runs не трогали");
+
+  /* телефон прислал сообщение: оно уже в базе, ход идёт (события с admission_id, как шлёт гейтвей) */
+  const adm = "admF1", nowS = Math.floor(Date.now() / 1000);
+  srv.addMsg("f1", { id: 3, role: "user", content: "вопрос с телефона", timestamp: nowS });
+  const emit = (ev) => gw.emit(Object.assign({ session_id: "f1", admission_id: adm, execution_generation: 7 }, ev));
+  emit({ type: "message.start", seq: 1, payload: { turn_id: "tf" } });
+  await sleep(300);
+  check(win.eval("S.runs.has('f1')") === true, "живой пузырь заведён без нашего POST (чужой ход)");
+  check(doc.querySelectorAll("#log .msg.agent .typing").length === 1, "в живом пузыре точки «печатает»");
+  emit({ type: "tool.start", seq: 2, payload: { tool_id: "c1", name: "terminal", context: "ls -la", args: {} } });
+  emit({ type: "message.delta", seq: 3, payload: { text: "смотрю " } });
+  await sleep(120);   /* перерисовка дельт троттлится 55 мс в streamEvents */
+  emit({ type: "message.delta", seq: 4, payload: { text: "файлы" } });
+  await sleep(400);
+  const chip = doc.querySelector("#log .chip");
+  check(!!chip && chip.textContent.includes("terminal") && chip.querySelector(".pv").textContent.includes("ls -la"),
+    "чип инструмента виден на лету (не после конца хода)", chip && chip.textContent);
+  check(doc.getElementById("log").textContent.includes("смотрю файлы"), "текст ответа стримится в ленту");
+  check(!doc.getElementById("log").textContent.includes("вопрос с телефона"), "историю до конца хода не перечитывали");
+  emit({ type: "tool.complete", seq: 5, payload: { tool_id: "c1", name: "terminal", is_error: false } });
+  emit({ type: "message.complete", seq: 6, payload: { text: "смотрю файлы — готово", status: "complete" } });
+  const tEnd = nowS + 2;
+  srv.addMsg("f1", { id: 4, role: "assistant", content: "смотрю файлы — готово", timestamp: tEnd });
+  await sleep(700);
+  check(win.eval("S.runs.has('f1')") === false, "после message.complete живой пузырь снят");
+  check(doc.getElementById("log").textContent.includes("смотрю файлы — готово"), "финальный текст в ленте");
+  check(!!doc.querySelector("#log .chip .tick"), "галочка ✓ на чипе после tool.complete");
+  await sleep(2100);
+  check(doc.getElementById("log").textContent.includes("вопрос с телефона"),
+    "после конца хода подтянулось сообщение с другого устройства (история перечитана)");
+  check(doc.getElementById("log").textContent.includes("старый ответ"), "старая история на месте (не задвоилась)");
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -952,6 +1004,7 @@ async function s19_project_edit_name_and_color() {
   await s17_list_via_ws();
   await s18_projects_view_and_tags();
   await s19_project_edit_name_and_color();
+  await s20_foreign_turn_streams();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

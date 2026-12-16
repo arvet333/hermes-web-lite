@@ -306,7 +306,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 66";
+const BUILD = "ver: 67";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -493,13 +493,85 @@ function termOf(outcome){
   if (o.includes("fail") || o.includes("error")) return "failed";
   return "completed";
 }
+/* ---- чужой ход в открытом чате (телефон/другое устройство/Telegram) ----
+   Раньше поток сессии мы слушали только когда сами отправляли (wsSub внутри prompt.submit):
+   ход с другого устройства виден не был — чипы и текст появлялись разом после конца.
+   Теперь открытый чат держит подписку (wsSub в loadSessionNow), а первое событие чужого
+   хода (message.start/tool.start/…) заводит такой же живой прогон, как у своего хода:
+   тот же mkRun + streamUntilDone, только без POST /v1/runs. */
+const FOREIGN_EVENTS = new Set(["message.start", "message.delta", "tool.start", "tool.complete",
+  "message.complete", "message.interim", "agent.step", "status.update"]);
+function wsForeignAdopt(ev){
+  if (!WS_API || WST.off) return false;
+  const sid = ev.session_id || "";
+  /* только открытый чат (на него и подписка), только если своего прогона нет */
+  if (!sid || sid !== S.sessionId) return false;
+  if (S.runs.has(sid) || S.attaching.has(sid)) return false;
+  if (!FOREIGN_EVENTS.has(ev.type)) return false;
+  const ad = ev.admission_id;
+  if (typeof ad !== "string" || !ad) return false;
+  if (WST.runs.get(ad)) return false;    /* транспорт этого хода уже заведён (обрыв/реплей) */
+  wsForeignRun(sid, ad);
+  return true;
+}
+function wsForeignRun(sid, admissionId){
+  mkRun(sid, admissionId);                /* транспорт: кадры -> sseFromRun */
+  const agentEl = document.createElement("div"); agentEl.className = "msg agent";
+  const toolsEl = document.createElement("div"); toolsEl.className = "tools";
+  const textEl = document.createElement("div");
+  const typingEl = typingNode();
+  agentEl.append(toolsEl, textEl, typingEl);
+  const ctx = { sid, runId: admissionId, abort: null, tools: [], done: false, whenDone: null,
+                userEl: null, agentEl, attached: true, seq: -1, text: "", gen: undefined,
+                startedAt: Date.now(), lastEvent: Date.now() };
+  ctx.toolsEl = toolsEl; ctx.textEl = textEl; ctx.typingEl = typingEl;
+  S.runs.set(sid, ctx);
+  if (sid === S.sessionId){
+    clearBusyMark();   /* отдельный «чужой» пузырь из точек больше не нужен — есть живой */
+    log.querySelectorAll(".msg.agent.busy, .typing.placeholder").forEach(n => n.remove());
+    log.appendChild(agentEl); scrollBottom(true); setRunning(true); flushCards();
+  }
+  wsForeignFinish(ctx, admissionId, textEl, toolsEl, typingEl);
+}
+async function wsForeignFinish(ctx, runId, textEl, toolsEl, typingEl){
+  const sid = ctx.sid;
+  try { await streamUntilDone(ctx, runId, textEl, toolsEl, typingEl); } catch {}
+  ctx.done = true;
+  dropCards(ctx);
+  if (S.runs.get(sid) === ctx) S.runs.delete(sid);
+  const tr = WST.runs.get(runId);
+  if (tr && tr.done){ if (WST.bySid.get(sid) === runId) WST.bySid.delete(sid); WST.runs.delete(runId); }
+  const watching = sid === S.sessionId && !$("drawer").classList.contains("open")
+    && document.visibilityState === "visible" && !ctx.detached;
+  S.finishedAt.set(sid, Date.now());
+  markDone(sid);
+  if (watching) markSeen(sid);
+  clearBusyMark();
+  refreshListIfOpen();
+  if (sid === S.sessionId){
+    setRunning(false);
+    refreshTitle();
+    /* финальный текст и чипы уже на экране; сообщение с другого устройства и полный
+       ход подтянем из истории чуть позже (база пишется в том же шаге, что и событие) */
+    setTimeout(() => {
+      if (S.sessionId !== sid || S.runs.has(sid) || pending || getText()) return;
+      histSig[sid] = null;
+      loadSession(sid, { silent: true });
+    }, 1200);
+  } else if (ctx.whenDone) ctx.whenDone();
+  updateSendButton();
+}
 function wsOnEvent(ev){
   const t = ev.type;
   if (t === "sessions.changed"){ wsListSyncSoon(); return; }   /* state.db изменилась — перечитать список */
   if (t === "platforms.changed") return;
   const sid = ev.session_id || "";
-  const rid = WST.bySid.get(sid);
-  const run = rid ? WST.runs.get(rid) : null;
+  let rid = WST.bySid.get(sid);
+  let run = rid ? WST.runs.get(rid) : null;
+  if (!run || run.done){
+    if (!wsForeignAdopt(ev)) return;
+    rid = WST.bySid.get(sid); run = rid ? WST.runs.get(rid) : null;
+  }
   if (!run || run.done) return;
   const s = typeof ev.seq === "number" ? ev.seq : 0;
   if (s && s <= run.gwSeq) return;
@@ -639,6 +711,8 @@ async function wsOnReady(){
       }
     } catch {}
   }
+  /* переподписка на открытый чат (соединение новое — подписки старого сброшены) */
+  if (S.sessionId) wsSub(S.sessionId).catch(() => {});
   /* свежий список — уже по сокету (после старта и после реконнекта) */
   loadSessionList();
   /* после реконнекта (сон/фон) база могла уйти вперёд — перечитать и открытый чат */
@@ -1969,6 +2043,9 @@ async function loadSessionNow(id, opts){
   const same = S.runs.get(id);
   if (same && !same.done){ same.detached = true; }
   S.sessionId = id; localStorage.setItem(LS.sess, id);
+  /* поток сессии — и для «чужого» хода: подписываемся на открытый чат (идемпотентно;
+     старые api_* гейтвей не резюмит — тихо игнорируем, у них остаётся список/откат) */
+  if (WS_API && WST.up && !WST.off) wsSub(id).catch(() => {});
   /* вложение не трогаем при фоновом обновлении: иначе приложенное фото исчезает,
      когда в это время заканчивается чужой прогон */
   if (!silent) clearAttach();
@@ -2220,6 +2297,7 @@ function applyBusyFromList(rows){
   /* чужой ход (телеграм/крон/другое устройство) только что закончился — перечитать открытый чат */
   const cur = S.sessionId;
   if (cur && prev.has(cur) && !busy.has(cur) && !S.runs.has(cur)){
+    clearBusyMark();
     const fresh = now - (S.finishedAt.get(cur) || 0) < FINISH_GRACE_MS;
     if (!pending && !getText() && !fresh) loadSession(cur, { silent: true });
   }
