@@ -280,7 +280,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 58";
+const BUILD = "ver: 59";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -764,8 +764,8 @@ function grabEnd(){
 let autoOlderAt = 0;
 log.addEventListener("scroll", () => {
   if (!touching) S.stick = nearBottom();
-  /* автодогрузка у верха вместо тычка в «Показать раньше»; пауза 600 мс — чтобы
-     перерисовка после самой подгрузки не запускала следующую по кругу */
+  /* автодогрузка у верха; пауза 600 мс — чтобы перерисовка после самой подгрузки
+     не запускала следующую по кругу */
   if (log.scrollTop < 140 && histMore && !histBusy && logOwner === S.sessionId
       && Date.now() - autoOlderAt > 600){
     autoOlderAt = Date.now();
@@ -909,17 +909,8 @@ function renderHistory(msgs, animate, more){
   renderTarget = frag;
   log.classList.add("bulk");
   suppressScroll = true;
-  /* История рисуется окном: 400 сообщений сразу — это секунды заморозки на телефоне.
-     «Показать раньше» догружает предыдущую страницу и сохраняет позицию чтения. */
-  if (more){
-    const box = document.createElement("div");
-    box.className = "more";
-    const b = document.createElement("button");
-    b.type = "button"; b.className = "act"; b.textContent = "Показать раньше";
-    b.addEventListener("click", loadOlder);
-    box.appendChild(b);
-    frag.appendChild(box);
-  }
+  /* История рисуется окном: сотни сообщений сразу — это секунды заморозки на телефоне.
+     Старые страницы догружает прокрутка к верху (кнопки нет). */
   /* Прогон, который идёт прямо сейчас, уже показан живым пузырём. Его сообщения в базу
      пишутся по шагам, и если нарисовать их ещё и историей, получится тот же текст дважды
      и сбитый порядок. Поэтому такие ответы из истории выкидываем до конца прогона. */
@@ -977,6 +968,8 @@ function renderHistory(msgs, animate, more){
     settle();
     log.classList.remove("bulk");
     suppressScroll = false;
+    /* лента не заполнила экран, а история ещё есть — добрать сразу: скроллить нечего */
+    if (histMore && !histBusy && log.clientHeight > 0 && log.scrollHeight <= log.clientHeight + 40) loadOlder();
     if (animate){
       try {
         log.animate([{ opacity: 0, transform: "translateY(7px)" },
@@ -1826,11 +1819,14 @@ async function newSession(){
 const loadPending = new Map();
 const loadAgain = new Set();
 
-/* окно истории. Страница режется по СТРОКАМ таблицы, а в ленту рисуются только
-   user/assistant с текстом: среди строк полно тул-вызовов и результатов (у нас на 60
-   строк — 7–8 пузырей). Поэтому старые страницы добираем, пока не наберём примерно
-   HIST_VISIBLE видимых пузырей — и при открытии чата, и в «Показать раньше»/автодогрузке. */
-const HIST_PAGE = 60;      /* строк за один запрос */
+/* Окно истории. Строки таблицы — не пузыри: в ленту идут только user/assistant с
+   текстом, остальное тул-вызовы/результаты (в «рабочем» чате 60 строк = 7–8 пузырей).
+   Открытие: ОДИН запрос на HIST_OPEN строк (быстро), но если в нём больше HIST_RENDER
+   видимых пузырей — старые отрезаем, их доберёт автодогрузка у верха (по HIST_PAGE строк
+   за запрос, пока не наберётся ~HIST_VISIBLE пузырей). Кнопки «Показать раньше» нет. */
+const HIST_OPEN = 100;     /* строк в первом запросе при открытии чата */
+const HIST_RENDER = 60;    /* больше стольких пузырей сразу не рисуем */
+const HIST_PAGE = 60;      /* строк за один запрос автодогрузки */
 const HIST_VISIBLE = 30;   /* видимых пузырей добираем за раз */
 function visibleRow(m){
   if (!m || (m.role !== "user" && m.role !== "assistant")) return false;
@@ -1912,7 +1908,7 @@ async function loadSessionNow(id, opts){
   }, 150);
   const dropBar = () => { if (barEl){ barEl.remove(); barEl = null; } };
   /* заголовок и история — параллельно: раньше это были два запроса подряд по ~0,7 с */
-  const pageSize = Math.min(500, (!silent && histSid !== id) ? HIST_PAGE : Math.max(HIST_PAGE, histMsgs.length));
+  const pageSize = Math.min(500, (!silent && histSid !== id) ? HIST_OPEN : Math.max(HIST_PAGE, histMsgs.length));
   try {
     const [meta, r] = await Promise.all([
       api(`/api/sessions/${encodeURIComponent(id)}`, { headers: authHeaders() }).catch(() => null),
@@ -1932,20 +1928,19 @@ async function loadSessionNow(id, opts){
     } else {
       const data = await r.json();
       let page = data.data || [];
-      let more = page.length > 0 && page.length >= pageSize;
+      const pg = data.pagination || {};
+      let more = (typeof pg.has_more === "boolean") ? pg.has_more
+        : (page.length > 0 && page.length >= pageSize);
       markSeen(id);   /* история реально пришла — только теперь «прочитано» */
-      /* 60 строк могут дать 7 пузырей (остальное — тул-вызовы): догружаем старые
-         страницы, пока не наберём ~HIST_VISIBLE видимых или не кончится история */
-      let vis = page.filter(visibleRow).length, guard = 0;
-      while (!silent && more && vis < HIST_VISIBLE && guard++ < 8){
-        const rr = await api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${HIST_PAGE}&offset=${page.length}&order=latest`,
-          { headers: authHeaders() }).catch(() => null);
-        if (!rr || !rr.ok) break;
-        const olderPage = ((await rr.json()).data || []);
-        if (!olderPage.length){ more = false; break; }
-        page = olderPage.concat(page);
-        more = olderPage.length >= HIST_PAGE;
-        vis += olderPage.filter(visibleRow).length;
+      /* болтливый чат (мало тул-колов): в 100 строках может быть >60 пузырей — старые
+         отрезаем, их доберёт автодогрузка; смещение потом считается от histMsgs.length */
+      if (page.filter(visibleRow).length > HIST_RENDER){
+        let vis = 0, cut = 0;
+        for (let i = page.length - 1; i >= 0; i--){
+          if (visibleRow(page[i])) vis++;
+          if (vis > HIST_RENDER){ cut = i + 1; break; }
+        }
+        if (cut > 0){ page = page.slice(cut); more = true; }
       }
       histMsgs = (!silent || histSid !== id) ? page : mergeMsgs(histMsgs, page);
       histSid = id;
@@ -2008,8 +2003,8 @@ async function loadSessionNow(id, opts){
   pinBottom();
 }
 
-/* «Показать раньше» и автодогрузка у верха: предыдущая порция, пока не наберётся
-   ~HIST_VISIBLE видимых пузырей; вставка сверху без скачка (renderAnchor). */
+/* Автодогрузка у верха: предыдущая порция, пока не наберётся ~HIST_VISIBLE видимых
+   пузырей; вставка сверху без скачка (renderAnchor). */
 async function loadOlder(){
   const sid = S.sessionId;
   if (!sid || !histMore || histBusy) return;
@@ -2037,9 +2032,6 @@ async function loadOlder(){
       histSig[sid] = sigOf(histMsgs);
       renderAnchor = Math.max(0, log.scrollHeight - log.scrollTop);   /* держим позицию чтения */
       renderHistory(histMsgs, false, histMore);
-    } else {
-      const b = log.querySelector(".more");
-      if (b) b.remove();
     }
   } catch (e){
     toast("Раньше не загрузилось: " + e.message);
