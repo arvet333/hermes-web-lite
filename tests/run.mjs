@@ -1572,6 +1572,88 @@ async function s38_wsync_closes_stale_open_text_and_typing() {
   dom.window.close();
 }
 
+function rhSpyBeforeParse(gw, outKey) {
+  return (window) => {
+    gw.install(window);
+    const iv = setInterval(() => {
+      if (typeof window.renderHistory === "function" && !window.__rhWrapped) {
+        window.__rhWrapped = true;
+        window[outKey || "__rh"] = [];
+        const orig = window.renderHistory;
+        window.renderHistory = function (m, a, mo) {
+          (window[outKey || "__rh"]).push({ a: !!a, n: (m || []).length });
+          return orig(m, a, mo);
+        };
+        clearInterval(iv);
+      }
+    }, 2);
+  };
+}
+
+async function s39_boot_running_one_paint_with_typing() {
+  console.log("\n39. открытие страницы на идущем чате: один рендер, «печатает» с первого кадра, без второго моргания");
+  const srv = makeServer();
+  srv.addSession("bootrun", "Идёт ход", { source: "telegram" });
+  srv.addMsg("bootrun", { id: 1, role: "user", content: "прошлый", timestamp: 900 });
+  srv.addMsg("bootrun", { id: 2, role: "assistant", content: "прошлый ответ", timestamp: 901 });
+  srv.addMsg("bootrun", { id: 3, role: "user", content: "сейчас", timestamp: 1002 });
+  srv.addMsg("bootrun", { id: 4, role: "assistant", content: "думаю", timestamp: 1003,
+    tool_calls: [{ id: "k1", function: { name: "terminal", arguments: JSON.stringify({ command: "cd /x && sleep 30" }) } }] });
+  srv.resumeFor = (sid) => sid === "bootrun" ? { running: true,
+    pending: [{ admission_id: "admBoot", status: "started", display_kind: null }], execution_generation: 5 } : {};
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "bootrun", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: rhSpyBeforeParse(gw) });
+  const win = W(dom), doc = win.document;
+  await sleep(600);
+  const rh = win.eval("JSON.stringify(window.__rh || [])");
+  check(JSON.parse(rh).length === 1, "за весь старт — ровно один рендер истории (resume дождались до первого кадра)", rh);
+  check(win.eval("document.querySelectorAll('#log .msg.agent .typing').length") === 1,
+    "«печатает» есть сразу в первом кадре (не появляется через секунду-две)");
+  check(win.eval("(() => { const live = [...document.querySelectorAll('#log .msg.agent')].pop(); return JSON.stringify([...live.children].map(c => c.className.includes('typing') ? 'dots' : c.className === 'tools' ? 'tools' : 'txt')); })()") === '["txt","tools","dots"]',
+    "живой пузырь сразу с частями: текст → чипы → «печатает»");
+  const first = win.eval("window.__keep = document.querySelector('#log .msg.user'); 1");
+  await sleep(900);
+  check(win.eval("JSON.stringify(window.__rh || [])") === rh, "через секунду после старта второго рендера нет (не моргает)");
+  check(win.eval("document.querySelector('#log .msg.user') === window.__keep") === true, "DOM истории не пересоздавался");
+  dom.window.close();
+}
+
+async function s40_busy_cached_stale_skipped_one_paint() {
+  console.log("\n40. клик по чату «в работе» (стартовал с другого устройства) при старом кэше: кэш не показываем — один рендер с живым пузырём и «печатает»");
+  const srv = makeServer();
+  srv.addSession("be", "Другой", { source: "telegram" });
+  srv.addMsg("be", { id: 1, role: "user", content: "привет", timestamp: 2000 });
+  srv.addMsg("be", { id: 2, role: "assistant", content: "ответ E", timestamp: 2001 });
+  srv.addSession("bj", "В работе", { source: "telegram" });
+  srv.addMsg("bj", { id: 1, role: "user", content: "старый вопрос", timestamp: 1000 });
+  srv.addMsg("bj", { id: 2, role: "assistant", content: "старый ответ", timestamp: 1001 });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "be", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: rhSpyBeforeParse(gw) });
+  const win = W(dom), doc = win.document;
+  await win.eval("loadSession('bj')"); await sleep(400);
+  check(doc.getElementById("log").textContent.includes("старый ответ"), "bj открыт и сохранён в кэше (старое)");
+  await win.eval("loadSession('be')"); await sleep(300);
+  /* с другого устройства в bj начат ход: в базе новый user, resume говорит running */
+  srv.addMsg("bj", { id: 3, role: "user", content: "новый вопрос с телефона", timestamp: 3000 });
+  srv.addMsg("bj", { id: 4, role: "assistant", content: "погнали", timestamp: 3001,
+    tool_calls: [{ id: "kk", function: { name: "terminal", arguments: JSON.stringify({ command: "cd /x && sleep 20" }) } }] });
+  srv.resumeFor = (sid) => sid === "bj" ? { running: true,
+    pending: [{ admission_id: "admJ", status: "started", display_kind: null }], execution_generation: 5 } : {};
+  win.eval("S.busy.add('bj'); window.__rh = [];");
+  await win.eval("loadSession('bj')"); await sleep(500);
+  const rh = JSON.parse(win.eval("JSON.stringify(window.__rh || [])"));
+  check(rh.length === 1, "ровно один рендер: устаревший кэш не показали, сразу свежее с живым пузырём", JSON.stringify(rh));
+  const txt = doc.getElementById("log").textContent;
+  check(txt.includes("новый вопрос с телефона"), "новое сообщение пользователя на месте");
+  check(win.eval("document.querySelectorAll('#log .msg.agent .typing').length") === 1, "«печатает» виден сразу");
+  check(win.eval("S.runs.has('bj')") === true, "живой прогон подхвачен по resume");
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -1788,6 +1870,8 @@ async function s30_rename_and_footer_version() {
   await s35_reopen_same_chat_no_wipe_or_rerender();
   await s37_catchup_missed_events_and_typing();
   await s38_wsync_closes_stale_open_text_and_typing();
+  await s39_boot_running_one_paint_with_typing();
+  await s40_busy_cached_stale_skipped_one_paint();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

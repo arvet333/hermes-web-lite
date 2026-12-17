@@ -325,7 +325,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 100";
+const BUILD = "ver: 101";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -2917,7 +2917,13 @@ async function loadSessionNow(id, opts){
   /* поток сессии — и для «чужого» хода: подписываемся на открытый чат (идемпотентно;
      старые api_* гейтвей не резюмит — тихо игнорируем, у них остаётся список/откат) */
   let resumeP = null;
-  if (WS_API && WST.up && !WST.off) resumeP = wsSub(id, !silent).catch(() => null);
+  if (WS_API && !WST.off && (!silent || WST.up)){
+    /* не ждём бесконечно: сокет/ответ завис — через 5 с рисуем историю без resume */
+    resumeP = Promise.race([
+      wsSub(id, !silent).catch(() => null),
+      new Promise((r) => setTimeout(() => r(null), 5000)),
+    ]);
+  }
   /* вложение не трогаем при фоновом обновлении: иначе приложенное фото исчезает,
      когда в это время заканчивается чужой прогон */
   const hardOpen = !silent && !wasCurrent;   /* осознанное переключение / первое открытие */
@@ -2932,7 +2938,15 @@ async function loadSessionNow(id, opts){
     /* (C) возврат в уже открывавшийся чат: рисуем сохранённую ленту сразу, не дожидаясь
        сети (официальный тоже держит состояние сессии в памяти) */
     const cached = histCache.get(id);
-    if (cached && cached.msgs && cached.msgs.length){
+    const liveHere = S.runs.get(id);
+    /* чат «в работе» (начат с другого устройства/Telegram), а своего живого пузыря ещё нет:
+       кэш гарантированно устарел (нет новых сообщений/хода). Не показываем его, чтобы не
+       было «старое → через секунду моргнуло новым»; ждём resume+REST и рисуем один раз
+       сразу с живым пузырём и «печатает» */
+    const knownRun = !!(WST.resumeInfo && WST.resumeInfo.get(id) && WST.resumeInfo.get(id).running);
+    const waitLive = WS_API && !WST.off && ((S.busy && S.busy.has(id)) || knownRun)
+      && (!liveHere || liveHere.done);
+    if (cached && cached.msgs && cached.msgs.length && !waitLive){
       histMsgs = cached.msgs.slice();
       histSid = id; histMore = !!cached.more;
       renderHistory(histMsgs, false, histMore);
@@ -3933,6 +3947,11 @@ async function checkApi(){
 }
 
 async function boot(){
+  /* сокет гейтвея поднимаем СРАЗУ: иначе первый рендер успевал пройти без session.resume
+     (ход уже идёт, а мы ещё не знаем), потом resume подхватывал ход и перерисовывал ленту
+     второй раз через ~2 с — это и было «моргание после открытия страницы», а индикатор
+     «печатает» появлялся только со вторым рендером */
+  if (WS_API) wsConnect();
   if (qs.get("srv")){ S.srv = qs.get("srv"); localStorage.setItem(LS.srv, S.srv); }
   if (qs.get("key")){ S.key = qs.get("key"); localStorage.setItem(LS.key, S.key); }
 
