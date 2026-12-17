@@ -337,7 +337,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 111";
+const BUILD = "ver: 112";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -2355,8 +2355,10 @@ async function steer(text, img){
   try { const d = await r.json(); accepted = d.accepted !== false; } catch {}
   if (!accepted){ toast("Агент не принял уточнение — попробуй ещё раз"); return; }
   clearInput(); clearAttach();
-  snapAppend(sid, { id: "local-" + Date.now(), role: "user", content: text,
-    display_kind: "steer", timestamp: Date.now() / 1000 });
+  const localRowT = { id: "local-" + Date.now(), role: "user", content: text,
+    display_kind: "steer", timestamp: Date.now() / 1000 };
+  snapAppend(sid, localRowT);
+  addLocalPendingUser(sid, { content: text, display_kind: "steer", timestamp: localRowT.timestamp });
   const el = bubble("user");
   el.classList.add("steer");
   el.innerHTML = md(text);
@@ -2388,8 +2390,10 @@ async function send(){
   localUserTs.set(sid, Date.now() / 1000);
   /* сразу кладём своё сообщение в снимок ленты: если приложение переоткроют/выгрузят
      в момент хода, при холодной загрузке оно уже будет на экране */
-  if (text || !img) snapAppend(sid, { id: "local-" + Date.now(), role: "user",
-    content: text || "", timestamp: Date.now() / 1000 });
+  const localRowS = { id: "local-" + Date.now(), role: "user", content: text || "",
+    timestamp: Date.now() / 1000 };
+  snapAppend(sid, localRowS);
+  addLocalPendingUser(sid, { content: text || "", display_kind: null, timestamp: localRowS.timestamp });
   const userEl = bubble("user");
   userEl.innerHTML = (img ? `<img class="sent-img" src="${img}" alt="">` : "") + (text ? md(text) : "");
   const agentEl = bubble("agent");
@@ -3419,6 +3423,27 @@ async function loadSessionNow(id, opts){
       const pg = data.pagination || {};
       let more = (typeof pg.has_more === "boolean") ? pg.has_more
         : (page.length > 0 && page.length >= pageSize);
+      /* Длинный ход с кучей тулколов вытесняет из свежих 100 строк сообщение
+         пользователя, которым этот ход начат (одна пара assistant+tool = 2 строки).
+         Догружаем предыдущие страницы ДО отрисовки, пока не увидим сообщения
+         пользователя и немного контекста — иначе после возврата в чат/переоткрытия
+         лента выглядит так, будто пользователь ничего не писал. */
+      let rawGot = page.length, extraPg = 0;
+      const cntUsers = () => page.reduce((n, m) => n + ((m && m.role === "user" && !machineryRow(m) && visibleRow(m)) ? 1 : 0), 0);
+      const cntVis = () => page.reduce((n, m) => n + (visibleRow(m) ? 1 : 0), 0);
+      while (more && extraPg++ < 4 && (cntUsers() < 2 || cntVis() < 4)){
+        try {
+          const ro = await api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${HIST_PAGE}&offset=${rawGot}&order=latest&include_compacted=1`, { headers: authHeaders() });
+          if (!ro || !ro.ok) break;
+          const dO = await ro.json();
+          const older = dO.data || [];
+          if (!older.length){ more = false; break; }
+          page = older.concat(page);
+          rawGot += older.length;
+          const pgo = dO.pagination || {};
+          more = (typeof pgo.has_more === "boolean") ? pgo.has_more : (older.length >= HIST_PAGE);
+        } catch { break; }
+      }
       /* пока грузили, пользователь уже ушёл в другой чат — не рисуем чужую ленту
          поверх открытой (гонка тихих перечиток при переключении = мигание) */
       if (S.sessionId !== id){
@@ -3441,6 +3466,7 @@ async function loadSessionNow(id, opts){
          терялись, подпись менялась и лента перерисовывалась второй раз (мигание) */
       const keepOld = histSid === id && Array.isArray(histMsgs) && histMsgs.length;
       histMsgs = keepOld ? mergeMsgs(histMsgs, page) : page;
+      histMsgs = mergeLocalPendingUsers(id, histMsgs);
       histSid = id;
       histMore = more && page.length > 0;
       /* (A/B) ход уже идёт (resume: running+pending) — заводим живой пузырь ДО отрисовки
@@ -3597,6 +3623,41 @@ let lastRows = null;
 /* только что отправленное сообщение: серверный last_user_at обновляется раз в 30 с,
    иначе строка на мгновение падала бы вниз при перерисовке списка */
 const localUserTs = new Map();
+/* Сообщения, отправленные из этого клиента (send/steer), но ещё не увиденные в
+   истории с сервера. Если перечитка истории пришла до записи строки в базу (или без
+   steer-строки), оптимистичный пузырь не должен исчезать при renderHistory — держим
+   его до тех пор, пока такое же сообщение не появится в истории. */
+const localPendingUsers = new Map();   /* sid -> [{id, role:"user", content, display_kind, timestamp}] */
+const _npNorm = (t) => cleanText(typeof t === "string" ? t : "").replace(/\s+/g, " ").trim();
+function addLocalPendingUser(sid, row){
+  if (!sid || !row) return;
+  const arr = localPendingUsers.get(sid) || [];
+  arr.push(Object.assign({ id: "local-" + Date.now() + "-" + Math.floor(Math.random() * 1e4), role: "user" }, row));
+  while (arr.length > 10) arr.shift();
+  localPendingUsers.set(sid, arr);
+}
+function mergeLocalPendingUsers(sid, msgs){
+  let arr = Array.isArray(msgs) ? msgs.slice() : [];
+  const dbUsers = arr.filter(m => m && m.role === "user" && !String(m.id || "").startsWith("local-") && !machineryRow(m))
+    .map(m => _npNorm(m.content)).filter(Boolean);
+  const matchesDb = (t) => !!t && dbUsers.some(u => u === t || u.startsWith(t) || t.startsWith(u));
+  /* убираем устаревшие локальные строки, если то же сообщение уже есть из базы */
+  arr = arr.filter(m => {
+    if (!m || m.role !== "user" || !String(m.id || "").startsWith("local-")) return true;
+    return !matchesDb(_npNorm(m.content));
+  });
+  const pend = localPendingUsers.get(sid) || [];
+  const remain = [];
+  for (const p of pend){
+    const t = _npNorm(p.content);
+    if (matchesDb(t)) continue;
+    if (t && arr.some(m => m && m.role === "user" && _npNorm(m.content) === t)){ remain.push(p); continue; }
+    arr.push(Object.assign({}, p));
+    remain.push(p);
+  }
+  localPendingUsers.set(sid, remain);
+  return arr;
+}
 /* last_user_at по сессиям от serve.py (/user-times): время последнего обычного
    USER-сообщения. По нему сортируем список — строки не прыгают, пока агент работает,
    и сообщение с другого устройства (Telegram/телефон) сразу поднимает сессию вверх. */

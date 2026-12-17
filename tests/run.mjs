@@ -1935,6 +1935,60 @@ async function s47_background_final_text_reveals_chunk_by_chunk() {
   dom.window.close();
 }
 
+async function s48_optimistic_steer_survives_history_refresh() {
+  console.log("\n48. своё сообщение (steer), которого ещё нет в истории с сервера, не исчезает при перечитке/возврате из фона");
+  const srv = makeServer();
+  srv.addSession("lp1", "Своё", { source: "telegram" });
+  srv.addMsg("lp1", { id: 1, role: "user", content: "старт", timestamp: 1000 });
+  srv.addMsg("lp1", { id: 2, role: "assistant", content: "старый ответ", timestamp: 1001 });
+  srv.onRun = (run) => { run.status = "running"; run.accept = true; };
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "lp1", hl_sess: "lp1",
+    hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  /* запускаем свой прогон и шлём уточнение на ходу; в базу сервер строку ещё не записал */
+  const inp = doc.getElementById("input");
+  inp.textContent = "первый вопрос"; inp.dispatchEvent(new win.Event("input", { bubbles: true }));
+  win.eval("send().catch(()=>{}); 1");
+  await sleep(1000);
+  inp.textContent = "уточнение на ходу"; inp.dispatchEvent(new win.Event("input", { bubbles: true }));
+  win.eval("send().catch(()=>{}); 1");
+  await sleep(500);
+  check([...doc.querySelectorAll("#log .msg.user.steer")].some(e => e.textContent.includes("уточнение на ходу")),
+    "оптимистичный пузырь «на ходу» показан");
+  /* показываем, что в истории пока нет steer-строки, но пришло другое сообщение → renderHistory */
+  srv.addMsg("lp1", { id: 20, role: "user", content: "ещё сообщение", timestamp: Math.floor(Date.now() / 1000) + 1 });
+  await win.eval("loadSession('lp1', { silent: true, forceResume: true })");
+  await sleep(400);
+  const log = doc.getElementById("log").textContent;
+  check((log.match(/уточнение на ходу/g) || []).length === 1, "своё сообщение осталось ровно одно", (log.match(/уточнение на ходу/g) || []).length);
+  check(log.includes("ещё сообщение"), "новое сообщение из истории тоже на месте");
+  check((log.match(/ещё сообщение/g) || []).length === 1, "новое сообщение не удвоилось");
+  dom.window.close();
+}
+
+async function s49_history_page_includes_user_message_despite_many_tool_rows() {
+  console.log("\n49. длинный ход (100+ строк тулколов): сообщение пользователя не выпадает из окна истории");
+  const srv = makeServer();
+  srv.addSession("long1", "Длинный", { source: "api_server" });
+  srv.addMsg("long1", { id: 1, role: "user", content: "начало разговора", timestamp: 1000 });
+  let id = 2;
+  for (let i = 0; i < 58; i++){
+    srv.addMsg("long1", { id: id++, role: "assistant", content: "", timestamp: 1001 + i * 2,
+      tool_calls: [{ id: "L" + i, function: { name: "terminal", arguments: JSON.stringify({ command: "echo " + i }) } }] });
+    srv.addMsg("long1", { id: id++, role: "tool", tool_call_id: "L" + i, tool_name: "terminal", content: "ok", timestamp: 1002 + i * 2 });
+  }
+  srv.addMsg("long1", { id: id++, role: "assistant", content: "итоговый ответ", timestamp: 1300 });
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "long1", hl_sess: "long1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(900);
+  const log = doc.getElementById("log").textContent;
+  check(log.includes("начало разговора"), "сообщение пользователя, вытесненное первыми 100 строками, догружено");
+  check(log.includes("итоговый ответ"), "ответ в ленте");
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -2160,6 +2214,8 @@ async function s30_rename_and_footer_version() {
   await s45_finish_race_no_duplicate_message_and_chips();
   await s46_visibility_refreshes_chat_when_run_started_while_hidden();
   await s47_background_final_text_reveals_chunk_by_chunk();
+  await s48_optimistic_steer_survives_history_refresh();
+  await s49_history_page_includes_user_message_despite_many_tool_rows();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
