@@ -110,9 +110,14 @@ header{display:flex;align-items:center;gap:4px;
    из истории в живой пузырь, появляются по очереди, а не подменяют весь пузырь разом */
 @keyframes chipIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
 @keyframes partIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@keyframes chunkIn{from{opacity:0}to{opacity:1}}
 .chip.fresh{animation:chipIn .26s cubic-bezier(.2,.9,.3,1) both}
 .msg.agent>div.fresh{animation:partIn .28s cubic-bezier(.2,.9,.3,1) both}
-@media (prefers-reduced-motion:reduce){.chip.fresh,.msg.agent>div.fresh{animation:none}}
+/* Готовый текст, пришедший после сна/фона, появляется не рывком, а «дописывается»:
+   слова/куски внутри абзаца проявляются по очереди (см. revealDoneText). */
+.msg.agent>div.fresh.revealHost{animation:none}
+.rw{animation:chunkIn .38s ease both}
+@media (prefers-reduced-motion:reduce){.chip.fresh,.msg.agent>div.fresh,.rw{animation:none}}
 .chip .tick{color:var(--ok)} .chip .err{color:var(--bad)}
 
 .typing{display:flex;gap:4px;align-items:center;padding:3px 0}
@@ -332,7 +337,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 110";
+const BUILD = "ver: 111";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -1282,6 +1287,57 @@ function cleanText(t){
   return s.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
+/* Плавное появление готового текста после сна/фона: не один блок-рывок, а «дописывание» —
+   текст уже отрендерен (markdown), оборачиваем куски слов в inline-спаны .rw с растущей
+   задержкой (opacity 0→1). DOM-структура/разметка не меняется, высота пузыря тоже (без
+   прыжков вёрстки), код/ссылки/таблицы остаются целыми. */
+function revealDoneText(el, baseDelayMs){
+  try {
+    if (!el || el._revealing) return;
+    if (typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const text = el.textContent || "";
+    if (text.replace(/\s+/g, " ").trim().length < 40) return;
+    let words = 0;
+    const wsp = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    while (wsp.nextNode()){
+      const n = wsp.currentNode;
+      if (n.nodeValue && /\S/.test(n.nodeValue)){ nodes.push(n); words += (n.nodeValue.match(/\S+/g) || []).length; }
+    }
+    if (!nodes.length || words < 8) return;
+    const maxChunks = 24;
+    const perChunk = Math.max(2, Math.ceil(words / maxChunks));
+    const chunksTotal = Math.max(1, Math.ceil(words / perChunk));
+    const tick = Math.max(16, Math.min(42, Math.floor(560 / chunksTotal)));
+    const base = Math.max(0, parseFloat(baseDelayMs) || 0);
+    let idx = 0;
+    for (const n of nodes){
+      const parts = String(n.nodeValue || "").match(/\s+|\S+/g) || [];
+      const frag = document.createDocumentFragment();
+      let chunk = "", w = 0;
+      const flush = () => {
+        if (!chunk) return;
+        if (/^\s+$/.test(chunk)){ frag.appendChild(document.createTextNode(chunk)); chunk = ""; return; }
+        const sp = document.createElement("span");
+        sp.className = "rw";
+        sp.style.animationDelay = Math.min(900, base + idx * tick) + "ms";
+        sp.textContent = chunk;
+        frag.appendChild(sp);
+        idx++; chunk = ""; w = 0;
+      };
+      for (const part of parts){
+        chunk += part;
+        if (/^\s+$/.test(part)) continue;
+        w++;
+        if (w >= perChunk) flush();
+      }
+      flush();
+      if (frag.childNodes.length) n.parentNode.replaceChild(frag, n);
+    }
+    el._revealing = idx > 0;
+  } catch {}
+}
+
 /* Чипы берём из самой истории: API отдаёт у ассистентских сообщений tool_calls, а у
    tool-сообщений — результат и tool_call_id. Никаких записей в localStorage: они
    «подтягивали» чужие прогоны и терялись, если прогон закончился без нас. */
@@ -1566,6 +1622,11 @@ function wsSyncCtxChips(ctx, msgs){
           freshClass(el);
           placeNew(el, idx);
           p.el = el;
+          if (p.done && p.text){
+            /* готовый ответ, пришедший после сна: плавно «дописываем» кусками */
+            el.classList.add("revealHost");
+            revealDoneText(el, el.style.animationDelay);
+          }
         } else {
           const key = (p.done ? "f:" : "s:") + String(p.text || "");
           if (el._wsKey !== key){ paintText(el, p.text, !!p.done); el._wsKey = key; }
@@ -3229,6 +3290,7 @@ async function loadSessionNow(id, opts){
   /* silent: обновление в фоне (ход закончился в другом клиенте) — без блюра и без
      полной перерисовки, если история не изменилась */
   const silent = !!(opts && opts.silent);
+  const forceResume = !!(opts && opts.forceResume);   /* после сна: resume мог устареть, перечитываем */
   /* повторный loadSession того же (уже открытого) чата — например, клик совпал с фоновым
      silent-обновлением и loadSession-обёртка перезапустила загрузку (loadAgain): это НЕ
      переключение, ленту сметать/рисовать из кэша заново нельзя (иначе она моргает через
@@ -3258,10 +3320,10 @@ async function loadSessionNow(id, opts){
   /* поток сессии — и для «чужого» хода: подписываемся на открытый чат (идемпотентно;
      старые api_* гейтвей не резюмит — тихо игнорируем, у них остаётся список/откат) */
   let resumeP = null;
-  if (WS_API && !WST.off && (!silent || WST.up)){
+  if (WS_API && !WST.off && (!silent || WST.up || forceResume)){
     /* не ждём бесконечно: сокет/ответ завис — через 5 с рисуем историю без resume */
     resumeP = Promise.race([
-      wsSub(id, !silent).catch(() => null),
+      wsSub(id, !silent || forceResume).catch(() => null),
       new Promise((r) => setTimeout(() => r(null), 5000)),
     ]);
   }
@@ -4453,9 +4515,12 @@ async function boot(){
       kickRuns(true);
       if (WS_API && WST.up){ wsFullAt = 0; loadSessionList(); wsActiveSoon(); }   /* сокет мог отстать за время сна */
       else refreshListIfOpen();
-      /* открытый чат шёл в фоне: досыпаем шаги, записанные без нас (чипы в живой пузырь) */
-      if (WS_API && S.sessionId && S.runs.has(S.sessionId) && !S.runs.get(S.sessionId).done)
-        loadSession(S.sessionId, { silent: true });
+      /* Открытый чат ВСЕГДА перечитываем после возврата из фона. Раньше делали это только
+         если у нас уже был живой ctx — а если ход/сообщение пришли, пока вкладка спала
+         (напр. из Telegram), старый экран так и висел без нового сообщения, без пузыря и без
+         «печатает» до полной перезагрузки. forceResume — resume тоже перечитываем (кэш мог
+         говорить running:false, пока мы спали). */
+      if (S.sessionId) loadSession(S.sessionId, { silent: true, forceResume: !!WS_API });
     } else {
       /* уходя в фон, отпускаем SSE: iOS всё равно его усыпит, а так цикл сразу начнёт переподключение */
       for (const ctx of S.runs.values()){ if (ctx.abort){ try { ctx.abort.abort(); } catch {} } }

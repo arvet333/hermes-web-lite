@@ -1858,6 +1858,83 @@ async function s45_finish_race_no_duplicate_message_and_chips() {
   dom.window.close();
 }
 
+async function s46_visibility_refreshes_chat_when_run_started_while_hidden() {
+  console.log("\n46. вернулись из фона, а ход/сообщение появились без нас (из Telegram): открытый чат перечитывается — сообщение и «печатает» на месте");
+  const srv = makeServer();
+  srv.addSession("vis1", "Фон", { source: "telegram" });
+  srv.addMsg("vis1", { id: 1, role: "user", content: "старое сообщение", timestamp: 1000 });
+  srv.addMsg("vis1", { id: 2, role: "assistant", content: "старый ответ", timestamp: 1001 });
+  let running = false;
+  srv.resumeFor = (sid) => sid === "vis1" ? (running ? { running: true,
+    pending: [{ admission_id: "admV", status: "started", text: "новое из телеграма", display_kind: null }],
+    execution_generation: 7 } : { running: false, pending: [] }) : {};
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "vis1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" }, beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  check(doc.getElementById("log").textContent.includes("старый ответ"), "старый чат на месте");
+  /* пока приложение было в фоне, пришло сообщение и начался ход (сокетных событий мы не видели) */
+  srv.addMsg("vis1", { id: 20, role: "user", content: "новое из телеграма", timestamp: Math.floor(Date.now() / 1000) + 1 });
+  running = true;
+  win.eval("document.dispatchEvent(new Event('visibilitychange'))");
+  await sleep(700);
+  const logEl = doc.getElementById("log");
+  check(logEl.textContent.includes("новое из телеграма"), "новое сообщение пользователя появилось после возврата из фона");
+  check(logEl.textContent.includes("старый ответ"), "старые сообщения не пропали");
+  check((logEl.textContent.match(/новое из телеграма/g) || []).length === 1, "сообщение ровно один раз");
+  const live = [...logEl.querySelectorAll(".msg.agent")].pop();
+  check(!!live && live.querySelectorAll(".typing").length === 1, "живой пузырь с «печатает» подхвачен");
+  dom.window.close();
+}
+
+async function s47_background_final_text_reveals_chunk_by_chunk() {
+  console.log("\n47. готовый длинный текст после сна дописывается кусками (.rw) с задержками, а не появляется одним рывком");
+  const srv = makeServer();
+  srv.addSession("rev1", "Текст", { source: "telegram" });
+  srv.addMsg("rev1", { id: 1, role: "user", content: "сделай", timestamp: 1000 });
+  srv.resumeFor = (sid) => sid === "rev1" ? { running: true,
+    pending: [{ admission_id: "admR", status: "started", text: "сделай", display_kind: null }], execution_generation: 5 } : {};
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "rev1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" }, beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  for (let i = 1; i <= 2; i++) gw.emit({ session_id: "rev1", admission_id: "admR", execution_generation: 5, seq: i, type: "tool.start",
+    payload: { name: "terminal", tool_id: "rt" + i, context: "шаг " + i, args: { command: "echo " + i } } });
+  await sleep(150);
+  win.eval("window.__oldR = [...document.querySelectorAll('#log .msg.agent .chip')]");
+  const finalText = "Готовый длинный ответ после сна: проверил все шаги, данные совпали, можно пользоваться дальше спокойно.";
+  const ts = Math.floor(Date.now() / 1000) + 5;
+  srv.addMsg("rev1", { id: 30, role: "assistant", content: finalText, timestamp: ts });
+  await win.eval("loadSession('rev1', { silent: true, forceResume: true })");
+  await sleep(300);
+  const res = win.eval(`(() => {
+    const live = document.querySelector('#log .msg.agent');
+    const texts = [...live.children].filter(c => c.classList && !c.classList.contains('tools') && !c.classList.contains('typing'));
+    const last = texts[texts.length - 1] || null;
+    const spans = last ? [...last.querySelectorAll('.rw')] : [];
+    const delays = spans.map(x => parseFloat(x.style.animationDelay) || 0);
+    return JSON.stringify({
+      sameChips: window.__oldR.every(c => c.isConnected),
+      text: last ? last.textContent : '',
+      fresh: last ? last.classList.contains('fresh') : false,
+      host: last ? last.classList.contains('revealHost') : false,
+      spans: spans.length,
+      sorted: delays.every((v, i) => i === 0 || v >= delays[i - 1]),
+      distinct: new Set(delays).size,
+    });
+  })()`);
+  const o = JSON.parse(res);
+  check(o.sameChips === true, "старые чипы — те же узлы (без пересборки)");
+  check(o.fresh && o.host, "новый текст помечен fresh + revealHost (родитель не мигает целиком)");
+  check(o.text.includes("Готовый длинный ответ после сна"), "текст на месте целиком", o.text.slice(0, 60));
+  check(o.spans >= 3, "текст разбит на куски .rw", o.spans);
+  check(o.sorted === true && o.distinct >= 3, "задержки кусков растут (эффект дописывания)", o.distinct);
+  check(html.includes("chunkIn") && html.includes(".rw{animation:chunkIn"), "CSS chunkIn для .rw на месте");
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -2081,6 +2158,8 @@ async function s30_rename_and_footer_version() {
   await s43_wake_catchup_animates_without_rebuild();
   await s44_typing_after_missed_tool_event_with_open_text();
   await s45_finish_race_no_duplicate_message_and_chips();
+  await s46_visibility_refreshes_chat_when_run_started_while_hidden();
+  await s47_background_final_text_reveals_chunk_by_chunk();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
