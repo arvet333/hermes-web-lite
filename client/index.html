@@ -325,7 +325,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 102";
+const BUILD = "ver: 103";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -2051,6 +2051,12 @@ async function steer(text, img){
 }
 
 async function send(){
+  /* сообщение набрано/отправлено, пока новый чат ещё создаётся: ждём его id */
+  const waitNew = newPending;
+  if (waitNew && (getText() || pending)){
+    const made = await waitNew.promise.catch(() => null);
+    if (!made || !waitNew.current || S.sessionId !== made.id) return;
+  }
   const text = getText();
   const img = pending;
   const sid = S.sessionId;
@@ -2798,53 +2804,98 @@ async function commitRename(){
 }
 
 let newBusy = false;
+let newPending = null;      /* создание нового чата в фоне (окно открываем сразу) */
+let newSeq = 0;
 async function newSession(projectId){
   if (newBusy) return;          /* двойной тап плодил пустые сессии */
   cancelRename();
   newBusy = true;
-  try {
-    /* без title: имя сессии генерирует сам Hermes по первому сообщению (как в телеграме) */
-    const p = projectId ? projById(projectId) : null;
-    const body = {};
-    if (p){
-      body.project_id = p.id;
-      const cwd = p.primary_path || (Array.isArray(p.folders) && p.folders[0]) || "";
-      if (cwd) body.cwd = cwd;
+  const oldSid = S.sessionId;
+  const me = { gen: ++newSeq, current: true, promise: null };
+  newPending = me;
+  /* без title: имя сессии генерирует сам Hermes по первому сообщению (как в телеграме) */
+  const p = projectId ? projById(projectId) : null;
+  const body = {};
+  if (p){
+    body.project_id = p.id;
+    const cwd = p.primary_path || (Array.isArray(p.folders) && p.folders[0]) || "";
+    if (cwd) body.cwd = cwd;
+  }
+  /* Оптимистично открываем пустое окно нового чата СРАЗУ: session.create на этом сервере
+     отвечает 1–3 с (commit_local_session + resume), и раньше всё это время на экране
+     висел старый чат. Сообщение, отправленное до ответа, send() подождёт (newPending).
+     Если пользователь ушёл в другой чат — по приходу id просто добавим строку в список. */
+  if (oldSid) saveDraft(oldSid);
+  if (oldSid){
+    const prevRun = S.runs.get(oldSid);
+    if (prevRun && S.sessionId === oldSid){
+      prevRun.detached = true;
+      if (prevRun.userEl) prevRun.userEl.remove();
+      if (prevRun.agentEl) prevRun.agentEl.remove();
     }
+  }
+  S.sessionId = "";
+  localStorage.removeItem(LS.sess);
+  restoreDraft("");        /* поле пустое; черновик старого чата уже сохранён за ним */
+  clearAttach();
+  clearBusyMark();
+  try { setRunning(false); } catch {}
+  setTitle("Новый чат");
+  log.innerHTML = "";
+  logOwner = null;
+  markCurrent();
+  updateSendButton();
+  me.promise = new Promise((res, rej) => { me._res = res; me._rej = rej; });
+  me.promise.catch(() => {});
+  let s = null, err = null;
+  try {
     const r = await api("/api/sessions", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(body) });
-    if (!r.ok){ toast("Не удалось создать сессию: HTTP " + r.status); return; }
+    if (!r.ok) throw new Error("HTTP " + r.status);
     const data = await r.json();
-    const s = data.session || data;
-    if (S.sessionId && S.sessionId !== s.id) saveDraft(S.sessionId);
-    S.sessionId = s.id; localStorage.setItem(LS.sess, S.sessionId);
-    restoreDraft(S.sessionId);       /* новый чат: пустое поле; старый черновик остался за старой */
-    /* свой проект нового чата знаем сразу — не ждём /projects */
-    if (p && projData) projData.membership[String(S.sessionId)] = p.id;
-    markCurrent();
-    setTitle(s.title || "Новый чат");
-    rememberTitle(S.sessionId, s.title || "Новый чат");
-    log.innerHTML = "";
-    /* в список — сразу, не дожидаясь ни сокета с session.list, ни базы (раньше строка
-       появлялась через 3-5 с: ждали опрос + кеш serve.py) */
+    s = data.session || data;
+    if (!s || !s.id) throw new Error("нет id сессии");
+  } catch (e){ err = e; }
+  if (s && s.id){
+    if (me.current && S.sessionId === ""){
+      /* всё ещё на открытом нами пустом окне: подставляем настоящий id (введённый текст
+         НЕ трогаем — человек мог уже печатать) */
+      S.sessionId = s.id; localStorage.setItem(LS.sess, S.sessionId);
+      if (p && projData) projData.membership[String(S.sessionId)] = p.id;
+      markCurrent();
+      setTitle(s.title || "Новый чат");
+      rememberTitle(S.sessionId, s.title || "Новый чат");
+      updateSendButton();
+    }
+    /* в список — сразу, не дожидаясь session.list/базы (строка появляется через 3–5 с) */
     const nowS = Date.now() / 1000;
-    localUserTs.set(S.sessionId, nowS);
-    const nr = { id: S.sessionId, title: s.title || "Новый чат", source: "local", started_at: nowS,
+    localUserTs.set(s.id, nowS);
+    const nr = { id: s.id, title: s.title || "Новый чат", source: "local", started_at: nowS,
       last_active: nowS, last_user_at: nowS, message_count: 0, running: false, cwd: body.cwd || "" };
     if (Array.isArray(lastRows)){
-      lastRows = [nr, ...lastRows.filter(r => r.id !== S.sessionId)];
+      lastRows = [nr, ...lastRows.filter(r => r.id !== s.id)];
       S.listSig = "";
     }
-    if (listView === "project" && p && viewPid === p.id){
-      projRows = [nr, ...(projRows || []).filter(r => r.id !== S.sessionId)];
-      projSig = "";
-      renderProjectRows();
-    } else if (listView === "all" && Array.isArray(lastRows)){
-      renderSessions(lastRows);
-      markCurrent();
+    if (me.current && S.sessionId === s.id){
+      if (listView === "project" && p && viewPid === p.id){
+        projRows = [nr, ...(projRows || []).filter(r => r.id !== s.id)];
+        projSig = "";
+        renderProjectRows();
+      } else if (listView === "all" && Array.isArray(lastRows)){
+        renderSessions(lastRows);
+        markCurrent();
+      }
     }
-  } catch (e){ toast("Не удалось создать сессию: " + e.message); }
-  finally { newBusy = false; }
+    me._res(s);
+  } else {
+    if (me.current && S.sessionId === ""){
+      toast("Не удалось создать сессию: " + ((err && err.message) || "ошибка"));
+      if (oldSid) loadSession(oldSid);
+    }
+    me._rej(err || new Error("create failed"));
+  }
+  if (newPending === me) newPending = null;
+  newBusy = false;
 }
 
 /* Одна загрузка сессии за раз: два одновременных loadSession (syncLive busy→idle,
@@ -2927,6 +2978,7 @@ async function loadSessionNow(id, opts){
   const wasCurrent = S.sessionId === id && logOwner === id;
   if (S.sessionId && S.sessionId !== id) cancelRename();
   /* черновик: уходя из сессии — сохранить за ней, придя в другую — вернуть её черновик */
+  if (newPending && newPending.current) newPending.current = false;
   const draftFrom = S.sessionId;
   if (draftFrom && draftFrom !== id) saveDraft(draftFrom);
   /* уходя из сессии, отцепляем её пузыри: прогон продолжается в фоне */

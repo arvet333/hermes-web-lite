@@ -162,7 +162,9 @@ function makeGateway(srv) {
       if (m.method === "session.create") {
         const sid = "local-ws" + (G.adm + 1);
         if (srv) srv.addSession(sid, null, { started_at: Date.now() / 1000, last_active: Date.now() / 1000 });
-        return this._reply(m.id, { session_id: sid, stored_session_id: sid, message_count: 0, messages: [], info: {} });
+        const reply = () => this._reply(m.id, { session_id: sid, stored_session_id: sid, message_count: 0, messages: [], info: {} });
+        if (G.createDelay) return setTimeout(reply, G.createDelay);
+        return reply();
       }
       if (m.method === "projects.update") {
         const p = (srv.projects || []).find(x => x.id === m.params.id);
@@ -1695,6 +1697,44 @@ async function s41_title_switches_immediately() {
   dom.window.close();
 }
 
+async function s42_new_chat_opens_instantly() {
+  console.log("\n42. новый чат: окно открывается сразу, session.create (1–3 с) идёт в фоне; отправка ждёт id");
+  const srv = makeServer();
+  srv.addSession("oldchat", "Старый чат", { source: "telegram" });
+  srv.addMsg("oldchat", { id: 1, role: "user", content: "старый вопрос", timestamp: 1000 });
+  srv.addMsg("oldchat", { id: 2, role: "assistant", content: "старый ответ", timestamp: 1001 });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "oldchat", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" }, beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(900);
+  check(doc.getElementById("h-title").textContent === "Старый чат", "открыт старый чат");
+  gw.createDelay = 600;
+  win.eval("window.__np = newSession(); 1");
+  await sleep(60);
+  check(doc.getElementById("h-title").textContent === "Новый чат", "шапка «Новый чат» сразу", doc.getElementById("h-title").textContent);
+  check(doc.getElementById("log").children.length === 0, "лента очищена — новое окно чата открыто сразу");
+  check(win.eval("S.sessionId") === "", "id ещё не пришёл (создание в фоне)");
+  check(win.localStorage.getItem("hl_session") === null, "старый id не висит в localStorage, пока чат создаётся");
+  check(!doc.getElementById("log").querySelector(".msg"), "в новом окне нет старых пузырей");
+  /* человек уже печатает и жмёт отправить, пока сервер создаёт сессию */
+  const inp = doc.getElementById("input");
+  inp.textContent = "привет";
+  inp.dispatchEvent(new win.Event("input", { bubbles: true }));
+  await sleep(40);
+  doc.getElementById("send").click();
+  await sleep(900);
+  const sid = win.eval("S.sessionId");
+  check(sid === "local-ws1", "id нового чата подставлен после ответа session.create", sid);
+  check(win.eval("localStorage.getItem('hl_session')") === sid, "id сохранён");
+  const txt = doc.getElementById("log").textContent;
+  check(txt.includes("привет"), "сообщение ушло в новый чат", txt.slice(0, 60));
+  check(gw.sent.some(m => m.method === "prompt.submit" && m.params.text === "привет" && m.params.session_id === sid),
+    "отправка дождалась создания и ушла уже с настоящим id");
+  check(gw.sent.filter(m => m.method === "session.create").length === 1, "создан ровно один чат");
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -1914,6 +1954,7 @@ async function s30_rename_and_footer_version() {
   await s39_boot_running_one_paint_with_typing();
   await s40_busy_cached_stale_skipped_one_paint();
   await s41_title_switches_immediately();
+  await s42_new_chat_opens_instantly();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
