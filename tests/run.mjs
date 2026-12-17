@@ -1460,6 +1460,46 @@ async function s34_cache_prefetch_after_background_finish() {
   dom.window.close();
 }
 
+async function s35_reopen_same_chat_no_wipe_or_rerender() {
+  console.log("\n35. повторный loadSession уже открытого чата (склейка с фоновым обновлением) — лента не мигает");
+  const srv = makeServer();
+  srv.addSession("da", "Чат A", { source: "telegram" });
+  srv.addMsg("da", { id: 1, role: "user", content: "вопрос A", timestamp: 1000 });
+  srv.addMsg("da", { id: 2, role: "assistant", content: "ответ A", timestamp: 1001 });
+  srv.addSession("db", "Чат B", { source: "telegram" });
+  srv.addMsg("db", { id: 1, role: "user", content: "вопрос B", timestamp: 1100 });
+  srv.addMsg("db", { id: 2, role: "assistant", content: "ответ B", timestamp: 1101 });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "da", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" }, beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  await win.eval("loadSession('db')"); await sleep(450);
+  await win.eval("loadSession('da')"); await sleep(450);
+  srv.addMsg("db", { id: 3, role: "assistant", content: "новое в B", timestamp: 1300 });
+  gw.emit({ type: "sessions.changed", session_id: null, payload: { changes: [{ session_ids: ["db"] }] } });
+  await sleep(700);
+  /* клик, совпавший с фоновым silent-обновлением: loadSession вызывается дважды, второй
+     попадает в loadAgain и перезапускает загрузку уже после первого открытия */
+  const done = win.eval(`(() => {
+    window.__rh = [];
+    window.__origRH = renderHistory;
+    renderHistory = function(m, a, mo){ window.__rh.push(!!a); return window.__origRH(m, a, mo); };
+    const p1 = loadSession('db');
+    const p2 = loadSession('db');
+    window.__firstMsg = document.querySelector('#log .msg');
+    return p1.then(() => p2);
+  })()`);
+  await done; await sleep(600);
+  const txt = doc.getElementById("log").textContent;
+  check(txt.includes("новое в B"), "чат открыт со свежим сообщением");
+  const same = win.eval("document.querySelector('#log .msg') === window.__firstMsg");
+  check(same === true, "лента не сметалась и не перерисовывалась повторно (тот же DOM-узел)");
+  const rh = win.eval("JSON.stringify(window.__rh)");
+  check(rh === "[false]", "ровно один рендер (из кэша при открытии), повторный loadSession ничего не перерисовал", rh);
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -1673,6 +1713,7 @@ async function s30_rename_and_footer_version() {
   await s32_drafts_per_session_and_switch_no_rerender();
   await s33_streaming_trim_and_wheel_unstick();
   await s34_cache_prefetch_after_background_finish();
+  await s35_reopen_same_chat_no_wipe_or_rerender();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

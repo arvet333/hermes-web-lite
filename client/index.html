@@ -325,7 +325,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 98";
+const BUILD = "ver: 99";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -789,7 +789,9 @@ async function wsForeignFinish(ctx, runId, textEl, toolsEl, typingEl){
        ход подтянем из истории чуть позже (база пишется в том же шаге, что и событие) */
     setTimeout(() => {
       if (S.sessionId !== sid || S.runs.has(sid) || pending || getText()) return;
-      histSig[sid] = null;
+      /* без принудительного histSig=null: если в истории реально добавился финальный
+         ответ — подпись изменится и лента перечитается; если то же самое — не мигаем
+         (раньше здесь гарантированный рендер через 1.2 с после конца хода) */
       loadSession(sid, { silent: true });
     }, 1200);
   } else if (ctx.whenDone) ctx.whenDone();
@@ -2385,11 +2387,13 @@ async function attachRun(sid, runId){
     /* Прогон закончился, пока приложение было закрыто или в фоне: стрима уже нет,
        а ответ в базе есть. Без этого человек видел пустоту, пока не потыкает сессии. */
     if (sid === S.sessionId){
-      /* лента могла остаться пустой (рендер ещё не было или он был от другой сессии) —
-         сбрасываем подпись, чтобы loadSession гарантированно перерисовал историю */
-      histSig[sid] = null; logOwner = null;
+      /* если лента уже показывает этот чат — не сбрасываем подпись и не форсируем
+         перерисовку (иначе пустая/та же история мигала через ~секунду после открытия);
+         перерисуем только когда ленты нет или она от другого чата */
+      const need = logOwner !== sid || !histMsgs.length || !log.children.length;
+      if (need){ histSig[sid] = null; logOwner = null; }
       S.finishedAt.set(sid, Date.now());
-      loadSession(sid, { silent: true });
+      if (need) loadSession(sid, { silent: true });
     }
     return;
   }
@@ -2698,11 +2702,19 @@ async function commitRename(){
   renameSaving = true;
   inp.disabled = true;
   try {
-    const r = await api(`/api/sessions/${encodeURIComponent(sid)}`, {
+    /* PATCH идёт через свой origin (serve.py проксирует в API): api_server в CORS
+       разрешает только GET/POST/DELETE, и кросс-доменный PATCH из Safari падал
+       на preflight с «Load failed». Если клиент открыт с того же адреса, что и API
+       (или не по http), шлём напрямую. */
+    let sameOriginProxy = false;
+    try { sameOriginProxy = /^https?:$/.test(location.protocol) && location.origin !== new URL(S.srv).origin; } catch {}
+    const renamePath = `/api/sessions/${encodeURIComponent(sid)}`;
+    const renameOpts = {
       method: "PATCH",
       headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify({ title: t })
-    });
+    };
+    const r = sameOriginProxy ? await fetch(renamePath, renameOpts) : await api(renamePath, renameOpts);
     if (!r.ok){
       let msg = "HTTP " + r.status;
       try {
@@ -2852,6 +2864,11 @@ async function loadSessionNow(id, opts){
   /* silent: обновление в фоне (ход закончился в другом клиенте) — без блюра и без
      полной перерисовки, если история не изменилась */
   const silent = !!(opts && opts.silent);
+  /* повторный loadSession того же (уже открытого) чата — например, клик совпал с фоновым
+     silent-обновлением и loadSession-обёртка перезапустила загрузку (loadAgain): это НЕ
+     переключение, ленту сметать/рисовать из кэша заново нельзя (иначе она моргает через
+     секунду после открытия, хотя ничего не изменилось) */
+  const wasCurrent = S.sessionId === id && logOwner === id;
   if (S.sessionId && S.sessionId !== id) cancelRename();
   /* черновик: уходя из сессии — сохранить за ней, придя в другую — вернуть её черновик */
   const draftFrom = S.sessionId;
@@ -2873,12 +2890,13 @@ async function loadSessionNow(id, opts){
   if (WS_API && WST.up && !WST.off) resumeP = wsSub(id, !silent).catch(() => null);
   /* вложение не трогаем при фоновом обновлении: иначе приложенное фото исчезает,
      когда в это время заканчивается чужой прогон */
-  if (!silent) clearAttach();
+  const hardOpen = !silent && !wasCurrent;   /* осознанное переключение / первое открытие */
+  if (hardOpen) clearAttach();
   markCurrent();
   clearBusyMark();
   /* Осознанное переключение: старый чат убираем сразу, чтобы он не висел, пока грузится новый.
      Фоновые обновления (silent) ленту не трогают вообще. */
-  if (!silent){
+  if (hardOpen){
     log.replaceChildren();
     logOwner = null;
     /* (C) возврат в уже открывавшийся чат: рисуем сохранённую ленту сразу, не дожидаясь
@@ -2907,15 +2925,15 @@ async function loadSessionNow(id, opts){
      Ленту не сметаем (иначе мигает пустотой), полоска живёт поверх содержимого.
      Фоновые обновления (silent) не показывают ничего вообще. */
   let finished = false, barEl = null;
-  const spinT = silent ? null : setTimeout(() => {
+  const spinT = hardOpen ? setTimeout(() => {
     if (finished || S.sessionId !== id) return;
     barEl = document.createElement("div");
     barEl.className = "pbar";
     log.prepend(barEl);
-  }, 150);
+  }, 150) : null;
   const dropBar = () => { if (barEl){ barEl.remove(); barEl = null; } };
   /* заголовок и история — параллельно: раньше это были два запроса подряд по ~0,7 с */
-  const pageSize = Math.min(500, (!silent && histSid !== id) ? HIST_OPEN : Math.max(HIST_PAGE, histMsgs.length));
+  const pageSize = Math.min(500, (hardOpen && histSid !== id) ? HIST_OPEN : Math.max(HIST_PAGE, histMsgs.length));
   try {
     const [meta, r, resumeR] = await Promise.all([
       api(`/api/sessions/${encodeURIComponent(id)}`, { headers: authHeaders() }).catch(() => null),
@@ -2928,11 +2946,11 @@ async function loadSessionNow(id, opts){
     if (!r){
       finished = true; clearTimeout(spinT); dropBar();
       toast("История не загрузилась: нет связи");
-      if (!silent){ log.innerHTML = ""; logOwner = null; }
+      if (hardOpen){ log.innerHTML = ""; logOwner = null; }
     } else if (!r.ok){
       finished = true; clearTimeout(spinT); dropBar();
       toast("История: HTTP " + r.status);
-      if (!silent){ log.innerHTML = ""; logOwner = null; }
+      if (hardOpen){ log.innerHTML = ""; logOwner = null; }
     } else {
       const data = await r.json();
       let page = data.data || [];
@@ -2980,14 +2998,14 @@ async function loadSessionNow(id, opts){
       /* история та же И лента уже показывает эту сессию — только тогда не трогаем */
       if (known !== sig || logOwner !== id){
         histSig[id] = sig;
-        renderHistory(histMsgs, !silent && !booting, histMore);
+        renderHistory(histMsgs, hardOpen && !booting, histMore);
       }
     }
   } catch (e){
     finished = true; clearTimeout(spinT); dropBar();
     toast("История не загрузилась: " + e.message);
     /* фоновое обновление не должно стирать открытый чат */
-    if (!silent){ log.innerHTML = ""; logOwner = null; }
+    if (hardOpen){ log.innerHTML = ""; logOwner = null; }
   }
 
   if (!S.runs.has(id)){
@@ -3061,7 +3079,7 @@ async function loadOlder(){
     }
     histMore = more && histMsgs.length > 0;
     if (gotAny){
-      histSig[sid] = sigOf(histMsgs);
+      histSig[sid] = histSigFor(sid, histMsgs);
       renderAnchor = Math.max(0, log.scrollHeight - log.scrollTop);   /* держим позицию чтения */
       renderHistory(histMsgs, false, histMore);
     }

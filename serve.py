@@ -988,6 +988,55 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 _live_cache["at"] = 0.0  # следующий GET пересоберёт список
         self._json({"ok": True})
 
+    def do_PATCH(self):
+        """PATCH /api/sessions/{id} — прокси в api_server через тот же origin.
+
+        Зачем прокси: api_server в CORS отдаёт только GET/POST/DELETE/OPTIONS,
+        поэтому кросс-доменный PATCH из браузера режется на preflight (Safari
+        показывает «Load failed»). Запрос со своего origin префлайта не требует,
+        а ключ API подставляет сам serve.py (он и так читает его из .env).
+        """
+        self._cache_done = False
+        path = self.path.split("?")[0]
+        m = re.match(r"^/api/sessions/([^/]+)$", path)
+        if not m:
+            self.send_error(404)
+            return
+        if not self._local_only():
+            return
+        key = read_key()
+        if not key:
+            self.send_error(503, "API_SERVER_KEY not configured")
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0 or length > 8192:
+                raise ValueError
+            raw_body = self.rfile.read(length)
+            json.loads(raw_body or b"{}")
+        except (ValueError, OSError):
+            self._json({"error": {"message": "bad body"}}, 400)
+            return
+        sid = urllib.parse.unquote(m.group(1))
+        req = urllib.request.Request(
+            f"{API}/api/sessions/{urllib.parse.quote(sid, safe='')}",
+            data=raw_body, method="PATCH",
+            headers={"Authorization": "Bearer " + key,
+                     "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                status, raw = resp.status, resp.read()
+        except urllib.error.HTTPError as exc:
+            status, raw = exc.code, exc.read()
+        except (urllib.error.URLError, OSError):
+            self._json({"error": {"message": "api_server unavailable"}}, 502)
+            return
+        try:
+            data = json.loads(raw or b"{}")
+        except ValueError:
+            data = {"error": {"message": "bad api response"}}
+        self._json(data, status)
+
     def end_headers(self):
         if getattr(self, "_cache_done", False):
             # ответ уже сам поставил Cache-Control: no-store
