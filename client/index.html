@@ -325,7 +325,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 99";
+const BUILD = "ver: 100";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -764,7 +764,28 @@ function wsResumeAdopt(sid, r){
   wsForeignRun(sid, ad);
   const c = S.runs.get(sid);
   if (c && histSid === sid && histMsgs && histMsgs.length) liveSetTurnAfter(c, histMsgs);
+  if (c) wsCatchUpRun(c);   /* resume не несёт события хода — догоняем session.events.since */
   return true;
+}
+/* Догнать пропущенные события идущего хода (пока чат не был на экране / после resume):
+   дельты текста, tool.start/complete и их порядок; wsOnEvent сам отбросит уже виденные
+   по seq (run.gwSeq). Без этого живой пузырь возвращался в старом состоянии: текстовые
+   части выглядели «ещё стримящимися», а «печатает» не показывался до следующего события. */
+async function wsCatchUpRun(ctx){
+  if (!WS_API || WST.off || !ctx || ctx.done || !ctx.runId) return;
+  try {
+    const run = WST.runs.get(ctx.runId);
+    const seen = run && typeof run.gwSeq === "number" ? run.gwSeq : 0;
+    const since = await rpc("session.events.since", { session_id: ctx.sid, last_seen: seen }, 15000);
+    if (since && Array.isArray(since.events)) for (const ev of since.events) wsOnEvent(ev);
+    if (since && since.truncated && !ctx.done){
+      const rec = await rpc("prompt.receipt", { session_id: ctx.sid, admission_id: ctx.runId }, 15000).catch(() => null);
+      if (rec && rec.status === "terminal"){
+        const tr = WST.runs.get(ctx.runId);
+        if (tr && !tr.done) runFinish(tr, termOf(rec.outcome), tr.text);
+      }
+    }
+  } catch {}
 }
 async function wsForeignFinish(ctx, runId, textEl, toolsEl, typingEl){
   const sid = ctx.sid;
@@ -1389,7 +1410,8 @@ function wsSyncCtxChips(ctx, msgs){
     for (const c of chipsById.get(String(m.id)) || [])
       persisted.push({ t: "tool", id: String(c.id || ""), name: c.name, pv: c.pv, ok: c.ok, ts: m.timestamp });
   }
-  if (!persisted.length) return;
+  if (!persisted.length){ liveSetTyping(ctx, true); return; }
+  for (const pp of persisted) pp._p = 1;   /* записанный в базу шаг = завершённый */
 
   const live = ctx.parts || [];
   const norm = (x) => String(x || "").replace(/\s+/g, " ").trim();
@@ -1411,10 +1433,14 @@ function wsSyncCtxChips(ctx, msgs){
     }
     if (dup){
       usedLive.add(dup);
-      /* идёт поток и живая часть длиннее/равна записанной — оставляем живую,
-         иначе следующая дельта создала бы вторую часть с продолжением текста */
-      if (pp.t === "text" && dup.t === "text" && !dup.done && String(dup.text || "").length >= String(pp.text || "").length){
-        merged.push(dup);
+      if (pp.t === "text" && dup.t === "text" && !dup.done){
+        /* записанный шаг уже завершён в базе: живая часть с тем же текстом (или его
+           продолжением) больше НЕ «идёт потоком». Раньше её оставляли открытой — тогда
+           wsSync не показывал «печатает» (openText), а в пузыре уже висели чипы: индикатор
+           возвращался только на следующем событии через 1–3 с. Закрываем часть. */
+        const longer = String(dup.text || "").length > String(pp.text || "").length;
+        if (longer){ dup.done = true; merged.push(dup); }
+        else merged.push(Object.assign({}, pp));
       } else {
         /* закрытая персистентная версия важнее недостримленной живой */
         merged.push(Object.assign({}, pp));
@@ -1431,7 +1457,7 @@ function wsSyncCtxChips(ctx, msgs){
   const partsSig = (arr) => (arr || []).map(p => !p ? "" : p.t === "text"
     ? `t${p.done ? 1 : 0}:${p.text || ""}`
     : `k:${p.id || ""}:${p.ok === true ? 1 : p.ok === false ? 0 : "-"}`).join("\u0001");
-  if (partsSig(merged) === partsSig(live) && live.length) return;
+  if (partsSig(merged) === partsSig(live) && live.length){ liveSetTyping(ctx, true); return; }
 
   /* перерисовываем пузырь частями (текст → чипы → текст …) */
   const typ = ctx.typingEl;
@@ -1457,7 +1483,11 @@ function wsSyncCtxChips(ctx, msgs){
   }
   ctx.curToolsBox = curBox; ctx.textEl = lastTextEl;
   if (!openText){ ctx.curTextPart = null; }
-  if (typ){ typ.remove(); if (!openText && !ctx.runEnded) ctx.agentEl.appendChild(typ); }
+  /* «печатает»: liveSetTyping сам добавит точки в конец, если открытого текста нет
+     (раньше typ просто не возвращался при openText — индикатор пропадал после
+     возврата в идущий чат до следующего события) */
+  if (typ) typ.remove();
+  liveSetTyping(ctx, true);
 }
 
 /* Границы текущего хода: последнее обычное user-сообщение (steer/скрытые уведомления —
@@ -2912,12 +2942,15 @@ async function loadSessionNow(id, opts){
     /* (C/A) идущий ход: живой пузырь возвращаем в ленту немедленно, не дожидаясь REST */
     const liveEarly = S.runs.get(id);
     if (liveEarly && !liveEarly.done && liveEarly.agentEl){
+      const earlyDetached = !!liveEarly.detached;
       liveEarly.detached = false;
       const nrm = (t) => String(t || "").replace(/\s+/g, " ").trim();
       const userText = liveEarly.userEl ? nrm(liveEarly.userEl.textContent) : "";
       const shown = userText && [...log.querySelectorAll(".msg.user")].some(e => nrm(e.textContent) === userText);
       if (liveEarly.userEl && !shown) log.appendChild(liveEarly.userEl);
       if (liveEarly.agentEl.parentNode !== log) log.appendChild(liveEarly.agentEl);
+      liveSetTyping(liveEarly, true);   /* индикатор сразу, не ждём следующего события */
+      if (earlyDetached) wsCatchUpRun(liveEarly);
       setRunning(true);
     }
   }
@@ -3013,7 +3046,9 @@ async function loadSessionNow(id, opts){
     if (info && info.runId) attachRun(id, info.runId);
   }
   const ctx = S.runs.get(id);
+  let wasDetachedCtx = false;
   if (ctx && !ctx.done){
+    wasDetachedCtx = !!ctx.detached;
     ctx.detached = false;
     /* прогон стримился, пока сессия была не на экране: возвращаем в ленту то, что уже накопилось
        (карточки инструментов, текст), иначе человек видит только «печатает…» без прогресса */
@@ -3047,7 +3082,12 @@ async function loadSessionNow(id, opts){
   }
   /* подхвачен/идущий прогон: досыпаем в живой пузырь записанные шаги хода (текст + чипы) */
   const liveNow = S.runs.get(id);
-  if (liveNow && !liveNow.done){ liveSetTurnAfter(liveNow, histMsgs); wsSyncCtxChips(liveNow, histMsgs); }
+  if (liveNow && !liveNow.done){
+    liveSetTurnAfter(liveNow, histMsgs);
+    wsSyncCtxChips(liveNow, histMsgs);
+    liveSetTyping(liveNow, true);
+    if (wasDetachedCtx) wsCatchUpRun(liveNow);
+  }
   updateSendButton();
   flushCards();
   pinBottom();

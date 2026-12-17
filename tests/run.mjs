@@ -208,6 +208,10 @@ function makeGateway(srv) {
             picker ? { last_active_at: x.last_active || 0, preview: "", last_reply: "" } : {})) });
       }
       if (m.method === "prompt.receipt") return this._reply(m.id, Object.assign({ admission_id: m.params.admission_id }, G.receipt));
+      if (m.method === "session.events.since"){
+        const rr = typeof G.sinceFor === "function" ? (G.sinceFor(m.params) || { events: [] }) : { events: [] };
+        return this._reply(m.id, rr);
+      }
       this._reply(m.id, {});
     }
     close() { this.readyState = 3; setTimeout(() => { if (this.onclose) this.onclose({}); }, 0); }
@@ -1500,6 +1504,74 @@ async function s35_reopen_same_chat_no_wipe_or_rerender() {
   dom.window.close();
 }
 
+async function s37_catchup_missed_events_and_typing() {
+  console.log("\n37. вернулись в идущий чат: пропущенные события догоняются, «печатает» на месте");
+  const srv = makeServer();
+  srv.addSession("rb", "Идёт ход", { source: "telegram" });
+  srv.addMsg("rb", { id: 1, role: "user", content: "сейчас", timestamp: 1002 });
+  srv.addSession("ra", "Другой", { source: "telegram" });
+  srv.addMsg("ra", { id: 1, role: "user", content: "привет", timestamp: 2000 });
+  srv.addMsg("ra", { id: 2, role: "assistant", content: "другой ответ", timestamp: 2001 });
+  srv.resumeFor = (sid) => sid === "rb" ? { running: true,
+    pending: [{ admission_id: "admR", status: "started", display_kind: null }], execution_generation: 5 } : {};
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "rb", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" }, beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(600);
+  check(!!doc.querySelector("#log .msg.agent .typing"), "в идущем чате «печатает» есть сразу");
+  gw.emit({ session_id: "rb", admission_id: "admR", execution_generation: 5, seq: 1, type: "message.delta", payload: { text: "част" } });
+  await sleep(200);
+  check(doc.getElementById("log").textContent.includes("част") && !doc.querySelector("#log .msg.agent .typing"), "пошёл текст — точки скрыты");
+  await win.eval("loadSession('ra')"); await sleep(400);
+  gw.sinceFor = (params) => {
+    if (params.session_id !== "rb" || params.last_seen >= 2) return { events: [] };
+    return { events: [
+      { session_id: "rb", admission_id: "admR", execution_generation: 5, seq: 2, type: "message.delta", payload: { text: "ь готова" } },
+      { session_id: "rb", admission_id: "admR", execution_generation: 5, seq: 3, type: "message.delta", payload: { text: null } },
+    ] };
+  };
+  await win.eval("loadSession('rb')"); await sleep(700);
+  const txt = doc.getElementById("log").textContent;
+  check(txt.includes("часть готова"), "пропущенная дельта догнана после возврата", txt.slice(-60));
+  check(!txt.includes("частчаст"), "текст не удвоился");
+  check(!!doc.querySelector("#log .msg.agent .typing"), "«печатает» появился сразу по возврату (а не через следующее событие)");
+  dom.window.close();
+}
+
+async function s38_wsync_closes_stale_open_text_and_typing() {
+  console.log("\n38. чат вернулся, шаг уже записан в базу (чипы есть) — открытая текстовая часть закрывается, «печатает» виден");
+  const srv = makeServer();
+  srv.addSession("rc", "Идёт ход C", { source: "telegram" });
+  srv.addMsg("rc", { id: 1, role: "user", content: "сейчас", timestamp: 1002 });
+  srv.addSession("rd", "Другой D", { source: "telegram" });
+  srv.addMsg("rd", { id: 1, role: "user", content: "привет", timestamp: 2000 });
+  srv.addMsg("rd", { id: 2, role: "assistant", content: "другой ответ D", timestamp: 2001 });
+  srv.resumeFor = (sid) => sid === "rc" ? { running: true,
+    pending: [{ admission_id: "admC", status: "started", display_kind: null }], execution_generation: 5 } : {};
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "rc", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" }, beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(600);
+  gw.emit({ session_id: "rc", admission_id: "admC", execution_generation: 5, seq: 1, type: "message.delta", payload: { text: "част" } });
+  await sleep(200);
+  await win.eval("loadSession('rd')"); await sleep(400);
+  /* пока чат был не на экране, события не дошли, но шаг уже записан в базу (текст + тулкол) */
+  srv.addMsg("rc", { id: 3, role: "assistant", content: "част", timestamp: 1003,
+    tool_calls: [{ id: "k2", function: { name: "terminal", arguments: JSON.stringify({ command: "cd /x && ls -la" }) } }] });
+  srv.addMsg("rc", { id: 4, role: "tool", tool_call_id: "k2", tool_name: "terminal", content: "ok", timestamp: 1004 });
+  gw.sinceFor = () => ({ events: [] });
+  await win.eval("loadSession('rc')"); await sleep(700);
+  const live = [...doc.querySelectorAll("#log .msg.agent")].pop();
+  check(!!live && live.querySelectorAll(".chip").length === 1, "чип записанного шага в живом пузыре");
+  check(!!live.querySelector(".typing"), "«печатает» виден сразу (открытая часть закрыта, не висит без индикатора)");
+  const parts = [...live.children].map(c => c.className.includes("typing") ? "typing" : (c.className === "tools" ? "tools" : "txt"));
+  check(parts[parts.length - 1] === "typing", "точки в конце пузыря", parts);
+  check((live.textContent.match(/част/g) || []).length === 1, "текст шага не размножился");
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -1714,6 +1786,8 @@ async function s30_rename_and_footer_version() {
   await s33_streaming_trim_and_wheel_unstick();
   await s34_cache_prefetch_after_background_finish();
   await s35_reopen_same_chat_no_wipe_or_rerender();
+  await s37_catchup_missed_events_and_typing();
+  await s38_wsync_closes_stale_open_text_and_typing();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
