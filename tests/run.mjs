@@ -1735,6 +1735,67 @@ async function s42_new_chat_opens_instantly() {
   dom.window.close();
 }
 
+async function s43_wake_catchup_animates_without_rebuild() {
+  console.log("\n43. после сна/фона догрузка шагов: старые чипы остаются, новые дописываются с анимацией (без пересборки пузыря)");
+  const srv = makeServer();
+  srv.addSession("wake", "Идёт работа", { source: "telegram" });
+  srv.addMsg("wake", { id: 1, role: "user", content: "сейчас", timestamp: 1000 });
+  srv.resumeFor = (sid) => sid === "wake" ? { running: true,
+    pending: [{ admission_id: "admW", status: "started", display_kind: null }], execution_generation: 5 } : {};
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "wake", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" }, beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  for (let i = 1; i <= 3; i++) {
+    gw.emit({ session_id: "wake", admission_id: "admW", execution_generation: 5, seq: i, type: "tool.start",
+      payload: { name: "terminal", tool_id: "t" + i, context: "шаг " + i, args: { command: "echo " + i } } });
+  }
+  await sleep(150);
+  const before = doc.querySelectorAll("#log .msg.agent .chip");
+  check(before.length === 3, "в живом пузыре 3 чипа до сна", before.length);
+  win.eval("window.__oldChips = [...document.querySelectorAll('#log .msg.agent .chip')]; 1");
+  /* пока приложение спало, модель сделала ещё 4 шага и написала текст — всё уже в базе */
+  const tsBase = Math.floor(Date.now() / 1000) + 20;
+  for (let i = 1; i <= 7; i++) {
+    srv.addMsg("wake", { id: 10 + i * 2, role: "assistant", content: "", timestamp: tsBase + i * 2,
+      tool_calls: [{ id: "t" + i, function: { name: "terminal", arguments: JSON.stringify({ command: "echo step" + i }) } }] });
+    srv.addMsg("wake", { id: 11 + i * 2, role: "tool", tool_call_id: "t" + i, tool_name: "terminal", content: "ok", timestamp: tsBase + i * 2 + 1 });
+  }
+  srv.addMsg("wake", { id: 60, role: "assistant", content: "продолжаю работу", timestamp: tsBase + 40 });
+  await win.eval("loadSession('wake', { silent: true })");
+  await sleep(300);
+  const res = win.eval(`(() => {
+    const live = document.querySelector('#log .msg.agent');
+    const chips = [...live.querySelectorAll('.chip')];
+    const oldSet = new Set(window.__oldChips);
+    const freshChips = chips.filter(c => !oldSet.has(c));
+    const freshText = [...live.children].filter(c => c.classList && c.classList.contains('fresh') && !c.classList.contains('tools'));
+    return JSON.stringify({
+      totalChips: chips.length,
+      oldConnected: window.__oldChips.every(c => c.isConnected),
+      freshCount: freshChips.length,
+      freshAnimated: freshChips.every(c => c.classList.contains('fresh') && !!c.style.animationDelay),
+      delays: freshChips.map(c => c.style.animationDelay),
+      freshTextCount: freshText.length,
+      freshText: freshText.map(c => c.textContent.trim()).join('|'),
+      lastIsTyping: live.lastElementChild && live.lastElementChild.classList.contains('typing'),
+      agents: document.querySelectorAll('#log .msg.agent').length,
+    });
+  })()`);
+  const o = JSON.parse(res);
+  check(o.totalChips === 7, "стало 7 чипов", o.totalChips);
+  check(o.oldConnected === true, "старые 3 чипа — те же DOM-узлы (пузырь не пересобирался, не моргнуло)");
+  check(o.freshCount === 4, "дописаны 4 новых чипа", o.freshCount);
+  check(o.freshAnimated === true, "новые чипы с анимацией fresh и задержкой по очереди", o.delays);
+  check(new Set(o.delays).size >= 3, "задержки разные (поочерёдное появление)", o.delays);
+  check(o.freshTextCount === 1 && o.freshText === "продолжаю работу", "новый текст тоже дописан с анимацией", o.freshText);
+  check(o.lastIsTyping === true, "«печатает» в конце пузыря");
+  check(o.agents === 1, "всё в одном живом пузыре", o.agents);
+  check(html.includes("chipIn") && html.includes("partIn"), "CSS-анимации chipIn/partIn на месте");
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -1955,6 +2016,7 @@ async function s30_rename_and_footer_version() {
   await s40_busy_cached_stale_skipped_one_paint();
   await s41_title_switches_immediately();
   await s42_new_chat_opens_instantly();
+  await s43_wake_catchup_animates_without_rebuild();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
