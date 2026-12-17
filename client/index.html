@@ -77,10 +77,6 @@ header{display:flex;align-items:center;gap:4px;
 @media (max-width:560px){ .msg.agent{max-width:100%} }
 
 #log.bulk .msg{animation:none}
-/* пузыри, нарисованные renderHistory (вся история при загрузке/переключении), НЕ
-   анимируются pop-ом: раньше bulk снимался в rAF и CSS-анимация запускалась у всех
-   сразу — выглядело как «лента моргает/перерисовывается» при каждом переходе */
-.msg.nopop{animation:none}
 @keyframes pop{from{opacity:0;transform:translateY(8px) scale(.98)}to{opacity:1;transform:none}}
 
 .msg>*:first-child{margin-top:0} .msg>*:last-child{margin-bottom:0}
@@ -329,7 +325,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 96";
+const BUILD = "ver: 98";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -438,6 +434,10 @@ function wsOnSessionsChanged(payload){
     for (const id of c.session_ids || []){ if (id){ wsDeltaIds.add(String(id)); n++; } }
     for (const id of c.deleted_ids || []){ if (id){ wsDeltaDel.add(String(id)); n++; } }
   }
+  if (changes) for (const c of changes){
+    if (!c) continue;
+    for (const id of (c.session_ids || [])) prefetchHistCache(String(id));
+  }
   utSoon();                             /* время последнего user-сообщения — вдруг писали с другого устройства */
   wsActiveSoon();                       /* статусы «в работе» — дешёвый active_list */
   if (full || n === 0 || wsDeltaIds.size + wsDeltaDel.size > 12){ wsFullSoon(); return; }
@@ -535,6 +535,7 @@ function applyBusySet(ids){
   S.busy = busy;
   for (const id of prev){
     if (busy.has(id) || S.runs.has(id)) continue;
+    prefetchHistCache(id);              /* работа в чате закончилась — освежить его кэш в фоне */
     if (id === cur && chatOnScreen()) markSeen(id); else markDone(id);
   }
   if (cur && prev.has(cur) && !busy.has(cur)){
@@ -1504,6 +1505,32 @@ function liveHidesRow(ctx, m){
 
 /* (C) кэш последних лент по сессиям: переключение чатов без пустого экрана */
 const histCache = new Map();
+/* Фоновая догрузка кэша НЕоткрытых чатов: в другом чате закончилась работа (зелёная точка
+   в списке / sessions.changed), а в кэше лежит старое сообщение. Без этого при клике
+   сначала показывалось старое из кэша, а через секунду лента перерисовывалась на новое
+   («моргает»). Теперь кэш обновляется в фоне, и клик сразу показывает свежее. */
+const cachePrefetchT = new Map();
+function prefetchHistCache(id){
+  if (!id || id === S.sessionId || !histCache.has(id)) return;
+  if (cachePrefetchT.has(id)) return;
+  cachePrefetchT.set(id, setTimeout(async () => {
+    cachePrefetchT.delete(id);
+    if (id === S.sessionId) return;
+    const cur = histCache.get(id);
+    if (!cur) return;
+    try {
+      const lim = Math.min(500, Math.max(HIST_PAGE, (cur.msgs || []).length));
+      const r = await api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${lim}&order=latest&include_compacted=1`,
+        { headers: authHeaders() });
+      if (!r || !r.ok) return;
+      const d = await r.json();
+      const page = d.data || [];
+      if (!page.length) return;
+      const now = histCache.get(id) || cur;
+      rememberHist(id, mergeMsgs(now.msgs || [], page), now.more);
+    } catch {}
+  }, 120));
+}
 function rememberHist(sid, msgs, more){
   if (!sid || !msgs || !msgs.length) return;
   try {
@@ -1619,7 +1646,6 @@ function renderHistory(msgs, animate, more){
   flushPending();   /* ход в процессе/прерван: записанные шаги видны отдельным пузырём с чипами */
   renderTarget = null;
   const anchor = renderAnchor; renderAnchor = 0;
-  for (const el of frag.querySelectorAll(".msg")) el.classList.add("nopop");
   log.replaceChildren(frag);   /* единственная подмена: лента не бывает пустой или недорисованной */
   logOwner = S.sessionId;
   const settle = () => {
@@ -2954,9 +2980,7 @@ async function loadSessionNow(id, opts){
       /* история та же И лента уже показывает эту сессию — только тогда не трогаем */
       if (known !== sig || logOwner !== id){
         histSig[id] = sig;
-        /* без анимации ленты на переключении/догрузке: animate у renderHistory = фейд
-           всей ленты, который и выглядел как «моргает/перерисовалось» */
-        renderHistory(histMsgs, false, histMore);
+        renderHistory(histMsgs, !silent && !booting, histMore);
       }
     }
   } catch (e){

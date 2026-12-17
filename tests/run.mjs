@@ -1390,8 +1390,8 @@ async function s32_drafts_per_session_and_switch_no_rerender() {
   check(!!doc.getElementById("log").textContent.includes("ответ A"), "лента A на месте");
   const rh = win.eval("JSON.stringify(window.__rh)");
   check(rh === "[false]", "возврат в A: ровно один рендер (из кэша) и без анимации (не моргает)", rh);
-  check(win.eval("[...document.querySelectorAll('#log .msg')].every(e => e.classList.contains('nopop'))") === true,
-    "все пузыри истории без pop-анимации (nopop) — при снятии bulk ничего не всплывает/не моргает");
+  check(html.includes("animation:pop .22s cubic-bezier(.2,.9,.3,1)") && !html.includes(".msg.nopop"),
+    "анимация появления пузырей (pop) сохранена — мы её не выключаем");
   dom.window.close();
 }
 
@@ -1423,6 +1423,40 @@ async function s33_streaming_trim_and_wheel_unstick() {
   check(o.finalHasPrivet === true, "финальный markdown рисуется");
   check(o.stickAfterWheel === false, "wheel вверх снимает прилипание к низу (Mac-скролл не прибивает)", o.stickAfterWheel);
   check(o.touchingAfterWheel === true, "пока крутится колесо, follow() молчит", o.touchingAfterWheel);
+  dom.window.close();
+}
+
+async function s34_cache_prefetch_after_background_finish() {
+  console.log("\n34. чат с зелёной точкой: кэш обновлён в фоне — клик показывает свежее без старого+моргания");
+  const srv = makeServer();
+  srv.addSession("ca", "Чат A", { source: "telegram" });
+  srv.addMsg("ca", { id: 1, role: "user", content: "вопрос A", timestamp: 1000 });
+  srv.addMsg("ca", { id: 2, role: "assistant", content: "ответ A", timestamp: 1001 });
+  srv.addSession("cb", "Чат B", { source: "telegram" });
+  srv.addMsg("cb", { id: 1, role: "user", content: "вопрос B", timestamp: 1100 });
+  srv.addMsg("cb", { id: 2, role: "assistant", content: "старое в B", timestamp: 1101 });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "ca", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" }, beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  await win.eval("loadSession('cb')");
+  await sleep(500);
+  check(doc.getElementById("log").textContent.includes("старое в B"), "B открыт и закэширован со старым ответом");
+  await win.eval("loadSession('ca')");
+  await sleep(500);
+  srv.addMsg("cb", { id: 3, role: "assistant", content: "новое в B", timestamp: 1300 });
+  gw.emit({ type: "sessions.changed", session_id: null, payload: { changes: [{ session_ids: ["cb"] }] } });
+  await sleep(700);
+  win.eval("window.__rh=[]; window.__origRH = renderHistory; renderHistory = function(m,a,mo){ window.__rh.push(!!a); return window.__origRH(m,a,mo); };");
+  const p = win.eval("loadSession('cb')");
+  await sleep(30);
+  check(doc.getElementById("log").textContent.includes("новое в B"), "клик по B: свежее сообщение уже на экране (из обновлённого кэша)");
+  await p; await sleep(300);
+  const txt = doc.getElementById("log").textContent;
+  check(txt.includes("новое в B") && txt.includes("вопрос B"), "B показан со свежим ответом");
+  const rh = win.eval("JSON.stringify(window.__rh)");
+  check(rh === "[false]", "ровно один рендер из кэша, свежий ответ не вызвал вторую перерисовку", rh);
   dom.window.close();
 }
 
@@ -1638,6 +1672,7 @@ async function s30_rename_and_footer_version() {
   await s31_sort_by_last_user_message();
   await s32_drafts_per_session_and_switch_no_rerender();
   await s33_streaming_trim_and_wheel_unstick();
+  await s34_cache_prefetch_after_background_finish();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
