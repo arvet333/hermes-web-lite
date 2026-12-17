@@ -1796,6 +1796,68 @@ async function s43_wake_catchup_animates_without_rebuild() {
   dom.window.close();
 }
 
+async function s44_typing_after_missed_tool_event_with_open_text() {
+  console.log("\n44. сон/фон: открытая текстовая часть + записанный тулкол (событие tool.start пропущено) — «печатает» возвращается");
+  const srv = makeServer();
+  srv.addSession("wake2", "Идёт работа", { source: "telegram" });
+  srv.addMsg("wake2", { id: 1, role: "user", content: "сейчас", timestamp: 1000 });
+  srv.resumeFor = (sid) => sid === "wake2" ? { running: true,
+    pending: [{ admission_id: "admW2", status: "started", display_kind: null }], execution_generation: 5 } : {};
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "wake2", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" }, beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  /* началось текстовое пояснение (часть открыта, точки скрыты) */
+  gw.emit({ session_id: "wake2", admission_id: "admW2", execution_generation: 5, seq: 1, type: "message.delta", payload: { text: "сейчас проверю" } });
+  await sleep(150);
+  check(doc.getElementById("log").textContent.includes("сейчас проверю") && !doc.querySelector("#log .msg.agent .typing"), "текст стримится, точек нет (как надо)");
+  /* пока спали, модель уже вызвала инструмент (в базе строка assistant с tool_calls без текста) */
+  const ts = Math.floor(Date.now() / 1000) + 5;
+  srv.addMsg("wake2", { id: 10, role: "assistant", content: "", timestamp: ts,
+    tool_calls: [{ id: "kk1", function: { name: "terminal", arguments: JSON.stringify({ command: "echo hi" }) } }] });
+  srv.addMsg("wake2", { id: 11, role: "tool", tool_call_id: "kk1", tool_name: "terminal", content: "ok", timestamp: ts + 1 });
+  await win.eval("loadSession('wake2', { silent: true })");
+  await sleep(300);
+  const live = [...doc.querySelectorAll("#log .msg.agent")].pop();
+  check(!!live.querySelectorAll(".chip").length && live.querySelectorAll(".chip").length === 1, "тулкол догружен в живой пузырь");
+  check(!!live.querySelector(".typing"), "«печатает» вернулся (устаревшая открытая текстовая часть закрыта)");
+  check((live.textContent.match(/сейчас проверю/g) || []).length === 1, "текст не размножился");
+  dom.window.close();
+}
+
+async function s45_finish_race_no_duplicate_message_and_chips() {
+  console.log("\n45. подхват на финише: финальный ответ+тулколы уже в базе, resume ещё running — один пузырь, без дубля сообщения и чипов");
+  const srv = makeServer();
+  srv.addSession("dupc", "Финиш", { source: "telegram" });
+  srv.addMsg("dupc", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
+  srv.addMsg("dupc", { id: 2, role: "assistant", content: "", timestamp: 1001,
+    tool_calls: [{ id: "k1", function: { name: "terminal", arguments: JSON.stringify({ command: "cd /x && pytest -q" }) } }] });
+  srv.addMsg("dupc", { id: 3, role: "tool", tool_call_id: "k1", tool_name: "terminal", content: "ok", timestamp: 1002 });
+  srv.addMsg("dupc", { id: 4, role: "assistant", content: "Финальный ответ", timestamp: 1003 });
+  srv.resumeFor = (sid) => sid === "dupc" ? { running: true,
+    pending: [{ admission_id: "admD", status: "started", text: "вопрос", display_kind: null }], execution_generation: 5 } : {};
+  const gw = makeGateway(srv);
+  gw.sinceFor = (params) => params.session_id === "dupc" && (params.last_seen || 0) < 2 ? { events: [
+    { session_id: "dupc", admission_id: "admD", execution_generation: 5, seq: 1, type: "tool.start",
+      payload: { name: "terminal", tool_id: "k1", context: "pytest -q", args: {} } },
+    { session_id: "dupc", admission_id: "admD", execution_generation: 5, seq: 2, type: "message.delta", payload: { text: "Финальный ответ" } },
+  ] } : { events: [] };
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "dupc", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" }, beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(900);
+  const logEl = doc.getElementById("log");
+  const agents = [...logEl.querySelectorAll(".msg.agent")];
+  check(agents.length === 1, "ровно один пузырь ассистента (живой; история ход не рисует)", agents.length);
+  const cnt = (logEl.textContent.match(/Финальный ответ/g) || []).length;
+  check(cnt === 1, "финальный ответ не удвоился", cnt);
+  const chips = logEl.querySelectorAll(".chip");
+  check(chips.length === 1, "тулкол один (не продублирован)", chips.length);
+  check(!!agents[0].querySelector(".typing"), "«печатает» на месте");
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -2017,6 +2079,8 @@ async function s30_rename_and_footer_version() {
   await s41_title_switches_immediately();
   await s42_new_chat_opens_instantly();
   await s43_wake_catchup_animates_without_rebuild();
+  await s44_typing_after_missed_tool_event_with_open_text();
+  await s45_finish_race_no_duplicate_message_and_chips();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

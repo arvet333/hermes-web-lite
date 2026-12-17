@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Hermes</title>
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1,interactive-widget=resizes-content">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="Hermes">
@@ -37,7 +37,7 @@
 html,body{margin:0;height:100%;background:var(--bg);color:var(--text);
   font:16px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,sans-serif;
   -webkit-font-smoothing:antialiased}
-body{display:flex;flex-direction:column;height:100dvh;overflow:hidden}
+body{display:flex;flex-direction:column;height:100dvh;overflow:hidden;padding-bottom:var(--kb,0px)}
 
 header{display:flex;align-items:center;gap:4px;
   padding:calc(env(safe-area-inset-top) + 8px) 8px 8px;
@@ -332,7 +332,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 104";
+const BUILD = "ver: 109";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -713,7 +713,7 @@ function markDoneAdm(ad){
   WST.doneAdm.add(ad);
   while (WST.doneAdm.size > 300) WST.doneAdm.delete(WST.doneAdm.values().next().value);
 }
-function wsForeignRun(sid, admissionId){
+function wsForeignRun(sid, admissionId, admissionText){
   mkRun(sid, admissionId);                /* транспорт: кадры -> sseFromRun */
   const agentEl = document.createElement("div"); agentEl.className = "msg agent";
   const toolsEl = document.createElement("div"); toolsEl.className = "tools";
@@ -722,7 +722,7 @@ function wsForeignRun(sid, admissionId){
   agentEl.append(toolsEl, textEl, typingEl);
   const ctx = { sid, runId: admissionId, abort: null, tools: [], done: false, whenDone: null,
                 userEl: null, agentEl, attached: true, seq: -1, text: "", gen: undefined,
-                startedAt: Date.now(), lastEvent: Date.now() };
+                startedAt: Date.now(), lastEvent: Date.now(), admissionText: admissionText || "" };
   ctx.toolsEl = toolsEl; ctx.textEl = textEl; ctx.typingEl = typingEl;
   S.runs.set(sid, ctx);
   if (sid === S.sessionId){
@@ -769,7 +769,8 @@ function wsResumeAdopt(sid, r){
   if (S.runs.has(sid) || S.attaching.has(sid)) return false;
   const ad = wsPendingAdmission(r);
   if (!ad || WST.svcAdm.has(ad) || WST.runs.get(ad) || WST.doneAdm.has(ad)) return false;
-  wsForeignRun(sid, ad);
+  const pe = (Array.isArray(r.pending) ? r.pending : []).find(x => x && String(x.admission_id) === String(ad));
+  wsForeignRun(sid, ad, pe && typeof pe.text === "string" ? pe.text : "");
   const c = S.runs.get(sid);
   if (c && histSid === sid && histMsgs && histMsgs.length) liveSetTurnAfter(c, histMsgs);
   if (c) wsCatchUpRun(c);   /* resume не несёт события хода — догоняем session.events.since */
@@ -988,7 +989,13 @@ async function wsOnReady(){
   }
   /* переподписка на открытый чат (соединение новое — подписки старого сброшены);
      resume уже знает running/pending — подхватываем идущий ход, не дожидаясь события */
-  if (S.sessionId) wsSub(S.sessionId).then(r => { if (r && S.sessionId) wsResumeAdopt(S.sessionId, r); }).catch(() => {});
+  if (S.sessionId) wsSub(S.sessionId).then(r => {
+    if (!r || !S.sessionId) return;
+    wsResumeAdopt(S.sessionId, r);
+    /* сокет переподключился, а живой пузырь уже был заведён — догоняем пропущенные события */
+    const c = S.runs.get(S.sessionId);
+    if (c && !c.done) wsCatchUpRun(c);
+  }).catch(() => {});
   /* свежий список (после старта/реконнекта — без 10-секундного кеша) и статусы «в работе» */
   wsFullAt = 0;
   loadSessionList();
@@ -1461,6 +1468,47 @@ function wsSyncCtxChips(ctx, msgs){
   for (const lp of live){ if (lp && !usedLive.has(lp)) merged.push(lp); }
   const byTs = (a, b) => ((a.ts || 0) - (b.ts || 0));
   merged.sort(byTs);
+  /* Одинаковый текст в двух частях (финальный ответ уже взят из истории/wsSync, а затем
+     его же продублировали дельты replay-событий после resume/возврата) — оставляем одну:
+     предпочтительно записанную/закрытую. Иначе в пузыре «дубль сообщения». */
+  {
+    const byText = new Map();
+    for (const p of merged){
+      if (!p || p.t !== "text") continue;
+      const k = String(p.text || "").replace(/\s+/g, " ").trim();
+      if (!k) continue;
+      const prev = byText.get(k);
+      if (!prev){ byText.set(k, p); continue; }
+      const score = (x) => (x._p ? 2 : 0) + (x.done ? 1 : 0);
+      if (score(p) > score(prev)){ p._dropPrev = prev; byText.set(k, p); }
+      else p._drop = true;
+    }
+    if (byText.size < merged.filter(x => x && x.t === "text").length){
+      const drop = new Set();
+      for (const p of merged){
+        if (!p) continue;
+        if (p._drop) drop.add(p);
+        if (p._dropPrev) drop.add(p._dropPrev);
+      }
+      if (drop.size){
+        for (let i = merged.length - 1; i >= 0; i--) if (drop.has(merged[i])) merged.splice(i, 1);
+      }
+    }
+    for (const p of merged){ if (p){ delete p._drop; delete p._dropPrev; } }
+  }
+
+  /* Открытая текстовая часть, за которой в истории уже есть записанные шаги (чипы),
+     устарела: сегмент завершён (событие его закрытия могло не дойти, пока чат был не
+     на экране/вкладка спала). Закрываем — иначе «печатает» не возвращался (openText),
+     хотя в пузыре уже висели новые тулколы. Реально стримящийся новый текст стоит
+     ПОСЛЕ всех записанных шагов и остаётся открытым. */
+  let persistedAfter = false;
+  for (let i = merged.length - 1; i >= 0; i--){
+    const p = merged[i];
+    if (!p) continue;
+    if (p._p) persistedAfter = true;
+    else if (p.t === "text" && !p.done && persistedAfter) p.done = true;
+  }
 
   /* ничего не изменилось — не трогаем DOM (не мигаем и не рвём стримящуюся часть) */
   const partsSig = (arr) => (arr || []).map(p => !p ? "" : p.t === "text"
@@ -1614,26 +1662,37 @@ function turnAfterIdOf(msgs){
 }
 function liveSetTurnAfter(ctx, msgs){
   if (!ctx || !msgs || !msgs.length) return;
-  /* если история заканчивается готовым ответом ассистента (без tool_calls) — идущий ход
-     ещё не записал в базу ни одного своего шага: граница ПОСЛЕ последней строки, иначе
-     в живой пузырь затянуло бы ответ прошлого хода (ложно «текущий» по последнему user) */
+  /* если история заканчивается готовым ответом ассистента (без tool_calls) — обычно это
+     прошлый ход (новый ещё не записал user-сообщение): граница ПОСЛЕ него, иначе ответ
+     прошлого хода затянуло бы в живой пузырь. НО если это ответ УЖЕ идущего хода
+     (записался в базу в момент финиша/подхвата): между последним user и этим ответом
+     уже есть строки хода (тулколы) или последний user — это текст нашего pending-ввода —
+     тогда граница по user: история спрячет весь ход (ответ+тулколы), а покажет его
+     живой пузырь. Раньше в этом случае граница ставилась ПОСЛЕ ответа и ход рисовался
+     дважды: в истории (ответ + чипы) и в живом пузыре — «дубль сообщения, тулколы». */
   let last = null;
   for (let i = msgs.length - 1; i >= 0; i--){
     const m = msgs[i];
     if (!m || machineryRow(m)) continue;
     last = m; break;
   }
+  const uid = turnAfterIdOf(msgs);
   if (last && last.role === "assistant" && !(Array.isArray(last.tool_calls) && last.tool_calls.length)
       && typeof last.content === "string" && cleanText(last.content)){
-    /* Граница уже установлена по user-сообщению этого хода — НЕ трогаем: финальный
-       ответ идущего хода может успеть записаться в базу до message.complete; если
-       сдвинуть границу за него, история нарисует весь ход пузырём, а живой пузырь
-       останется рядом — дубль до перезагрузки. */
-    if (ctx.turnAfterId == null && last.id != null) ctx.turnAfterId = last.id;
+    if (ctx.turnAfterId == null){
+      let matchesPending = false;
+      if (uid != null && ctx.admissionText){
+        const um = msgs.find(m => m && m.id != null && Number(m.id) === Number(uid));
+        const ut = um && typeof um.content === "string" ? um.content.replace(/\s+/g, " ").trim() : "";
+        const pt = String(ctx.admissionText).replace(/\s+/g, " ").trim();
+        if (ut && pt && (ut === pt || pt.startsWith(ut) || ut.startsWith(pt))) matchesPending = true;
+      }
+      const useUser = uid != null && matchesPending;
+      ctx.turnAfterId = useUser ? uid : (last.id != null ? last.id : uid);
+    }
     return;
   }
-  const after = turnAfterIdOf(msgs);
-  if (after != null) ctx.turnAfterId = after;
+  if (ctx.turnAfterId == null && uid != null) ctx.turnAfterId = uid;
 }
 function liveIsTurnRow(ctx, m){
   if (!ctx || !m) return false;
@@ -1643,7 +1702,19 @@ function liveIsTurnRow(ctx, m){
 }
 function liveHidesRow(ctx, m){
   if (!ctx || ctx.done || !m || m.role !== "assistant") return false;
-  return liveIsTurnRow(ctx, m);
+  if (liveIsTurnRow(ctx, m)) return true;
+  /* финальный ответ уже записан в базу, а живой пузырь показывает тот же текст —
+     не рисуем его ещё раз в истории (гонка на самом финише хода) */
+  const raw = typeof m.content === "string" ? m.content : "";
+  const t = raw.replace(/\s+/g, " ").trim();
+  if (t.length > 20 && Array.isArray(ctx.parts)){
+    for (const p of ctx.parts){
+      if (!p || p.t !== "text") continue;
+      const q = String(p.text || "").replace(/\s+/g, " ").trim();
+      if (q && (q === t || q.startsWith(t) || t.startsWith(q))) return true;
+    }
+  }
+  return false;
 }
 
 /* (C) кэш последних лент по сессиям: переключение чатов без пустого экрана */
@@ -3963,6 +4034,74 @@ input.addEventListener("focus", () => {
   /* клавиатура отнимает высоту — если читаю конец, остаюсь на нём, иначе не трогаю */
   setTimeout(follow, 350);
 });
+/* Клавиатура (как в официальном веб-клиенте): на iPad/Android она перекрывает
+   layout-вьюпорт, не уменьшая его. По visualViewport считаем, сколько закрыто
+   снизу, и поднимаем колонку (--kb -> padding-bottom у body), чтобы поле ввода
+   стояло над клавиатурой. iOS при этом ещё и сдвигает видимую область под
+   фокус; после закрытия клавиатуры кнопкой на ней сдвиг остаётся — снизу
+   висит пустая полоса. Сбрасываем его, но только когда клавиатура ушла
+   целиком (иначе дёргалось бы на анимации) и через scrollTo(0,0), а не через
+   постоянный pin — pin, как пишут в офф-клиенте, воюет с iOS. */
+(() => {
+  const vv = window.visualViewport;
+  if (!vv) return;
+  const MIN_KB = 80;              /* меньше — это адресная строка, не клавиатура */
+  let kbWasOpen = false, resetRaf = 0, resetUntil = 0, settleT = 0;
+  const resetPan = () => {
+    if (vv.offsetTop > 0 || window.scrollY > 0 || document.documentElement.scrollTop > 0){
+      window.scrollTo(0, 0);
+      document.documentElement.scrollTop = 0;
+      document.body.scrollTop = 0;
+    }
+  };
+  /* клавиатура только что закрылась: iOS ещё доезжает и может оставить scroll
+     (по логам с iPad: scrollY 340 → 153 → 304). Держим окно на верху ~0.9 с, пока
+     не уляжется — это не постоянный pin, а короткая уборка после закрытия. */
+  const settle = () => {
+    clearTimeout(settleT); settleT = 0;
+    if (!resetUntil || Date.now() >= resetUntil) return;
+    resetPan();
+    settleT = setTimeout(settle, 70);
+  };
+  const sync = () => {
+    /* На iPad при открытии клавиатуры window.innerHeight падает до видимой
+       высоты (830), а высота раскладки остаётся в documentElement.clientHeight
+       (1170) — перекрытие и считаем по ней, иначе видим «клавиатуры нет». */
+    const room = document.documentElement.clientHeight || window.innerHeight || 0;
+    const visible = Math.max(0, Math.round(room - vv.height));
+    const kbOpen = visible >= MIN_KB;
+    /* перекрытие за вычетом сдвига, который iOS уже сделала сама */
+    const inset = Math.round(room - vv.height - vv.offsetTop);
+    const pad = kbOpen && inset >= MIN_KB ? inset : 0;
+    document.documentElement.style.setProperty("--kb", pad + "px");
+    if (kbOpen){
+      kbWasOpen = true;
+      resetUntil = 0;
+      if (settleT){ clearTimeout(settleT); settleT = 0; }
+      if (pad > 0){
+        const comp = document.getElementById("composer");
+        if (comp && comp.offsetParent !== null){
+          const delta = Math.round(comp.getBoundingClientRect().bottom - (vv.offsetTop + vv.height));
+          if (delta > 1) window.scrollBy(0, delta);
+        }
+      }
+      return;
+    }
+    if (resetUntil && Date.now() < resetUntil){ settle(); return; }
+    if (!kbWasOpen) return;
+    kbWasOpen = false;
+    resetUntil = Date.now() + 900;
+    cancelAnimationFrame(resetRaf);
+    resetRaf = requestAnimationFrame(() => {
+      resetRaf = requestAnimationFrame(() => { resetRaf = 0; resetPan(); });
+    });
+    settle();
+  };
+  vv.addEventListener("resize", sync);
+  vv.addEventListener("scroll", sync);
+  window.addEventListener("resize", sync);
+  sync();
+})();
 /* На компьютере Enter отправляет (Shift+Enter — перенос строки), на телефоне
    Enter по-прежнему переносит строку: там отправка только кнопкой.
    Признак «компьютер»: нет сенсорного экрана (maxTouchPoints == 0) либо есть
@@ -4226,6 +4365,10 @@ async function boot(){
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible"){
       restoreRuns();
+      if (WS_API && S.sessionId){
+        const c = S.runs.get(S.sessionId);
+        if (c && !c.done) wsCatchUpRun(c);   /* догоняем события, пропущенные пока вкладка спала */
+      }
       if (!WS_API || WST.off) syncLive();
       /* вернулись из фона: висящий поток переустанавливаем */
       kickRuns(true);
