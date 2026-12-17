@@ -90,6 +90,8 @@ header{display:flex;align-items:center;gap:4px;
 .msg blockquote{margin:.5em 0;padding:.2em 0 .2em .8em;border-left:3px solid var(--line);color:var(--dim)}
 .msg hr{border:0;border-top:1px solid var(--line);margin:1em 0}
 .msg a{color:var(--accent);text-decoration:none}
+.msg.user a{color:inherit;text-decoration:underline;text-underline-offset:2px;
+  text-decoration-color:rgba(255,255,255,.75)}
 .msg code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
 .msg :not(pre)>code{background:var(--code-bg);border:1px solid var(--line);padding:1px 5px;border-radius:6px}
 .msg pre{background:var(--code-bg);border:1px solid var(--line);border-radius:12px;padding:10px 12px;
@@ -337,7 +339,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 113";
+const BUILD = "ver: 114";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
