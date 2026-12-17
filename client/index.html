@@ -339,7 +339,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 114";
+const BUILD = "ver: 115";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -1911,7 +1911,12 @@ function renderHistory(msgs, animate, more){
      DOM-узлы остаются на месте. */
   const oldHist = [...log.children].filter(c => c.dataset && c.dataset.hist === "1");
   const soft = oldHist.length > 0;
+  const hadAnyMsg = !!log.querySelector(".msg");
   const wasAtBottom = S.stick || (log.scrollHeight - log.scrollTop - log.clientHeight < 48);
+  const lcBefore = S.runs.get(S.sessionId);
+  const liveBefore = (lcBefore && !lcBefore.done && lcBefore.agentEl && lcBefore.agentEl.parentNode === log)
+    ? lcBefore.agentEl : null;
+  const liveKept = (!soft && liveBefore) ? liveBefore : null;
   const frag = document.createDocumentFragment();
   renderTarget = frag;
   if (!soft) log.classList.add("bulk");
@@ -2005,8 +2010,17 @@ function renderHistory(msgs, animate, more){
   for (const el of newHist){ if (el && el.dataset) el.dataset.hist = "1"; }
   let domChanged = true;
   if (!soft){
-    log.replaceChildren(frag);
-    try { (window.__hlRenderLog = window.__hlRenderLog || []).push({ t: Date.now(), sid: S.sessionId, full: true, old: 0, newer: newHist.length }); if (window.__hlRenderLog.length > 80) window.__hlRenderLog.shift(); } catch {}
+    if (liveKept){
+      /* история пришла позже уже показанного живого пузыря (resume успел раньше REST):
+         не сносим пузырь через replaceChildren — иначе он исчезал и появлялся снова
+         (анимация pop/перерисовка = моргание). Вставляем историю ПЕРЕД ним, сам узел
+         остаётся тем же и не пересоздаётся. */
+      for (const c of [...log.children]) if (c !== liveKept) c.remove();
+      log.insertBefore(frag, liveKept);
+    } else {
+      log.replaceChildren(frag);
+    }
+    try { (window.__hlRenderLog = window.__hlRenderLog || []).push({ t: Date.now(), sid: S.sessionId, full: true, old: 0, newer: newHist.length, keptLive: !!liveKept }); if (window.__hlRenderLog.length > 80) window.__hlRenderLog.shift(); } catch {}
   } else {
     /* Убираем устаревшие НЕисторические пузыри: старый живой пузырь уже
        завершившегося прогона (иначе после перечитки он остаётся рядом с ответом
@@ -2051,7 +2065,7 @@ function renderHistory(msgs, animate, more){
     suppressScroll = false;
     /* лента не заполнила экран, а история ещё есть — добрать сразу: скроллить нечего */
     if (histMore && !histBusy && log.clientHeight > 0 && log.scrollHeight <= log.clientHeight + 40) loadOlder();
-    if (animate && !soft){
+    if (animate && !soft && !liveKept && !hadAnyMsg){
       try {
         log.animate([{ opacity: 0, transform: "translateY(7px)" },
                      { opacity: 1, transform: "translateY(0)" }],
@@ -3432,6 +3446,9 @@ async function loadSessionNow(id, opts){
   let finished = false, barEl = null;
   const spinT = hardOpen ? setTimeout(() => {
     if (finished || S.sessionId !== id) return;
+    /* если на экране уже есть содержимое (кэш или живой пузырь) — никакой полоски
+       сверху: её появление/исчезновение через секунду выглядело как моргание */
+    if (log.querySelector(".msg")) return;
     barEl = document.createElement("div");
     barEl.className = "pbar";
     log.prepend(barEl);
