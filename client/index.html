@@ -332,7 +332,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 109";
+const BUILD = "ver: 110";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -1756,6 +1756,75 @@ function rememberHist(sid, msgs, more){
     if (k === sid) break;
     histCache.delete(k);
   }
+  saveSnap(sid, msgs);
+}
+/* Снимок последней ленты в localStorage: при переоткрытии приложения (холодная
+   загрузка страницы) рисуем его СРАЗУ, не оставляя пустой экран на секунды, пока
+   идут resume/REST. Раньше в этот момент «пропадало» последнее сообщение и не было
+   ни ответа, ни «печатает» — выглядело, будто ничего не отправляли. */
+const SNAP_KEY = "hl_hist_v1";
+function snapCompact(msgs){
+  const out = [];
+  for (const m of (msgs || []).slice(-90)){
+    if (!m || machineryRow(m)) continue;
+    const role = m.role;
+    if (role !== "user" && role !== "assistant" && role !== "tool") continue;
+    if (role === "tool"){
+      out.push({ id: m.id, role, tool_call_id: m.tool_call_id, tool_name: m.tool_name,
+        content: String(typeof m.content === "string" ? m.content : "").slice(0, 400),
+        timestamp: m.timestamp });
+      continue;
+    }
+    let content = typeof m.content === "string" ? m.content : "";
+    const lim = role === "assistant" ? 16000 : 8000;
+    if (content.length > lim) content = content.slice(0, lim) + "…";
+    const o = { id: m.id, role, content, timestamp: m.timestamp };
+    if (m.display_kind) o.display_kind = m.display_kind;
+    if (Array.isArray(m.tool_calls) && m.tool_calls.length){
+      o.tool_calls = m.tool_calls.slice(0, 20).map(c => {
+        const f = (c && c.function) || {};
+        let a = f.arguments;
+        if (typeof a !== "string"){ try { a = JSON.stringify(a || ""); } catch { a = ""; } }
+        return { id: c && c.id, type: (c && c.type) || "function",
+          function: { name: f.name, arguments: String(a || "").slice(0, 800) } };
+      });
+    }
+    if (role === "assistant" && !content && !(o.tool_calls && o.tool_calls.length)) continue;
+    out.push(o);
+  }
+  return out.slice(-80);
+}
+function saveSnap(sid, msgs){
+  if (!sid || !Array.isArray(msgs) || !msgs.length) return;
+  try {
+    let all = {};
+    try { all = JSON.parse(localStorage.getItem(SNAP_KEY) || "{}") || {}; } catch { all = {}; }
+    /* в снимок кладём ТОЛЬКО то, что реально видно в ленте: строки идущего хода
+       (они уже в живом пузыре) не дублируем — иначе при холодном открытии снимок
+       рисует их историей, а через 0.1 с подключается живой пузырь → вспышка дублей */
+    const lc = S.runs.get(sid);
+    const vis = (lc && !lc.done) ? msgs.filter(m => !liveHidesRow(lc, m)) : msgs;
+    all[sid] = { t: Date.now(), msgs: snapCompact(vis) };
+    const ks = Object.keys(all).sort((a, b) => (all[b].t || 0) - (all[a].t || 0));
+    while (ks.length > 3) delete all[ks.pop()];
+    localStorage.setItem(SNAP_KEY, JSON.stringify(all));
+  } catch {}
+}
+function loadSnap(sid){
+  try {
+    const all = JSON.parse(localStorage.getItem(SNAP_KEY) || "{}") || {};
+    const e = all[sid];
+    if (!e || !Array.isArray(e.msgs) || !e.msgs.length) return null;
+    return { msgs: e.msgs, more: false };
+  } catch { return null; }
+}
+function snapAppend(sid, row){
+  if (!sid || !row) return;
+  try {
+    const cur = loadSnap(sid);
+    const base = (cur && cur.msgs) ? cur.msgs : ((histSid === sid && Array.isArray(histMsgs)) ? histMsgs : []);
+    saveSnap(sid, base.concat([row]));
+  } catch {}
 }
 
 /* Подпись ленты для «не перерисовывать зря»: считается по ВИДИМЫМ строкам (скрытые
@@ -2225,6 +2294,8 @@ async function steer(text, img){
   try { const d = await r.json(); accepted = d.accepted !== false; } catch {}
   if (!accepted){ toast("Агент не принял уточнение — попробуй ещё раз"); return; }
   clearInput(); clearAttach();
+  snapAppend(sid, { id: "local-" + Date.now(), role: "user", content: text,
+    display_kind: "steer", timestamp: Date.now() / 1000 });
   const el = bubble("user");
   el.classList.add("steer");
   el.innerHTML = md(text);
@@ -2254,6 +2325,10 @@ async function send(){
 
   S.stick = true;
   localUserTs.set(sid, Date.now() / 1000);
+  /* сразу кладём своё сообщение в снимок ленты: если приложение переоткроют/выгрузят
+     в момент хода, при холодной загрузке оно уже будет на экране */
+  if (text || !img) snapAppend(sid, { id: "local-" + Date.now(), role: "user",
+    content: text || "", timestamp: Date.now() / 1000 });
   const userEl = bubble("user");
   userEl.innerHTML = (img ? `<img class="sent-img" src="${img}" alt="">` : "") + (text ? md(text) : "");
   const agentEl = bubble("agent");
@@ -3203,7 +3278,10 @@ async function loadSessionNow(id, opts){
     logOwner = null;
     /* (C) возврат в уже открывавшийся чат: рисуем сохранённую ленту сразу, не дожидаясь
        сети (официальный тоже держит состояние сессии в памяти) */
-    const cached = histCache.get(id);
+    let cached = histCache.get(id);
+    /* холодное открытие страницы: в памяти кэша нет — берём снимок из localStorage,
+       чтобы сразу был виден последний экран (сообщение пользователя, ответ), а не пустота */
+    if ((!cached || !cached.msgs || !cached.msgs.length) && booting) cached = loadSnap(id);
     const liveHere = S.runs.get(id);
     /* чат «в работе» (начат с другого устройства/Telegram), а своего живого пузыря ещё нет:
        кэш гарантированно устарел (нет новых сообщений/хода). Не показываем его, чтобы не
@@ -3212,7 +3290,7 @@ async function loadSessionNow(id, opts){
     const knownRun = !!(WST.resumeInfo && WST.resumeInfo.get(id) && WST.resumeInfo.get(id).running);
     const waitLive = WS_API && !WST.off && ((S.busy && S.busy.has(id)) || knownRun)
       && (!liveHere || liveHere.done);
-    if (cached && cached.msgs && cached.msgs.length && !waitLive){
+    if (cached && cached.msgs && cached.msgs.length && (!waitLive || booting)){
       histMsgs = cached.msgs.slice();
       histSid = id; histMore = !!cached.more;
       renderHistory(histMsgs, false, histMore);
@@ -4344,13 +4422,14 @@ async function boot(){
       toast("Список сессий не ответил — открыл последнюю из кеша", 2600);
     }
   }
+  /* сокет гейтвея поднимаем ДО загрузки чата: resume придёт раньше истории и живой
+     пузырь/«печатает» появятся в первом же кадре, а не через секунду после пустого экрана */
+  if (WS_API) wsConnect();
   if (target){
     restoreDraft(target);   /* черновик с прошлого визита (localStorage), если был */
     await loadSession(target);
   } else await newSession();
   booting = false;
-
-  if (WS_API) wsConnect();   /* сокет гейтвея — параллельно с первым рендером */
   restoreRuns();
   /* список и «в работе»: в WS-режиме — по сокету (session.list + события sessions.changed),
      опрос /live и /sessions остался только для REST-режима (?api=1) и как откат при мёртвом сокете */
