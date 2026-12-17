@@ -1654,6 +1654,47 @@ async function s40_busy_cached_stale_skipped_one_paint() {
   dom.window.close();
 }
 
+async function s41_title_switches_immediately() {
+  console.log("\n41. смена сессии: название в шапке меняется сразу (из списка), не ждёт /api/sessions/{id}");
+  const srv = makeServer();
+  srv.addSession("tta", "Первый чат", { source: "telegram" });
+  srv.addMsg("tta", { id: 1, role: "user", content: "раз", timestamp: 1000 });
+  srv.addMsg("tta", { id: 2, role: "assistant", content: "ответ раз", timestamp: 1001 });
+  srv.addSession("ttb", "Второй чат", { source: "telegram" });
+  srv.addMsg("ttb", { id: 1, role: "user", content: "два", timestamp: 1100 });
+  srv.addMsg("ttb", { id: 2, role: "assistant", content: "ответ два", timestamp: 1101 });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "tta", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" }, beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(900);
+  check(doc.getElementById("h-title").textContent === "Первый чат", "в шапке первый чат", doc.getElementById("h-title").textContent);
+  const orig = srv.fetch;
+  srv.fetch = async (url, opts) => {
+    const u = String(url || "");
+    if (u.includes("/api/sessions/ttb") && !u.includes("/messages")) await sleep(500);
+    return orig(url, opts);
+  };
+  const p = win.eval("loadSession('ttb')");
+  await sleep(30);
+  check(doc.getElementById("h-title").textContent === "Второй чат",
+    "шапка сменилась сразу из списка (мета ещё грузится 500 мс)", doc.getElementById("h-title").textContent);
+  await p; await sleep(150);
+  check(doc.getElementById("h-title").textContent === "Второй чат", "после загрузки — тот же заголовок");
+  check(doc.getElementById("log").textContent.includes("ответ два"), "история второго чата на месте");
+  /* возврат обратно тоже сразу */
+  srv.fetch = async (url, opts) => {
+    const u = String(url || "");
+    if (u.includes("/api/sessions/tta") && !u.includes("/messages")) await sleep(500);
+    return orig(url, opts);
+  };
+  const p2 = win.eval("loadSession('tta')");
+  await sleep(30);
+  check(doc.getElementById("h-title").textContent === "Первый чат", "обратно — заголовок тоже сразу", doc.getElementById("h-title").textContent);
+  await p2;
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -1872,6 +1913,7 @@ async function s30_rename_and_footer_version() {
   await s38_wsync_closes_stale_open_text_and_typing();
   await s39_boot_running_one_paint_with_typing();
   await s40_busy_cached_stale_skipped_one_paint();
+  await s41_title_switches_immediately();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

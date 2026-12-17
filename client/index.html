@@ -325,7 +325,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 101";
+const BUILD = "ver: 102";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -456,6 +456,7 @@ async function wsPatchOne(id, oldActive){
     meta = d.session || d;
   } catch { return null; }
   if (!meta || !(meta.id || meta.session_id)) return null;
+  if (meta.title) rememberTitle(id, meta.title);
   if (meta.archived || meta.hidden) return { gone: true };
   let ts = 0;
   try {
@@ -2675,6 +2676,29 @@ function chipHtml(t){
     `<span class="${bad ? "err" : "tick"}">${bad ? "✗" : "✓"}</span></div>`;
 }
 function setTitle(t){ $("h-title").textContent = t || "Hermes"; }
+/* Заголовки сессий по id: чтобы при переключении шапка менялась СРАЗУ (из списка/кэша),
+   а не после ответа /api/sessions/{id} вместе с историей (1–2 с). */
+const titleById = new Map();
+function rememberTitle(id, title){
+  if (!id) return;
+  const t = String(title || "").replace(/\s+/g, " ").trim();
+  if (t) titleById.set(String(id), t);
+}
+function knownTitle(id){
+  if (!id) return "";
+  const k = String(id);
+  if (titleById.has(k)) return titleById.get(k);
+  const scan = (arr) => {
+    if (!Array.isArray(arr)) return "";
+    const r = arr.find(x => x && x.id === k);
+    return (r && r.title) ? String(r.title).trim() : "";
+  };
+  let t = "";
+  try { t = scan(lastRows) || scan(fullRows) || scan(projRows); } catch {}
+  if (!t) try { t = scan(legacySessions()); } catch {}
+  if (t) titleById.set(k, t);
+  return t;
+}
 /* имя сессии приходит от авто-названия уже после первого ответа — подтягиваем */
 async function refreshTitle(){
   if (!S.sessionId) return;
@@ -2682,7 +2706,7 @@ async function refreshTitle(){
     const r = await api(`/api/sessions/${encodeURIComponent(S.sessionId)}`, { headers: authHeaders() });
     if (!r.ok) return;
     const d = await r.json(); const s = d.session || d;
-    if (s && s.title) setTitle(s.title);
+    if (s && s.title){ rememberTitle(S.sessionId, s.title); setTitle(s.title); }
   } catch {}
 }
 /* Переименование открытого чата: карандаш в шапке превращает заголовок в поле.
@@ -2710,6 +2734,7 @@ function stopRename(){
 }
 function cancelRename(){ if (renaming && !renameSaving) stopRename(); }
 function applyTitleLocal(sid, t){
+  rememberTitle(sid, t);
   for (const arr of [lastRows, projRows]){
     if (!Array.isArray(arr)) continue;
     const row = arr.find(x => x.id === sid);
@@ -2798,6 +2823,7 @@ async function newSession(projectId){
     if (p && projData) projData.membership[String(S.sessionId)] = p.id;
     markCurrent();
     setTitle(s.title || "Новый чат");
+    rememberTitle(S.sessionId, s.title || "Новый чат");
     log.innerHTML = "";
     /* в список — сразу, не дожидаясь ни сокета с session.list, ни базы (раньше строка
        появлялась через 3-5 с: ждали опрос + кеш serve.py) */
@@ -2913,6 +2939,11 @@ async function loadSessionNow(id, opts){
   const same = S.runs.get(id);
   if (same && !same.done){ same.detached = true; }
   S.sessionId = id; localStorage.setItem(LS.sess, id);
+  /* шапка меняется сразу на известный заголовок из списка/кэша, не ждём сеть */
+  if (draftFrom !== id || !$("h-title").textContent.trim()){
+    const kt = knownTitle(id);
+    if (kt) setTitle(kt); else if (draftFrom !== id) setTitle("Новый чат");
+  }
   if (draftFrom !== id) restoreDraft(id);
   /* поток сессии — и для «чужого» хода: подписываемся на открытый чат (идемпотентно;
      старые api_* гейтвей не резюмит — тихо игнорируем, у них остаётся список/откат) */
@@ -2982,14 +3013,23 @@ async function loadSessionNow(id, opts){
   /* заголовок и история — параллельно: раньше это были два запроса подряд по ~0,7 с */
   const pageSize = Math.min(500, (hardOpen && histSid !== id) ? HIST_OPEN : Math.max(HIST_PAGE, histMsgs.length));
   try {
-    const [meta, r, resumeR] = await Promise.all([
-      api(`/api/sessions/${encodeURIComponent(id)}`, { headers: authHeaders() }).catch(() => null),
+    /* заголовок — отдельным запросом и сразу по приходу, не блокируя историю/живой пузырь */
+    api(`/api/sessions/${encodeURIComponent(id)}`, { headers: authHeaders() }).then(async (resp) => {
+      if (!resp || !resp.ok || S.sessionId !== id) return;
+      try {
+        const d = await resp.json(); const ss = d.session || d;
+        if (ss && S.sessionId === id){
+          const tt = ss.title || "Новый чат";
+          rememberTitle(id, ss.title);
+          if (ss.title) setTitle(tt); else setTitle("Новый чат");
+          rememberSrc(id, ss.source);
+        }
+      } catch {}
+    }).catch(() => {});
+    const [r, resumeR] = await Promise.all([
       api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${pageSize}&order=latest&include_compacted=1`, { headers: authHeaders() }).catch(() => null),
       resumeP || Promise.resolve(null)
     ]);
-    if (meta && meta.ok && S.sessionId === id){
-      try { const d = await meta.json(); const s = d.session || d; if (s){ setTitle(s.title || "Новый чат"); rememberSrc(id, s.source); } } catch {}
-    }
     if (!r){
       finished = true; clearTimeout(spinT); dropBar();
       toast("История не загрузилась: нет связи");
@@ -3571,6 +3611,7 @@ function buildListViewRows(rawRows){
   /* свежий last_user_at из /user-times поверх строк REST (там этого поля нет) */
   for (const s of (rawRows || [])){
     if (!s) continue;
+    if (s.title) rememberTitle(s.id, s.title);
     const t = UT.get(s.id);
     if (t && t > (s.last_user_at || 0)) s.last_user_at = t;
   }
