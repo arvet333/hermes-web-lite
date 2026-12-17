@@ -175,11 +175,19 @@ if (other){
   await sw.win.eval(`loadSession(${JSON.stringify(target)})`);
   await sleep(450);
   const back1 = snapState(sw.win, sw.doc);
-  await sleep(1200);
+  await sw.win.eval("window.__chkNodes=[...document.querySelectorAll('#log .msg[data-hist]')]; 1");
+  await sleep(1400);
   const back2 = snapState(sw.win, sw.doc);
-  say(`переключение: туда msgs=${mid.msgs} typ=${mid.typing}; назад msgs=${back1.msgs}/${back2.msgs} typ=${back1.typing}/${back2.typing} агентов=${back2.agents}`);
+  const late = JSON.parse(sw.win.eval(`JSON.stringify({
+    kept: window.__chkNodes.length > 0 && window.__chkNodes.every(n => n.isConnected),
+    count: window.__chkNodes.length,
+    fullAfter: (window.__hlRenderLog || []).filter(e => e.full).length,
+    soft: (window.__hlRenderLog || []).filter(e => !e.full).length
+  })`));
+  say(`переключение: туда msgs=${mid.msgs} typ=${mid.typing}; назад msgs=${back1.msgs}/${back2.msgs} typ=${back1.typing}/${back2.typing} агентов=${back2.agents}; узлы истории сохранены=${late.kept} (${late.count}), soft=${late.soft}`);
   if (back1.msgs === 0 || back2.msgs === 0) failures.push("после возврата в чат пустая лента");
   if (back2.msgs > 0 && back2.text.length === 0) failures.push("после возврата пустой текст ленты");
+  if (late.count > 0 && !late.kept) failures.push("после возврата свежая история пересобрала ленту заново (полная перерисовка)");
   const swProbs = detectProblems(back2, { expectBusy: isBusy });
   for (const p of swProbs) failures.push("после переключения: " + p);
   sw.close();

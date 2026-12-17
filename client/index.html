@@ -337,7 +337,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 112";
+const BUILD = "ver: 113";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -1901,9 +1901,18 @@ function histSigFor(id, msgs){
 }
 
 function renderHistory(msgs, animate, more){
+  /* Сверка с уже нарисованной историей: не подменяем всю ленту, если изменился
+     только хвост (пришло новое сообщение) или начало (догрузили старые) — иначе
+     после переключения в чат кэш рисовался сразу, а свежая история через ~1–2 с
+     снова пересобирала ленту целиком = заметное «моргание». Строим новый набор
+     пузырей в detached-фрагменте и патчим только отличающуюся середину; старые
+     DOM-узлы остаются на месте. */
+  const oldHist = [...log.children].filter(c => c.dataset && c.dataset.hist === "1");
+  const soft = oldHist.length > 0;
+  const wasAtBottom = S.stick || (log.scrollHeight - log.scrollTop - log.clientHeight < 48);
   const frag = document.createDocumentFragment();
   renderTarget = frag;
-  log.classList.add("bulk");
+  if (!soft) log.classList.add("bulk");
   suppressScroll = true;
   /* История рисуется окном: сотни сообщений сразу — это секунды заморозки на телефоне.
      Старые страницы догружает прокрутка к верху (кнопки нет). */
@@ -1990,11 +1999,48 @@ function renderHistory(msgs, animate, more){
   flushPending();   /* ход в процессе/прерван: записанные шаги видны отдельным пузырём с чипами */
   renderTarget = null;
   const anchor = renderAnchor; renderAnchor = 0;
-  log.replaceChildren(frag);   /* единственная подмена: лента не бывает пустой или недорисованной */
+  const newHist = [...frag.children];
+  for (const el of newHist){ if (el && el.dataset) el.dataset.hist = "1"; }
+  let domChanged = true;
+  if (!soft){
+    log.replaceChildren(frag);
+    try { (window.__hlRenderLog = window.__hlRenderLog || []).push({ t: Date.now(), sid: S.sessionId, full: true, old: 0, newer: newHist.length }); if (window.__hlRenderLog.length > 80) window.__hlRenderLog.shift(); } catch {}
+  } else {
+    /* Убираем устаревшие НЕисторические пузыри: старый живой пузырь уже
+       завершившегося прогона (иначе после перечитки он остаётся рядом с ответом
+       из истории) и оптимистичные user-пузыри (их теперь представляет история /
+       localPending). Активный живой пузырь текущего ctx не трогаем. */
+    const lcNow = S.runs.get(S.sessionId);
+    const liveAgentNow = (lcNow && !lcNow.done) ? lcNow.agentEl : null;
+    for (const c of [...log.children]){
+      if (c.dataset && c.dataset.hist === "1") continue;
+      if (!c.classList || !c.classList.contains("msg")) continue;
+      if (c === liveAgentNow) continue;
+      if (c.classList.contains("busy") || c.classList.contains("placeholder")) continue;
+      c.remove();
+    }
+    const same = (a, b) => !!(a && b && a.outerHTML === b.outerHTML);
+    const O = oldHist, N = newHist;
+    let p = 0; while (p < O.length && p < N.length && same(O[p], N[p])) p++;
+    let sfx = 0; while (sfx < O.length - p && sfx < N.length - p && same(O[O.length - 1 - sfx], N[N.length - 1 - sfx])) sfx++;
+    const oldMid = O.slice(p, O.length - sfx), newMid = N.slice(p, N.length - sfx);
+    if (!oldMid.length && !newMid.length){
+      domChanged = false;      /* лента визуально та же — вообще не трогаем DOM */
+    } else {
+      let ref = null;
+      if (oldMid.length) ref = oldMid[0];
+      else if (p < O.length) ref = O[p];
+      else ref = O.length ? O[O.length - 1].nextSibling : null;
+      for (const n of newMid) log.insertBefore(n, ref);
+      for (const o of oldMid) o.remove();
+    }
+    try { (window.__hlRenderLog = window.__hlRenderLog || []).push({ t: Date.now(), sid: S.sessionId, full: false, changed: domChanged, old: O.length, newer: N.length, plus: newMid.length, minus: oldMid.length }); if (window.__hlRenderLog.length > 80) window.__hlRenderLog.shift(); } catch {}
+  }
   logOwner = S.sessionId;
+  if (!domChanged){ suppressScroll = false; return; }
   const settle = () => {
     if (anchor){ log.scrollTop = Math.max(0, log.scrollHeight - anchor); return; }
-    S.stick = true; log.scrollTop = log.scrollHeight;
+    if (!soft || wasAtBottom){ S.stick = true; log.scrollTop = log.scrollHeight; }
   };
   settle();
   requestAnimationFrame(() => {
@@ -2003,7 +2049,7 @@ function renderHistory(msgs, animate, more){
     suppressScroll = false;
     /* лента не заполнила экран, а история ещё есть — добрать сразу: скроллить нечего */
     if (histMore && !histBusy && log.clientHeight > 0 && log.scrollHeight <= log.clientHeight + 40) loadOlder();
-    if (animate){
+    if (animate && !soft){
       try {
         log.animate([{ opacity: 0, transform: "translateY(7px)" },
                      { opacity: 1, transform: "translateY(0)" }],

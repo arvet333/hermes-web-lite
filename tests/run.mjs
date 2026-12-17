@@ -1989,6 +1989,42 @@ async function s49_history_page_includes_user_message_despite_many_tool_rows() {
   dom.window.close();
 }
 
+async function s50_history_refresh_patches_dom_instead_of_full_redraw() {
+  console.log("\n50. свежая история после кэша патчит только изменённое (старые пузыри — те же DOM-узлы, без полной перерисовки)");
+  const srv = makeServer();
+  srv.addSession("sa1", "A", { source: "api_server" });
+  srv.addMsg("sa1", { id: 1, role: "user", content: "вопрос в A", timestamp: 1000 });
+  srv.addMsg("sa1", { id: 2, role: "assistant", content: "старый ответ A", timestamp: 1001 });
+  srv.addSession("sb1", "B", { source: "api_server" });
+  srv.addMsg("sb1", { id: 1, role: "user", content: "вопрос в B", timestamp: 1002 });
+  srv.addMsg("sb1", { id: 2, role: "assistant", content: "ответ B", timestamp: 1003 });
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "sa1", hl_sess: "sa1",
+    hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(600);
+  await win.eval("loadSession('sb1')");
+  await sleep(500);
+  /* в A появилось новое сообщение; возвращаемся: кэш рисуется сразу, свежая история придёт позже */
+  srv.addMsg("sa1", { id: 10, role: "user", content: "новое сообщение в A", timestamp: Math.floor(Date.now() / 2000) + 50 });
+  const p = win.eval("loadSession('sa1')");
+  await sleep(80);
+  const oldN = win.eval("window.__oldA = [...document.querySelectorAll('#log .msg[data-hist]')]; window.__oldA.length");
+  await p;
+  await sleep(500);
+  const res = JSON.parse(win.eval(`JSON.stringify({
+    same: window.__oldA.every(n => n.isConnected),
+    count: window.__oldA.length,
+    text: document.getElementById('log').textContent,
+    full: (window.__hlRenderLog || []).filter(e => e.full).length,
+    soft: (window.__hlRenderLog || []).filter(e => !e.full).length
+  })`));
+  check(oldN >= 2, "кэш A нарисован сразу (старые пузыри есть)", oldN);
+  check(res.text.includes("новое сообщение в A"), "новое сообщение появилось после свежей истории");
+  check(res.same === true, "старые пузыри — те же DOM-узлы (полной перерисовки не было)");
+  check(res.soft >= 1, "обновление истории прошло мягким патчем", res.soft);
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -2216,6 +2252,7 @@ async function s30_rename_and_footer_version() {
   await s47_background_final_text_reveals_chunk_by_chunk();
   await s48_optimistic_steer_survives_history_refresh();
   await s49_history_page_includes_user_message_despite_many_tool_rows();
+  await s50_history_refresh_patches_dom_instead_of_full_redraw();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
