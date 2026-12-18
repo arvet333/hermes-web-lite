@@ -2025,6 +2025,30 @@ async function s50_history_refresh_patches_dom_instead_of_full_redraw() {
   dom.window.close();
 }
 
+async function s51_same_message_new_id_not_duplicated() {
+  console.log("\n51. база пересоздала строку с новым id (тот же текст/время) — снимок/кэш не даёт дубля сообщения");
+  const srv = makeServer();
+  srv.addSession("dupk", "Дубли", { source: "api_server" });
+  srv.addMsg("dupk", { id: 50, role: "user", content: "вопрос пользователя", timestamp: 1000.25 });
+  srv.addMsg("dupk", { id: 100, role: "assistant", content: "ответ ассистента", timestamp: 1001.5 });
+  const snap = { dupk: { t: Date.now(), msgs: [
+    { id: 9, role: "user", content: "вопрос пользователя", timestamp: 1000.25 },
+    { id: 10, role: "assistant", content: "ответ ассистента", timestamp: 1001.5 },
+  ] } };
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "dupk", hl_sess: "dupk", hl_srv: "http://127.0.0.1:8642",
+      hl_key: "testkey", hl_hist_v1: JSON.stringify(snap) }, beforeParse: null });
+  const win = W(dom), doc = win.document;
+  await sleep(800);
+  const log = doc.getElementById("log");
+  const anst = (log.textContent.match(/ответ ассистента/g) || []).length;
+  const usrt = (log.textContent.match(/вопрос пользователя/g) || []).length;
+  check(anst === 1, "ответ ассистента ровно один раз (старый id склеен с новым)", anst);
+  check(usrt === 1, "вопрос пользователя ровно один раз", usrt);
+  check(log.querySelectorAll(".msg").length === 2, "в ленте 2 пузыря, не 4", log.querySelectorAll(".msg").length);
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -2253,6 +2277,7 @@ async function s30_rename_and_footer_version() {
   await s48_optimistic_steer_survives_history_refresh();
   await s49_history_page_includes_user_message_despite_many_tool_rows();
   await s50_history_refresh_patches_dom_instead_of_full_redraw();
+  await s51_same_message_new_id_not_duplicated();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

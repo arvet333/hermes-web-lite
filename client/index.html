@@ -339,7 +339,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 115";
+const BUILD = "ver: 116";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -3314,7 +3314,28 @@ function visibleRow(m){
   const raw = typeof m.content === "string" ? m.content : "";
   return raw.trim().length > 0;
 }
-const msgKey = (m) => (m.id != null ? "id:" + m.id : "ts:" + m.timestamp + ":" + m.role);
+/* Ключ сообщения для склейки старого кэша/снимка с свежей страницей.
+   Раньше был только id, но база может ПЕРЕСОЗДАТЬ ту же строку с новым id
+   (message_uid/содержимое/время те же — например, после переактивации/сжатия).
+   Тогда старый id из снимка и новый id из свежей истории оба оставались в
+   histMsgs → в ленте появлялся дубль сообщения (и «моргание» после перехода,
+   когда свежая история дописывала этот лишний пузырь). Поэтому склеиваем по
+   содержимому: роль + timestamp + tool_call_id/ids + текст. */
+const msgKey = (m) => {
+  if (!m) return "null";
+  const ts = typeof m.timestamp === "number" ? m.timestamp : "";
+  let c = "";
+  if (typeof m.content === "string") c = m.content;
+  else if (Array.isArray(m.content)){
+    try { c = JSON.stringify(m.content); } catch { c = String(m.content.length); }
+  }
+  let tc = "";
+  if (Array.isArray(m.tool_calls)) tc = m.tool_calls.map(x => (x && x.id) || "").join(",");
+  if (!c && !tc && !m.tool_call_id){
+    return m.id != null ? "id:" + m.id : "ts:" + ts + ":" + (m.role || "");
+  }
+  return (m.role || "") + ":" + ts + ":" + (m.tool_call_id || "") + ":" + tc + ":" + c;
+};
 let histMsgs = [];       /* загруженные сообщения текущей сессии, по возрастанию */
 let histMore = false;    /* выше есть ещё страницы */
 let histSid = "";        /* для какой сессии накоплено */
