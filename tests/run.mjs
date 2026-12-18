@@ -2049,6 +2049,36 @@ async function s51_same_message_new_id_not_duplicated() {
   dom.window.close();
 }
 
+async function s52_answer_persisted_before_stream_end_no_duplicate() {
+  console.log("\n52. ответ уже в базе (resume ещё running), затем приходит его же дельта — один пузырь и один текст");
+  const srv = makeServer();
+  srv.addSession("dv1", "Финиш без тулколов", { source: "telegram" });
+  srv.addMsg("dv1", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
+  srv.resumeFor = (sid) => sid === "dv1" ? { running: true,
+    pending: [{ admission_id: "admV", status: "started", text: "вопрос", display_kind: null }], execution_generation: 5 } : {};
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "dv1", hl_sess: "dv1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" }, beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  /* имитируем чужой/свой ctx без подсказки pending и без границы хода: как после возврата из фона */
+  win.eval("(()=>{ const c=S.runs.get('dv1'); if(!c) return 0; c.admissionText=''; c.turnAfterId=null; return 1; })()");
+  srv.addMsg("dv1", { id: 10, role: "assistant", content: "Финальный ответ", timestamp: Date.now() / 1000 });
+  await win.eval("loadSession('dv1', { silent: true, forceResume: true })");
+  await sleep(250);
+  gw.emit({ session_id: "dv1", admission_id: "admV", execution_generation: 5, seq: 2, type: "message.delta", payload: { text: "Финальный ответ" } });
+  await sleep(300);
+  const logEl = doc.getElementById("log");
+  const n = (logEl.textContent.match(/Финальный ответ/g) || []).length;
+  const agents = logEl.querySelectorAll(".msg.agent").length;
+  check(n === 1, "ответ в ленте ровно один раз (история/живой пузырь не двоятся)", n);
+  check(agents === 1, "один пузырь ассистента", agents);
+  const live = logEl.querySelector(".msg.agent");
+  const textParts = live ? [...live.children].filter(c => c.classList && !c.classList.contains("tools") && !c.classList.contains("typing")).length : 0;
+  check(textParts === 1, "одна текстовая часть в живом пузыре", textParts);
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -2278,6 +2308,7 @@ async function s30_rename_and_footer_version() {
   await s49_history_page_includes_user_message_despite_many_tool_rows();
   await s50_history_refresh_patches_dom_instead_of_full_redraw();
   await s51_same_message_new_id_not_duplicated();
+  await s52_answer_persisted_before_stream_end_no_duplicate();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

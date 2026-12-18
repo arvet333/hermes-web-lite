@@ -339,7 +339,7 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 116";
+const BUILD = "ver: 117";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -1750,6 +1750,10 @@ function liveSetTurnAfter(ctx, msgs){
         const pt = String(ctx.admissionText).replace(/\s+/g, " ").trim();
         if (ut && pt && (ut === pt || pt.startsWith(ut) || ut.startsWith(pt))) matchesPending = true;
       }
+      /* или финальный ответ записан уже во время ЭТОГО живого ctx (гонка на финише,
+         вкладка вернулась из фона): это ответ текущего хода, а не прошлого */
+      if (!matchesPending && typeof last.timestamp === "number" && ctx.startedAt
+          && last.timestamp * 1000 >= ctx.startedAt - 3000) matchesPending = true;
       const useUser = uid != null && matchesPending;
       ctx.turnAfterId = useUser ? uid : (last.id != null ? last.id : uid);
     }
@@ -2169,10 +2173,15 @@ function liveNewTextPart(ctx){
   return part;
 }
 function liveCloseText(ctx){
-  const part = ctx.curTextPart;
+  let part = ctx.curTextPart;
   if (part){
     if (!part.done){ part.done = true; if (part.text) paintText(part.el, part.text, true); }
     ctx.curTextPart = null;
+    if (liveDedupeTextParts(ctx)){
+      /* после схлопывания в пузыре осталась одна такая часть; если она открыта — закрываем */
+      const p2 = liveLastTextPart(ctx);
+      if (p2 && !p2.done){ p2.done = true; if (p2.text) paintText(p2.el, p2.text, true); }
+    }
   }
   /* даже если текстовой части не было (цепочка инструментов без текста) — точки
      «печатает» должны вернуться: работа идёт, модель думает */
@@ -2205,6 +2214,48 @@ function liveLastTextPart(ctx){
   for (let i = parts.length - 1; i >= 0; i--) if (parts[i] && parts[i].t === "text") return parts[i];
   return null;
 }
+/* В живом пузыре не должно быть двух текстовых частей с одинаковым текстом:
+   например, финальный ответ уже пришёл из истории (wsSync, persisted done-часть),
+   а затем его же продублировал replay-поток дельт после возврата/подхвата.
+   Оставляем ОТКРЫТУЮ/живую часть (в неё могут идти дальнейшие дельты), убираем
+   более раннюю записанную копию. */
+function liveDedupeTextParts(ctx){
+  const parts = (ctx && ctx.parts) || [];
+  if (parts.length < 2) return false;
+  const norm = (x) => String(x || "").replace(/\s+/g, " ").trim();
+  let changed = false;
+  const byText = new Map();
+  for (let i = 0; i < parts.length; i++){
+    const p = parts[i];
+    if (!p || p.t !== "text") continue;
+    const k = norm(p.text);
+    if (!k) continue;
+    if (!byText.has(k)){ byText.set(k, p); continue; }
+    const prev = byText.get(k);
+    /* кого оставить: открытую часть / более позднюю (живой поток) */
+    const keep = (!p.done ? p : (!prev.done ? prev : p));
+    const drop = keep === p ? prev : p;
+    if (drop.el && drop.el.parentNode) drop.el.remove();
+    const idx = parts.indexOf(drop);
+    if (idx >= 0) parts.splice(idx, 1);
+    if (ctx.curTextPart === drop) ctx.curTextPart = keep;
+    if (ctx.textEl === drop.el) ctx.textEl = keep.el;
+    byText.set(k, keep);
+    changed = true;
+    i--;   /* индекс сдвинулся */
+  }
+  if (changed){
+    ctx.parts = parts;
+    if (!ctx.curTextPart){
+      for (let i = parts.length - 1; i >= 0; i--){
+        const p = parts[i];
+        if (p && p.t === "text" && !p.done){ ctx.curTextPart = p; break; }
+      }
+    }
+  }
+  return changed;
+}
+
 function liveFinalPaint(ctx){
   if (!ctx) return;
   const p = liveLastTextPart(ctx);
@@ -2273,12 +2324,20 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
       if (event === "message.delta"){
         if (ev.delta == null){ liveCloseText(ctx); continue; }   /* граница сегмента (null text) */
         if (!gotDelta) gotDelta = true;
-        const part = liveNewTextPart(ctx);
+        let part = liveNewTextPart(ctx);
         liveSetTyping(ctx, false);      /* пошёл текст — точки убираем */
         part.text += ev.delta || "";
         ctx.text = part.text;
         const now = Date.now();
-        if (now - painted > 55){ painted = now; paintText(part.el, part.text, false); scrollBottom(); }
+        if (now - painted > 55){
+          painted = now;
+          if (liveDedupeTextParts(ctx) && part.el && !part.el.isConnected){
+            /* после схлопывания живём в оставшейся части */
+            part = ctx.curTextPart || part;
+            ctx.text = part.text;
+          }
+          paintText(part.el, part.text, false); scrollBottom();
+        }
       } else if (event === "message.interim"){
         /* промежуточный комментарий модели: если стримился — просто закрываем текстовую часть,
            если нет — дописываем его текст в часть и закрываем */
@@ -2332,6 +2391,7 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
            Кладём его в ПОСЛЕДНЮЮ текстовую часть (или новую), не трогая комментарии выше. */
         const out = typeof ev.output === "string" ? ev.output : "";
         ctx.runEnded = true;
+        liveDedupeTextParts(ctx);
         /* если поток стримил этот же текст в открытую часть — заменяем его ТАМ; иначе
            закрываем комментарий и добавляем ответ новой частью (иначе был дубль ответа:
            старая часть с тем же текстом + новая — до перечитки истории) */
@@ -2467,7 +2527,8 @@ async function send(){
 
   const ctx = { sid, runId: null, abort: null, done: false, userEl, agentEl, whenDone: null, tools: [],
                 textEl, toolsEl, typingEl,
-                seq: -1, text: "", gen: undefined, startedAt: Date.now(), lastEvent: Date.now() };
+                seq: -1, text: "", gen: undefined, startedAt: Date.now(), lastEvent: Date.now(),
+                admissionText: text || "" };
   S.runs.set(sid, ctx);
   setRunning(true);
   refreshListIfOpen();
