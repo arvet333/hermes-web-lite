@@ -434,7 +434,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 137";
+const BUILD = "v: 138";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -2978,37 +2978,11 @@ async function steer(text, img){
   toast("Дослал на ходу", 2000);
 }
 
-async function send(){
-  diagSend({ kind: "send", sidShort: (S.sessionId || "").slice(-8) });
-  /* сообщение набрано/отправлено, пока новый чат ещё создаётся: ждём его id */
-  const waitNew = newPending;
-  if (waitNew && (getText() || pending)){
-    const made = await waitNew.promise.catch(() => null);
-    if (!made || !waitNew.current || S.sessionId !== made.id) return;
-  }
-  const text = getText();
-  const img = pending;
-  const sid = S.sessionId;
-  if (!sid) return;
-  const live = S.runs.get(sid);
-  /* watermark "прочитано" на момент отправки: если ответ придёт после закрытия
-     приложения, серверный unread (last_active > last_read_at) сам покажет зелёную точку */
-  if (document.visibilityState === "visible") setSessionUnread(sid, false, { force: true });
-  /* Прогон идёт и есть что сказать: это не новый ход, а уточнение на ходу —
-     тот же /steer, что и в телеграме. Новый прогон поверх старого не запускаем. */
-  if (live && !live.done && (text || img)){ await steer(text, img); return; }
-  if ((!text && !img) || S.runs.has(sid)) return;
-  if (S.runs.size >= 3){ toast("Уже 3 задачи в работе — дождись хотя бы одной"); return; }
+function makeSentTurn(sid, text, img){
   clearInput(); clearAttach();
-
   S.stick = true;
-  localUserTs.set(sid, Date.now() / 1000);
-  /* сразу кладём своё сообщение в снимок ленты: если приложение переоткроют/выгрузят
-     в момент хода, при холодной загрузке оно уже будет на экране */
   const localRowS = { id: "local-" + Date.now(), role: "user", content: text || "",
     timestamp: Date.now() / 1000 };
-  snapAppend(sid, localRowS);
-  addLocalPendingUser(sid, { content: text || "", display_kind: null, timestamp: localRowS.timestamp });
   const userEl = bubble("user");
   userEl.innerHTML = (img ? `<img class="sent-img" src="${img}" alt="">` : "") + (text ? md(text) : "");
   const agentEl = bubble("agent");
@@ -3017,15 +2991,14 @@ async function send(){
   const typingEl = typingNode();
   agentEl.append(toolsEl, textEl, typingEl);
   pinBottom();   /* своё сообщение должно быть видно сразу, без ручной прокрутки */
-
   const ctx = { sid, runId: null, abort: null, done: false, userEl, agentEl, whenDone: null, tools: [],
                 textEl, toolsEl, typingEl,
                 seq: -1, text: "", gen: undefined, startedAt: Date.now(), lastEvent: Date.now(),
                 admissionText: text || "" };
-  S.runs.set(sid, ctx);
-  setRunning(true);
-  refreshListIfOpen();
-
+  return { ctx, localRowS };
+}
+async function launchRun(ctx, sid, text, img){
+  const { userEl, agentEl, textEl, toolsEl, typingEl } = ctx;
   /* Idempotency-Key: если ответ на POST потерялся (iOS выгрузил страницу на блокировке),
      повтор с тем же ключом вернёт тот же run_id, а не запустит второй прогон. */
   const idem = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + "-" + Math.random().toString(16).slice(2));
@@ -3112,6 +3085,108 @@ async function send(){
       if (ctx.whenDone) ctx.whenDone();
     }
   }
+}
+
+async function send(){
+  diagSend({ kind: "send", sidShort: (S.sessionId || "").slice(-8) });
+  const text = getText();
+  const img = pending;
+  if (!text && !img) return;
+  if (newPending) return;      /* создание нового чата по первой отправке ещё идёт */
+
+  /* ── первый чат: сессии ещё нет, создаём её только сейчас ── */
+  if (!S.sessionId){
+    if (!newChatCtx) return;
+    if (S.runs.size >= 3){ toast("Уже 3 задачи в работе — дождись хотя бы одной"); return; }
+    const draft = newChatCtx;
+    newChatCtx = null;
+    const { ctx, localRowS } = makeSentTurn("", text, img);
+    const me = { gen: ++newSeq, current: true };
+    newPending = me;
+    updateSendButton();
+    let s = null, err = null;
+    try {
+      const r = await api("/api/sessions", { method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify(draft.body || {}) });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const data = await r.json();
+      s = data.session || data;
+      if (!s || !s.id) throw new Error("нет id сессии");
+    } catch (e){ err = e; }
+    if (!(s && s.id)){
+      try { ctx.userEl.remove(); ctx.agentEl.remove(); } catch {}
+      if (newPending === me) newPending = null;
+      if (me.current && S.sessionId === ""){
+        if (!getText()){ input.innerText = text; autoGrow(); }
+        if (img && !pending){ pending = img; showAttach(); }
+        newChatCtx = draft;              /* можно повторить отправку */
+        setRunning(false);
+        toast("Не удалось создать сессию: " + ((err && err.message) || "ошибка"));
+      }
+      updateSendButton();
+      return;
+    }
+    const sid = s.id;
+    ctx.sid = sid;
+    const p = draft.projectId ? projById(draft.projectId) : null;
+    if (p && projData) projData.membership[String(sid)] = p.id;
+    if (me.current && S.sessionId === ""){
+      /* всё ещё в новом окне: подставляем настоящий id; введённое в поле не трогаем */
+      S.sessionId = sid; localStorage.setItem(LS.sess, sid);
+      markCurrent();
+      setTitle(s.title || "Новый чат");
+      rememberTitle(sid, s.title || "Новый чат");
+    }
+    const nowS = Date.now() / 1000;
+    localUserTs.set(sid, nowS);
+    snapAppend(sid, localRowS);
+    addLocalPendingUser(sid, { content: text || "", display_kind: null, timestamp: localRowS.timestamp });
+    const nr = { id: sid, title: s.title || "Новый чат", source: "local", started_at: nowS,
+      last_active: nowS, last_user_at: nowS, message_count: 0, running: false,
+      cwd: (draft.body && draft.body.cwd) || "" };
+    if (Array.isArray(lastRows)){
+      lastRows = [nr, ...lastRows.filter(r => r.id !== sid)];
+      S.listSig = "";
+    }
+    if (S.sessionId === sid){
+      if (listView === "project" && p && viewPid === p.id){
+        projRows = [nr, ...(projRows || []).filter(r => r.id !== sid)];
+        projSig = "";
+        renderProjectRows();
+      } else if (listView === "all" && Array.isArray(lastRows)){
+        renderSessions(lastRows);
+        markCurrent();
+      }
+    }
+    if (newPending === me) newPending = null;
+    me.current = false;
+    S.runs.set(sid, ctx);
+    setRunning(S.sessionId === sid);
+    refreshListIfOpen();
+    await launchRun(ctx, sid, text, img);
+    return;
+  }
+
+  /* ── уже существующая сессия ── */
+  const sid = S.sessionId;
+  const live = S.runs.get(sid);
+  /* watermark "прочитано" на момент отправки: если ответ придёт после закрытия
+     приложения, серверный unread (last_active > last_read_at) сам покажет зелёную точку */
+  if (document.visibilityState === "visible") setSessionUnread(sid, false, { force: true });
+  /* Прогон идёт и есть что сказать: это не новый ход, а уточнение на ходу —
+     тот же /steer, что и в телеграме. Новый прогон поверх старого не запускаем. */
+  if (live && !live.done && (text || img)){ await steer(text, img); return; }
+  if (S.runs.has(sid)) return;
+  if (S.runs.size >= 3){ toast("Уже 3 задачи в работе — дождись хотя бы одной"); return; }
+  const { ctx, localRowS } = makeSentTurn(sid, text, img);
+  localUserTs.set(sid, Date.now() / 1000);
+  snapAppend(sid, localRowS);
+  addLocalPendingUser(sid, { content: text || "", display_kind: null, timestamp: localRowS.timestamp });
+  S.runs.set(sid, ctx);
+  setRunning(true);
+  refreshListIfOpen();
+  await launchRun(ctx, sid, text, img);
 }
 
 function approvalCard(ctx, runId, ev, kind){
@@ -3927,98 +4002,51 @@ async function commitRename(){
 }
 
 let newBusy = false;
-let newPending = null;      /* создание нового чата в фоне (окно открываем сразу) */
+let newPending = null;      /* создание нового чата по первой отправке (идёт в фоне) */
+let newChatCtx = null;      /* пустое окно «Новый чат»: серверная сессия ещё не создана */
 let newSeq = 0;
 async function newSession(projectId){
-  if (newBusy) return;          /* двойной тап плодил пустые сессии */
+  if (newBusy) return;
   cancelRename();
+  /* повторный тап по «＋», пока мы уже в пустом новом окне: не затираем набранное */
+  if (!S.sessionId && newChatCtx) return;
   newBusy = true;
-  const oldSid = S.sessionId;
-  const me = { gen: ++newSeq, current: true, promise: null };
-  newPending = me;
-  /* без title: имя сессии генерирует сам Hermes по первому сообщению (как в телеграме) */
-  const p = projectId ? projById(projectId) : null;
-  const body = {};
-  if (p){
-    body.project_id = p.id;
-    const cwd = p.primary_path || (Array.isArray(p.folders) && p.folders[0]) || "";
-    if (cwd) body.cwd = cwd;
-  }
-  /* Оптимистично открываем пустое окно нового чата СРАЗУ: session.create на этом сервере
-     отвечает 1–3 с (commit_local_session + resume), и раньше всё это время на экране
-     висел старый чат. Сообщение, отправленное до ответа, send() подождёт (newPending).
-     Если пользователь ушёл в другой чат — по приходу id просто добавим строку в список. */
-  if (oldSid) saveDraft(oldSid);
-  if (oldSid){
-    const prevRun = S.runs.get(oldSid);
-    if (prevRun && S.sessionId === oldSid){
-      prevRun.detached = true;
-      if (prevRun.userEl) prevRun.userEl.remove();
-      if (prevRun.agentEl) prevRun.agentEl.remove();
-    }
-  }
-  S.sessionId = "";
-  localStorage.removeItem(LS.sess);
-  restoreDraft("");        /* поле пустое; черновик старого чата уже сохранён за ним */
-  clearAttach();
-  clearBusyMark();
-  try { setRunning(false); } catch {}
-  setTitle("Новый чат");
-  log.innerHTML = "";
-  logOwner = null;
-  markCurrent();
-  updateSendButton();
-  me.promise = new Promise((res, rej) => { me._res = res; me._rej = rej; });
-  me.promise.catch(() => {});
-  let s = null, err = null;
   try {
-    const r = await api("/api/sessions", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify(body) });
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    const data = await r.json();
-    s = data.session || data;
-    if (!s || !s.id) throw new Error("нет id сессии");
-  } catch (e){ err = e; }
-  if (s && s.id){
-    if (me.current && S.sessionId === ""){
-      /* всё ещё на открытом нами пустом окне: подставляем настоящий id (введённый текст
-         НЕ трогаем — человек мог уже печатать) */
-      S.sessionId = s.id; localStorage.setItem(LS.sess, S.sessionId);
-      if (p && projData) projData.membership[String(S.sessionId)] = p.id;
-      markCurrent();
-      setTitle(s.title || "Новый чат");
-      rememberTitle(S.sessionId, s.title || "Новый чат");
-      updateSendButton();
-    }
-    /* в список — сразу, не дожидаясь session.list/базы (строка появляется через 3–5 с) */
-    const nowS = Date.now() / 1000;
-    localUserTs.set(s.id, nowS);
-    const nr = { id: s.id, title: s.title || "Новый чат", source: "local", started_at: nowS,
-      last_active: nowS, last_user_at: nowS, message_count: 0, running: false, cwd: body.cwd || "" };
-    if (Array.isArray(lastRows)){
-      lastRows = [nr, ...lastRows.filter(r => r.id !== s.id)];
-      S.listSig = "";
-    }
-    if (me.current && S.sessionId === s.id){
-      if (listView === "project" && p && viewPid === p.id){
-        projRows = [nr, ...(projRows || []).filter(r => r.id !== s.id)];
-        projSig = "";
-        renderProjectRows();
-      } else if (listView === "all" && Array.isArray(lastRows)){
-        renderSessions(lastRows);
-        markCurrent();
+    if (newPending) newPending.current = false;   /* прервали ожидание создания? окно новое */
+    const oldSid = S.sessionId;
+    if (oldSid) saveDraft(oldSid);
+    if (oldSid){
+      const prevRun = S.runs.get(oldSid);
+      if (prevRun && S.sessionId === oldSid){
+        prevRun.detached = true;
+        if (prevRun.userEl) prevRun.userEl.remove();
+        if (prevRun.agentEl) prevRun.agentEl.remove();
       }
     }
-    me._res(s);
-  } else {
-    if (me.current && S.sessionId === ""){
-      toast("Не удалось создать сессию: " + ((err && err.message) || "ошибка"));
-      if (oldSid) loadSession(oldSid);
+    const p = projectId ? projById(projectId) : null;
+    const body = {};
+    if (p){
+      body.project_id = p.id;
+      const cwd = p.primary_path || (Array.isArray(p.folders) && p.folders[0]) || "";
+      if (cwd) body.cwd = cwd;
     }
-    me._rej(err || new Error("create failed"));
-  }
-  if (newPending === me) newPending = null;
-  newBusy = false;
+    /* Сессия на сервере НЕ создаётся, пока не отправлено первое сообщение: нажал «Новый чат»
+       и передумал — в списке не остаётся пустого чата. Запоминаем только контекст
+       (проект/cwd), send() создаст сессию при первой отправке. */
+    newChatCtx = { projectId: p && p.id ? p.id : "", body, at: Date.now() };
+    S.sessionId = "";
+    localStorage.removeItem(LS.sess);
+    restoreDraft("");        /* поле пустое; черновик старого чата уже сохранён за ним */
+    clearAttach();
+    clearPendingTyping();
+    clearBusyMark();
+    try { setRunning(false); } catch {}
+    setTitle("Новый чат");
+    log.innerHTML = "";
+    logOwner = null;
+    markCurrent();
+    updateSendButton();
+  } finally { newBusy = false; }
 }
 
 /* Одна загрузка сессии за раз: два одновременных loadSession (syncLive busy→idle,
@@ -4098,6 +4126,7 @@ function mergeMsgs(oldList, page){
 /* подпись загруженной истории по сессиям: не перерисовывать ленту, если не изменилось */
 const histSig = {};
 function loadSession(id, opts){
+  if (id) newChatCtx = null;   /* ушли из пустого нового чата — черновик не сохраняем */
   diagSend({ kind: "loadSession", id: String(id || "").slice(-8), silent: !!(opts && opts.silent),
     forceResume: !!(opts && opts.forceResume), force: true,
     stack: (() => { try { return (new Error()).stack.split("\n").slice(2, 5).map(x => x.trim().replace(/^at /, "")).join(" <- ").slice(0, 220); } catch { return ""; } })() });

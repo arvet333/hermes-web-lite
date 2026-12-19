@@ -540,13 +540,15 @@ async function s8_ws_run() {
   check(win.eval("WST.up") === true, "сокет поднялся (gateway.ready)", win.eval("WST.up"));
 
   await ev(dom, "newSession()");
-  await sleep(250);
-  check(win.eval("S.sessionId") === "local-ws1", "новый чат создан через сокет", win.eval("S.sessionId"));
+  await sleep(150);
+  check(win.eval("S.sessionId") === "", "новый чат открыт, но сессия ещё не создана", win.eval("S.sessionId"));
+  check(!gw.sent.some(m => m.method === "session.create"), "session.create не уходит до первой отправки");
 
   doc.getElementById("input").textContent = "привет";
   doc.getElementById("input").dispatchEvent(new win.Event("input", { bubbles: true }));
   await ev(dom, "send()");
   await sleep(900);
+  check(win.eval("S.sessionId") === "local-ws1", "сессия создана через сокет по первой отправке", win.eval("S.sessionId"));
   check(doc.getElementById("log").textContent.includes("готово из сокета"), "поток из WS дорисован в ленте");
   check(doc.querySelectorAll("#log .chip").length === 1, "чип инструмента из tool.start", doc.querySelectorAll("#log .chip").length);
   const pv = doc.querySelector("#log .chip .pv");
@@ -884,13 +886,21 @@ async function s17_list_via_ws() {
   check(![...doc.querySelectorAll("#sessions .srow")].some(e => (e.textContent || "").includes("Третий чат")),
     "удалённая сессия пропала из списка");
 
-  /* новый чат появляется в списке сразу */
+  /* новый чат: до первой отправки пустой строки в списке нет; после отправки — сразу */
   await ev(dom, "newSession()");
+  check(win.eval("S.sessionId") === "", "новый чат открыт без сессии на сервере");
+  const hasEmptyRow = [...doc.querySelectorAll("#sessions .srow")].some(e => (e.textContent || "").includes("Новый чат"));
+  check(!hasEmptyRow && doc.querySelectorAll("#sessions .srow").length === 2,
+    "пустая строка нового чата не появляется в списке", doc.querySelectorAll("#sessions .srow").length);
+  doc.getElementById("input").textContent = "первое сообщение";
+  doc.getElementById("input").dispatchEvent(new win.Event("input", { bubbles: true }));
+  doc.getElementById("send").click();
+  await sleep(400);
   const sid = win.eval("S.sessionId");
-  check(String(sid).startsWith("local-"), "новый chat создан", sid);
+  check(String(sid).startsWith("local-"), "чат создан после первой отправки", sid);
   const hasRow = [...doc.querySelectorAll("#sessions .srow")].some(e => (e.textContent || "").includes("Новый чат"));
   check(hasRow && doc.querySelectorAll("#sessions .srow").length === 3,
-    "строка нового чата в списке сразу", doc.querySelectorAll("#sessions .srow").length);
+    "строка нового чата в списке сразу после отправки", doc.querySelectorAll("#sessions .srow").length);
   dom.window.close();
 }
 
@@ -1739,7 +1749,7 @@ async function s41_title_switches_immediately() {
 }
 
 async function s42_new_chat_opens_instantly() {
-  console.log("\n42. новый чат: окно открывается сразу, session.create (1–3 с) идёт в фоне; отправка ждёт id");
+  console.log("\n42. новый чат: окно открывается сразу и НЕ создаёт сессию; сессия появляется только при первой отправке");
   const srv = makeServer();
   srv.addSession("oldchat", "Старый чат", { source: "telegram" });
   srv.addMsg("oldchat", { id: 1, role: "user", content: "старый вопрос", timestamp: 1000 });
@@ -1752,18 +1762,24 @@ async function s42_new_chat_opens_instantly() {
   check(doc.getElementById("h-title").textContent === "Старый чат", "открыт старый чат");
   gw.createDelay = 600;
   win.eval("window.__np = newSession(); 1");
-  await sleep(60);
+  await sleep(80);
   check(doc.getElementById("h-title").textContent === "Новый чат", "шапка «Новый чат» сразу", doc.getElementById("h-title").textContent);
   check(doc.getElementById("log").children.length === 0, "лента очищена — новое окно чата открыто сразу");
-  check(win.eval("S.sessionId") === "", "id ещё не пришёл (создание в фоне)");
-  check(win.localStorage.getItem("hl_session") === null, "старый id не висит в localStorage, пока чат создаётся");
-  check(!doc.getElementById("log").querySelector(".msg"), "в новом окне нет старых пузырей");
-  /* человек уже печатает и жмёт отправить, пока сервер создаёт сессию */
+  check(win.eval("S.sessionId") === "", "id ещё не создан");
+  check(win.localStorage.getItem("hl_session") === null, "старый id не висит в localStorage");
+  check(gw.sent.filter(m => m.method === "session.create").length === 0,
+    "просто нажали «Новый чат» и не отправили → сессия на сервере НЕ создана", gw.sent.map(m => m.method));
+  /* человек печатает и жмёт отправить: сессия создаётся только сейчас, сообщение видно сразу */
   const inp = doc.getElementById("input");
   inp.textContent = "привет";
   inp.dispatchEvent(new win.Event("input", { bubbles: true }));
   await sleep(40);
   doc.getElementById("send").click();
+  await sleep(80);
+  check(gw.sent.filter(m => m.method === "session.create").length === 1, "session.create ушёл только по первой отправке");
+  check((doc.getElementById("log").textContent.match(/привет/g) || []).length === 1,
+    "сообщение показано в ленте сразу, не дожидаясь ответа создания", doc.getElementById("log").textContent.slice(0, 80));
+  check(doc.querySelectorAll("#log .msg.agent .typing").length === 1, "и «печатает» видно сразу, пока сессия создаётся");
   await sleep(900);
   const sid = win.eval("S.sessionId");
   check(sid === "local-ws1", "id нового чата подставлен после ответа session.create", sid);
@@ -2807,14 +2823,21 @@ async function s18_projects_view_and_tags() {
   check(!doc.querySelector("#sessions .srow.proj"), "внутри проекта цветная метка не дублируется");
   check((doc.getElementById("btn-new2").textContent || "").includes("Чат в проекте"),
     "кнопка создания внутри проекта", doc.getElementById("btn-new2").textContent);
-  /* создать чат в проекте: session.create с project_id и cwd */
+  /* создать чат в проекте: окно открывается без сессии; session.create с project_id/cwd — по первой отправке */
   doc.getElementById("btn-new2").click();
+  await sleep(250);
+  check(!gw.sent.some(m => m.method === "session.create"),
+    "кнопка «Чат в проекте» открывает окно без создания сессии до отправки");
+  check(win.eval("S.sessionId") === "", "id ещё не создан");
+  doc.getElementById("input").textContent = "вопрос в проекте";
+  doc.getElementById("input").dispatchEvent(new win.Event("input", { bubbles: true }));
+  doc.getElementById("send").click();
   await sleep(500);
   const sc = gw.sent.filter(m => m.method === "session.create").pop();
   check(!!sc && sc.params.project_id === "p_1" && sc.params.cwd === "/root/hermes-lite",
-    "session.create ушёл с project_id и cwd проекта", sc && sc.params);
+    "session.create ушёл с project_id и cwd проекта по первой отправке", sc && sc.params);
   const hasNew = [...doc.querySelectorAll("#sessions .srow")].some(r => (r.textContent || "").includes("Новый чат"));
-  check(hasNew, "новый чат сразу в списке проекта");
+  check(hasNew, "новый чат сразу в списке проекта после отправки");
   /* назад: проект -> проекты -> все сессии */
   doc.getElementById("btn-back").click();
   await sleep(200);
@@ -2940,10 +2963,12 @@ async function s30_rename_and_footer_version() {
   inp.dispatchEvent(new win.Event("blur"));
   await sleep(300);
   check(srv.requests.filter(r => r.method === "PATCH" && r.body && "title" in r.body).length === 2 && doc.getElementById("h-title").textContent === "Потеря фокуса", "blur сохранил название", doc.getElementById("h-title").textContent);
-  /* кнопка под списком по-прежнему создаёт чат */
+  /* кнопка под списком открывает новое окно, но сессию пока не создаёт */
   doc.getElementById("btn-new2").click();
   await sleep(300);
-  check(srv.requests.some(r => r.method === "POST" && r.path === "/api/sessions"), "кнопка под списком создаёт новый чат");
+  check(!srv.requests.some(r => r.method === "POST" && r.path === "/api/sessions"),
+    "кнопка под списком открывает новый чат без создания сессии до отправки");
+  check(win.eval("S.sessionId") === "", "пустая сессия на сервере ещё не создана");
   check(doc.activeElement === doc.getElementById("input"), "после «Новый чат» курсор сразу в поле ввода", doc.activeElement && doc.activeElement.id);
   /* клик по любой части строки (точка справа), а не только по названию */
   doc.querySelector('#sessions .srow[data-sid="n1"] .dot').click();
