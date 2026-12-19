@@ -125,7 +125,13 @@ header{display:flex;align-items:center;gap:4px;
    слова/куски внутри абзаца проявляются по очереди (см. revealDoneText). */
 .msg.agent>div.fresh.revealHost{animation:none}
 .rw{animation:chunkIn .38s ease both}
-@media (prefers-reduced-motion:reduce){.chip.fresh,.msg.agent>div.fresh,.msg.user,.rw{animation:none}}
+/* Живой markdown-стрим: новые куски текста и только что «созревшие» элементы разметки
+   (strong/список/код) мягко проявляются, уже показанные узлы не перерисовываются. */
+@keyframes mdFade{from{opacity:0}to{opacity:1}}
+@keyframes mdIn{from{opacity:0;transform:translateY(2px)}to{opacity:1;transform:none}}
+.md-new{animation:mdFade .16s ease-out both}
+.md-in{animation:mdIn .22s cubic-bezier(.22,.85,.25,1) both}
+@media (prefers-reduced-motion:reduce){.chip.fresh,.msg.agent>div.fresh,.msg.user,.rw,.md-new,.md-in{animation:none}}
 .chip .tick{color:var(--ok)} .chip .err{color:var(--bad)}
 
 .typing{display:flex;gap:4px;align-items:center;padding:3px 0}
@@ -434,7 +440,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 144";
+const BUILD = "v: 145";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -2534,16 +2540,163 @@ function streamToast(msg){
 }
 const RUN_TERMINAL_EVENTS = new Set(["run.completed", "run.failed", "run.cancelled", "run.interrupted"]);
 
-/* Во время стрима — обычный текст (textContent/один текстовый узел, ~1 мс): каждое
-   новое слово/кусок дописывается сразу, без рывков. markdown разбираем ОДИН раз на
-   финише: перерисовка innerHTML каждые 400 мс (v131) заставляла текст появляться
-   прыжками и «кривенько» перестраивать вёрстку. На больших ответах повторный разбор
-   markdown на каждый кадр слишком тяжёлый для телефона, поэтому до финала — plain. */
+/* Живой markdown-стрим: parse в template и аккуратный morph в уже показанный DOM.
+   Неизменные абзацы/слова остаются теми же узлами; новый текст дописывается кусками
+   (span.md-new, короткий fade), только что созревшая разметка (strong/list/code)
+   появляется как новый узел (md-in). Никакой замены всего innerHTML на каждом кадре —
+   поэтому нет рывков и «кривой» вёрстки, при этом markdown виден сразу. */
+function mdTextSpan(t){
+  const sp = document.createElement("span");
+  sp.className = "md-new";
+  sp.textContent = t;
+  return sp;
+}
+function mdPrepareNew(n, animate){
+  if (!animate) return n;
+  if (n.nodeType === 3){
+    if (!/\S/.test(n.nodeValue || "")) return n;
+    return mdTextSpan(n.nodeValue);
+  }
+  if (n.nodeType === 1){
+    if (n.tagName !== "BR" && n.tagName !== "IMG" && n.tagName !== "HR") n.classList.add("md-in");
+  }
+  return n;
+}
+function mdSyncAttrs(on, nn){
+  const keep = [];
+  for (const c of ["md-in", "md-new"])
+    if (on.classList && on.classList.contains(c)) keep.push(c);
+  for (const a of [...on.attributes]) on.removeAttribute(a.name);
+  for (const a of [...nn.attributes]) on.setAttribute(a.name, a.value);
+  for (const c of keep) on.classList.add(c);
+}
+function mdOldPure(on){
+  if (on.nodeType === 3) return true;
+  return !!(on.nodeType === 1 && on.tagName === "SPAN" && on.classList.contains("md-new")
+    && !on.children.length);
+}
+function mdNewPureText(nn){
+  for (const c of nn.childNodes) if (c.nodeType !== 3) return false;
+  return true;
+}
+function mdMorphTextOnly(oldEl, newEl, animate){
+  const ot = oldEl.textContent || "";
+  const nt = newEl.textContent || "";
+  if (ot === nt) return;
+  if (nt.startsWith(ot)){
+    const suf = nt.slice(ot.length);
+    if (!suf) return;
+    if (animate && /\S/.test(suf)) oldEl.appendChild(mdTextSpan(suf));
+    else oldEl.appendChild(document.createTextNode(suf));
+    return;
+  }
+  /* разметка/экранирование изменили уже написанный текст — заменяем только его */
+  oldEl.textContent = nt;
+}
+function mdMorphChildren(oldP, newP, animate){
+  const olds = [...oldP.childNodes];
+  const news = [...newP.childNodes];
+  let i = 0, j = 0;
+  while (j < news.length){
+    const nn = news[j];
+    const on = olds[i];
+    if (!on){
+      oldP.appendChild(mdPrepareNew(nn, animate));
+      j++; continue;
+    }
+    if (nn.nodeType === 3){
+      const nt = nn.nodeValue || "";
+      if (on.nodeType === 3){
+        const ot = on.nodeValue || "";
+        if (ot === nt){ i++; j++; continue; }
+        if (ot && nt.startsWith(ot)){
+          const suf = nt.slice(ot.length);
+          if (animate && /\S/.test(suf)) oldP.insertBefore(mdTextSpan(suf), on.nextSibling);
+          else on.nodeValue = nt;
+          i++; j++; continue;
+        }
+        if (nt && ot.startsWith(nt)){
+          on.nodeValue = nt;
+          i++; j++; continue;
+        }
+        let pfx = 0;
+        while (pfx < ot.length && pfx < nt.length && ot[pfx] === nt[pfx]) pfx++;
+        if (pfx > 0){
+          on.nodeValue = ot.slice(0, pfx);
+          const rem = nt.slice(pfx);
+          oldP.insertBefore(animate && /\S/.test(rem) ? mdTextSpan(rem) : document.createTextNode(rem),
+            on.nextSibling);
+          i++; j++; continue;
+        }
+        oldP.replaceChild(animate && /\S/.test(nt) ? mdTextSpan(nt) : document.createTextNode(nt), on);
+        i++; j++; continue;
+      }
+      if (on.nodeType === 1 && on.tagName === "SPAN" && on.classList.contains("md-new")
+          && !on.children.length){
+        const ot = on.textContent || "";
+        if (ot === nt){ i++; j++; continue; }
+        if (ot && nt.startsWith(ot)){
+          const suf = nt.slice(ot.length);
+          if (animate && /\S/.test(suf)) oldP.insertBefore(mdTextSpan(suf), on.nextSibling);
+          else on.textContent = nt;
+          i++; j++; continue;
+        }
+        if (nt && ot.startsWith(nt)){ on.textContent = nt; i++; j++; continue; }
+        oldP.replaceChild(animate && /\S/.test(nt) ? mdTextSpan(nt) : document.createTextNode(nt), on);
+        i++; j++; continue;
+      }
+      oldP.insertBefore(animate && /\S/.test(nt) ? mdTextSpan(nt) : document.createTextNode(nt), on);
+      j++; continue;
+    }
+    if (nn.nodeType === 1){
+      if (on.nodeType === 1 && on.tagName === nn.tagName){
+        mdSyncAttrs(on, nn);
+        if (mdNewPureText(nn) && [...on.childNodes].every(mdOldPure))
+          mdMorphTextOnly(on, nn, animate);
+        else
+          mdMorphChildren(on, nn, animate);
+        i++; j++; continue;
+      }
+      const rep = mdPrepareNew(nn, animate);
+      oldP.replaceChild(rep, on);
+      i++; j++; continue;
+    }
+    /* комментарии/прочее из marked не рисуем */
+    j++;
+  }
+  for (; i < olds.length; i++){
+    const x = olds[i];
+    if (x && x.parentNode === oldP) oldP.removeChild(x);
+  }
+}
+function mdRender(el, text, animateNew){
+  const raw = String(text || "");
+  if (el._mdText === raw && el.childNodes.length) return;
+  const html = md(raw);
+  if (!el.childNodes.length){
+    el.innerHTML = html;
+    el._mdText = raw;
+    return;
+  }
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html;
+  mdMorphChildren(el, tpl.content, animateNew);
+  el._mdText = raw;
+}
+/* Порог частоты: небольшие ответы перерисовываем на каждую дельту (morph дешёвый и
+   именно он даёт плавность), длинные — реже, чтобы телефон не тормозил на parse. */
+function mdStreamDelay(len){
+  const n = +len || 0;
+  if (n > 30000) return 280;
+  if (n > 14000) return 150;
+  if (n > 7000) return 85;
+  return 0;
+}
 function paintText(el, text, final){
   if (!el) return;
   if (el._mdTimer){ clearTimeout(el._mdTimer); el._mdTimer = 0; }
-  el._pendingMd = null;
   if (final){
+    el._pendingMd = null;
     el.classList.remove("streaming");
     const fk = String(text || "").replace(/^\s+|\s+$/g, "");
     /* тот же финальный текст уже раскрыт кусками .rw: повторный paint (replay
@@ -2553,23 +2706,34 @@ function paintText(el, text, final){
     }
     el._finalKey = fk;
     el._streamText = undefined;
-    el.innerHTML = md(text || "");
+    mdRender(el, text || "", false);
     el._mdAt = 0;
     return;
   }
   const clean = String(text || "").replace(/^\s+/, "").replace(/\s+$/, "");
-  el.classList.add("streaming");
-  /* чаще всего новый текст — это прежний + хвост: обновляем value уже существующего
-     текстового узла (без пересоздания DOM и без скачка каретки/скролла) */
-  const prev = el._streamText;
-  if (prev !== undefined && clean.startsWith(prev)
-      && el.firstChild && el.firstChild.nodeType === 3 && el.childNodes.length === 1){
-    el.firstChild.nodeValue = clean;
+  const incoming = clean.replace(/\s+$/, "");
+  if (el._finalKey && el._finalKey === incoming
+      && el.classList.contains("revealHost") && el.querySelector(".rw")) return;
+  el.classList.remove("streaming");
+  const delay = mdStreamDelay(clean.length);
+  const now = Date.now();
+  if (!el._mdAt || now - el._mdAt >= delay){
+    el._mdAt = now;
+    el._pendingMd = null;
+    mdRender(el, clean, true);
   } else {
-    el.textContent = clean;
+    el._pendingMd = clean;
+    if (!el._mdTimer){
+      el._mdTimer = setTimeout(() => {
+        el._mdTimer = 0;
+        if (el._pendingMd == null) return;
+        const t = el._pendingMd; el._pendingMd = null;
+        el._mdAt = Date.now();
+        mdRender(el, t, true);
+        try { if (typeof S !== "undefined" && S.stick && typeof follow === "function") follow(); } catch {}
+      }, Math.max(0, delay - (now - el._mdAt)));
+    }
   }
-  el._streamText = clean;
-  el._finalKey = "";
 }
 
 /* Элементы берём из ctx на каждом шаге: историю могли перерисовать посреди прогона,
