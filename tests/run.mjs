@@ -2194,6 +2194,8 @@ async function s54_unread_shared_between_devices() {
   check(!srv.readUnread.u1, "и на сервере u1 стал прочитанным");
   /* финал пришёл в фоне (не смотрели): сервер сам вывел unread по новому ответу,
      клиент не должен принудительно обнулять last_read_at */
+  await win.eval("loadSession('u2')");      /* ушли в другой чат — u1 больше не на экране */
+  await sleep(250);
   srv.readUnread.u1 = true;
   win.eval("finishMark('u1', false); 1");
   await sleep(700);
@@ -2778,6 +2780,56 @@ async function s70_history_update_reuses_live_bubble_and_animates_new() {
   dom.window.close();
 }
 
+async function s71_read_dot_self_heals_on_open_chat() {
+  console.log("\n71. зелёная точка у открытого на экране чата не залипает: самопрочтение, клик по строке, повтор PATCH");
+  const srv = makeServer();
+  srv.addSession("c71", "INAV", { source: "local" });
+  srv.addMsg("c71", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
+  srv.addMsg("c71", { id: 2, role: "assistant", content: "ответ", timestamp: 1001 });
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "c71", hl_sess: "c71",
+    hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(800);
+
+  /* сервер внезапно отдал unread:true для чата, который прямо сейчас открыт и виден */
+  win.eval("UNREAD_DIRTY.clear()");
+  srv.readUnread.c71 = true; srv.readAt = srv.readAt || {}; srv.readAt.c71 = 0;
+  await win.eval("refreshReadState()");
+  await sleep(350);
+  check(!srv.readUnread.c71, "открытый на экране чат сам дочитывается (PATCH unread:false), зелёная точка не залипает", srv.readUnread.c71);
+  check(win.eval("dotClass('c71')") === "dot", "и в списке точки нет", win.eval("dotClass('c71')"));
+
+  /* список загораживает чат (шторка открыта): unread показывается; клик по строке
+     уже открытого чата закрывает шторку и снимает точку */
+  doc.getElementById("drawer").classList.add("open");
+  win.eval("UNREAD_DIRTY.clear()");
+  srv.readUnread.c71 = true; srv.readAt.c71 = 0;
+  await win.eval("refreshReadState()");
+  await sleep(120);
+  check(win.eval("dotClass('c71')") === "dot done", "при открытой шторке непрочитанный текущий чат виден зелёным", win.eval("dotClass('c71')"));
+  doc.querySelector('#sessions .srow[data-sid="c71"]').click();
+  await sleep(350);
+  check(!doc.getElementById("drawer").classList.contains("open"), "клик закрыл шторку");
+  check(!srv.readUnread.c71 && win.eval("dotClass('c71')") === "dot",
+    "клик по строке уже открытого чата снял зелёную точку и на сервере, и локально", { unread: srv.readUnread.c71, dot: win.eval("dotClass('c71')") });
+
+  /* PATCH не дошёл (сеть/502) — повтор, точка не залипает после успешной попытки */
+  win.eval("UNREAD_DIRTY.clear()");
+  srv.readUnread.c71 = true; srv.readAt.c71 = 0;
+  const orig = srv.fetch; let fail = 1;
+  srv.fetch = async (url, opts) => {
+    if (String(url).includes("/api/sessions/c71") && opts && String(opts.method).toUpperCase() === "PATCH" && fail > 0){
+      fail--;
+      return { ok: false, status: 502, json: async () => ({ error: { message: "bad gateway" } }), text: async () => "bad gateway" };
+    }
+    return orig(url, opts);
+  };
+  win.eval("setSessionUnread('c71', false, { force: true }); 1");
+  await sleep(1200);
+  check(!srv.readUnread.c71, "PATCH unread:false повторился после 502 и дошёл до сервера", srv.readUnread.c71);
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -3135,6 +3187,7 @@ async function s66_search_spotlight() {
   await s68_switch_to_busy_chat_shows_typing_immediately();
   await s69_silent_history_update_while_typing_is_smooth();
   await s70_history_update_reuses_live_bubble_and_animates_new();
+  await s71_read_dot_self_heals_on_open_chat();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

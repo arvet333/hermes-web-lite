@@ -434,7 +434,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 138";
+const BUILD = "v: 139";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -3391,10 +3391,19 @@ async function setSessionUnread(sid, unread, opts){
   if (want) UNREAD_SET.add(sid); else UNREAD_SET.delete(sid);
   UNREAD_DIRTY.set(sid, { v: want, at: Date.now() });
   refreshDots();
-  try {
-    const r = await patchSessionJson(sid, { unread: want });
-    if (!r || !r.ok) return;
-  } catch {}
+  const attempt = async (n) => {
+    const cur = UNREAD_DIRTY.get(sid);
+    if (!cur || cur.v !== want) return;      /* состояние уже поменяли — старый запрос не нужен */
+    let r = null;
+    try { r = await patchSessionJson(sid, { unread: want }); } catch {}
+    if (r && r.ok){
+      diagSend({ kind: "unread", sid: sid.slice(-8), want, ok: true, n, force: true });
+      return;
+    }
+    diagSend({ kind: "unread", sid: sid.slice(-8), want, ok: false, n, status: (r && r.status) || 0, force: true });
+    if (n < 2) setTimeout(() => attempt(n + 1), 600 * (n + 1));
+  };
+  attempt(0);
 }
 async function refreshReadState(){
   try {
@@ -3412,8 +3421,27 @@ async function refreshReadState(){
       if (dv.v) UNREAD_SET.add(sid); else UNREAD_SET.delete(sid);
     }
     UNREAD_LOADED = true;
+    const curU = !!(S.sessionId && UNREAD_SET.has(S.sessionId));
+    if (curU !== window.__hlCurUnread){
+      window.__hlCurUnread = curU;
+      diagSend({ kind: "readstate", sid: (S.sessionId || "").slice(-8), curUnread: curU,
+        last: (READ_LAST_AT.get(S.sessionId) || 0), force: true });
+    }
     refreshDots();
+    /* открытый на экране чат нельзя считать непрочитанным: если сервер/сеть
+       оставили на нём зелёную точку (например, PATCH не дошёл) — дочитываем */
+    ensureCurrentRead();
   } catch {}
+}
+/* чат реально виден и список не загораживает его (шторка закрыта) */
+function chatReadableNow(){
+  return !!S.sessionId && document.visibilityState === "visible"
+    && !$("drawer").classList.contains("open");
+}
+function ensureCurrentRead(){
+  if (!chatReadableNow()) return;
+  const sid = S.sessionId;
+  if (serverUnread(sid)) setSessionUnread(sid, false);
 }
 let readStateSoonT = 0;
 function readStateSoon(){
@@ -4346,6 +4374,7 @@ async function loadSessionNow(id, opts){
         return;
       }
       markSeen(id);   /* история реально пришла — только теперь «прочитано» */
+      if (id === S.sessionId) ensureCurrentRead();
       /* болтливый чат (мало тул-колов): в 100 строках может быть >60 пузырей — старые
          отрезаем, их доберёт автодогрузка; смещение потом считается от histMsgs.length */
       if (page.filter(visibleRow).length > HIST_RENDER){
@@ -4559,6 +4588,7 @@ function openDrawer(){
 }
 function closeDrawer(){
   $("drawer").classList.remove("open");
+  ensureCurrentRead();
 }
 
 /* ---------- поиск по чатам (спотлайт) ----------
@@ -4886,6 +4916,9 @@ function srowEl(s, marks, withTag){
   row.addEventListener("click", async () => {
     closeDrawer();
     if (s.id === S.sessionId){      /* уже открытый чат: не перерисовываем ленту зря */
+      /* клик по строке открытого чата = открыли его (шторка уже закрыта) — снять
+         зелёную точку; раньше silent-перечитка её не трогала, индикатор залипал */
+      if (document.visibilityState === "visible") setSessionUnread(s.id, false, { force: true });
       if (!S.runs.has(s.id)) loadSession(s.id, { silent: true });
       return;
     }
