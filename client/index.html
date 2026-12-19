@@ -353,7 +353,7 @@ function diagSend(ev){
   try {
     if (typeof location === "undefined" || !/^https?:/.test(location.protocol)) return;
     const now = Date.now();
-    if (now - _diagLast < 100) return;
+    if (!(ev && ev.force) && now - _diagLast < 80) return;
     _diagLast = now;
     const body = Object.assign({ t: now, sid: (S && S.sessionId || "").slice(-8),
       vis: document.visibilityState, stick: !!(S && S.stick), booting: !!booting,
@@ -363,7 +363,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 127";
+const BUILD = "v: 128";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -602,6 +602,7 @@ function applyBusySet(ids){
   refreshDots();
 }
 function wsDown(){
+  diagSend({ kind: "wsDown" });
   const wasUp = WST.up;
   WST.up = false; WST.ws = null;
   for (const [, p] of WST.pend) p.rej(Object.assign(new Error("ws closed"), { wsClosed: true }));
@@ -777,7 +778,7 @@ function wsForeignRun(sid, admissionId, admissionText){
       histSig[sid] = null;
       setTimeout(() => { if (S.sessionId === sid && !ctx.done) loadSession(sid, { silent: true }); }, 300);
     }
-    log.appendChild(agentEl); scrollBottom(true); setRunning(true); flushCards();
+    log.appendChild(agentEl); if (S.stick) follow(); setRunning(true); flushCards();
   }
   wsForeignFinish(ctx, admissionId, textEl, toolsEl, typingEl);
 }
@@ -1084,6 +1085,7 @@ async function wsAdopt(runId){
   } catch { return null; }
 }
 async function wsOnReady(){
+  diagSend({ kind: "wsReady" });
   /* переподключились посреди прогона: заново привязаться и догнать события */
   const active = [...WST.runs.values()].filter(r => !r.done);
   for (const run of active){
@@ -1273,10 +1275,14 @@ function follow(){
   if (!S.stick || touching) return;
   log.scrollTop = log.scrollHeight;
 }
+function shortStack(skip){
+  try { return String(new Error().stack || "").split("\n").slice(skip || 2, (skip || 2) + 4)
+    .map(x => x.trim().replace(/https?:\/\/[^\/]+/g, "")).join(" <- "); } catch { return ""; }
+}
 function jumpBottom(){
   clearTimeout(touchT); touching = false; S.stick = true;
   try { const r = window.__hlScrollLog = window.__hlScrollLog || []; r.push({ t: Date.now(), kind: "jumpBottom", top: log.scrollTop, h: log.scrollHeight }); if (r.length > 80) r.shift(); } catch {}
-  diagSend({ kind: "jumpBottom", top: log.scrollTop, h: log.scrollHeight });
+  diagSend({ kind: "jumpBottom", top: log.scrollTop, h: log.scrollHeight, stack: shortStack(2) });
   log.scrollTop = log.scrollHeight;
 }
 function pinBottom(){ jumpBottom(); }
@@ -2226,7 +2232,7 @@ function renderHistory(msgs, animate, more){
       log.replaceChildren(frag);
     }
     try { (window.__hlRenderLog = window.__hlRenderLog || []).push({ t: Date.now(), sid: S.sessionId, full: true, old: 0, newer: newHist.length, keptLive: !!liveKept }); if (window.__hlRenderLog.length > 80) window.__hlRenderLog.shift(); } catch {}
-    if (!booting) diagSend({ kind: "render", full: true, old: 0, newer: newHist.length, keptLive: !!liveKept, anim: !!(animate), hadAnyMsg });
+    if (!booting) diagSend({ kind: "render", full: true, old: 0, newer: newHist.length, keptLive: !!liveKept, anim: !!(animate), hadAnyMsg, stack: shortStack(3), force: true });
   } else {
     /* Убираем устаревшие НЕисторические пузыри: старый живой пузырь уже
        завершившегося прогона (иначе после перечитки он остаётся рядом с ответом
@@ -2736,6 +2742,7 @@ async function steer(text, img){
 }
 
 async function send(){
+  diagSend({ kind: "send", sidShort: (S.sessionId || "").slice(-8) });
   /* сообщение набрано/отправлено, пока новый чат ещё создаётся: ждём его id */
   const waitNew = newPending;
   if (waitNew && (getText() || pending)){
@@ -3222,7 +3229,7 @@ async function attachRun(sid, runId){
   const live = (sid === S.sessionId);
   if (live){
     log.querySelectorAll(".msg.agent.busy, .typing.placeholder").forEach(n => n.remove());
-    log.appendChild(agentEl); scrollBottom(true); setRunning(true);
+    log.appendChild(agentEl); if (S.stick) follow(); setRunning(true);
     flushCards();
   }
 
@@ -3886,10 +3893,30 @@ async function loadSessionNow(id, opts){
         }
       } catch {}
     }).catch(() => {});
-    const [r, resumeR] = await Promise.all([
-      api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${pageSize}&order=latest&include_compacted=1`, { headers: authHeaders() }).catch(() => null),
-      resumeP || Promise.resolve(null)
-    ]);
+    const r = await api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${pageSize}&order=latest&include_compacted=1`, { headers: authHeaders() }).catch(() => null);
+    /* Не держим пустой экран, если session.resume тормозит (локальная сессия/занятый гейтвей:
+       по логам resume задерживал первую отрисовку на 2–3 с при уже готовой истории). Ждём
+       resume короткое окно; если не успел — рисуем историю, а живой пузырь/подсказки
+       подхватим тихой перечиткой, когда resume всё-таки ответит. */
+    let resumeR = null;
+    if (resumeP){
+      const quick = await Promise.race([
+        resumeP.then(v => ({ v })).catch(() => ({ v: null })),
+        new Promise(res => setTimeout(() => res({ timeout: true }), 180)),
+      ]);
+      if (quick && !quick.timeout) resumeR = quick.v;
+      else if (resumeP && typeof resumeP.then === "function"){
+        resumeP.then(rr => {
+          if (!rr) return;
+          const kick = (n) => {
+            if (S.sessionId !== id) return;
+            if (loadPending.has(id) && n < 40){ setTimeout(() => kick(n + 1), 100); return; }
+            if (S.sessionId === id) loadSession(id, { silent: true });
+          };
+          setTimeout(() => kick(0), 0);
+        }).catch(() => {});
+      }
+    }
     resumePayload = resumeR || null;
     if (!r){
       finished = true; clearTimeout(spinT); dropBar();
@@ -4759,6 +4786,7 @@ input.addEventListener("input", () => {
   draftSoon();   /* черновик за текущей сессией */
 });
 input.addEventListener("focus", () => {
+  diagSend({ kind: "inputFocus" });
   /* клавиатура отнимает высоту — если читаю конец, остаюсь на нём, иначе не трогаю */
   setTimeout(follow, 350);
 });
@@ -5096,8 +5124,11 @@ async function boot(){
   setInterval(() => { if (document.visibilityState === "visible") refreshReadState(); }, 6000);
   loadSessionList();
 
+  window.addEventListener("pageshow", (e) => diagSend({ kind: "pageshow", persisted: !!e.persisted, force: true }));
+  window.addEventListener("pagehide", () => diagSend({ kind: "pagehide", force: true }));
   /* вернулись из фона (блокировка экрана) — подхватываем прогоны, которых уже нет в памяти */
   document.addEventListener("visibilitychange", () => {
+    diagSend({ kind: "vis", force: true });
     if (document.visibilityState === "visible"){
       const hb = hiddenBase; hiddenBase = null;
       restoreRuns();

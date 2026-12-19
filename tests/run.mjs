@@ -185,8 +185,10 @@ function makeGateway(srv) {
         if (!row || row.resume_not_found) return this._deliver(JSON.stringify({ jsonrpc: "2.0", id: m.id,
           error: { code: 4001, message: "not_found", data: { reason: "not_found" } } }));
         const rx = typeof srv.resumeFor === "function" ? (srv.resumeFor(sid) || {}) : (srv.resumeExtra || {});
-        return this._reply(m.id, Object.assign({ session_id: sid, stored_session_id: sid, messages: [], message_count: 0,
+        const __reply = () => this._reply(m.id, Object.assign({ session_id: sid, stored_session_id: sid, messages: [], message_count: 0,
           execution_generation: 7 }, rx));
+        if (G.resumeDelay) return setTimeout(__reply, G.resumeDelay);
+        return __reply();
       }
       if (m.method === "prompt.submit") {
         const aid = "adm" + (++G.adm);
@@ -2431,6 +2433,52 @@ async function s61_server_request_clarify_without_live_run() {
   dom.window.close();
 }
 
+async function s62_foreign_run_does_not_yank_reader_to_bottom() {
+  console.log("\n62. чужой ход стартует в открытом чате, пока читаю старые сообщения — лента не прыгает вниз");
+  const srv = makeServer();
+  srv.addSession("fr1", "Чужой старт", { source: "telegram" });
+  srv.addMsg("fr1", { id: 1, role: "user", content: "старое", timestamp: 1000 });
+  srv.addMsg("fr1", { id: 2, role: "assistant", content: "старый ответ", timestamp: 1001 });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "fr1", hl_sess: "fr1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  win.eval("window.__jb=0; jumpBottom=()=>window.__jb++; S.stick=false;");
+  gw.emit({ session_id: "fr1", admission_id: "admFR", execution_generation: 7, type: "message.start", seq: 1,
+    payload: { turn_id: "tf" } });
+  await sleep(300);
+  check(win.eval("S.runs.has('fr1')") === true, "чужой ход подхвачен (живой пузырь есть)");
+  check(win.eval("window.__jb") === 0, "jumpBottom не вызван — читающего не швырнуло вниз", win.eval("window.__jb"));
+  gw.emit({ session_id: "fr1", admission_id: "admFR", execution_generation: 7, type: "message.complete", seq: 9,
+    payload: { text: "ответ", status: "complete" } });
+  await sleep(300);
+  dom.window.close();
+}
+
+async function s63_slow_resume_does_not_hold_blank_history() {
+  console.log("\n63. session.resume отвечает медленно (1,8 с), а история уже есть — чат рисуется сразу, не белым экраном");
+  const srv = makeServer();
+  srv.addSession("sl1", "Медленный resume", { source: "gui" });
+  srv.addMsg("sl1", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
+  srv.addMsg("sl1", { id: 2, role: "assistant", content: "ответ из истории виден быстро", timestamp: 1001 });
+  srv.resumeFor = (sid) => sid === "sl1" ? { running: false, pending: [] } : {};
+  const gw = makeGateway(srv);
+  gw.resumeDelay = 1800;
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "sl1", hl_sess: "sl1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(100);
+  const shownAtBoot = doc.getElementById("log").textContent.includes("ответ из истории виден быстро");
+  check(shownAtBoot === true, "история уже на экране, хотя resume ещё не ответил (1800 мс)", doc.getElementById("log").textContent.slice(0, 80));
+  await sleep(1700);   /* resume наконец пришёл; тихая перечитка не должна задублировать */
+  const n = (doc.getElementById("log").textContent.match(/ответ из истории виден быстро/g) || []).length;
+  check(n === 1, "после позднего resume текст ровно один раз", n);
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -2682,6 +2730,8 @@ async function s30_rename_and_footer_version() {
   await s59_event_clarify_card_from_local_session();
   await s60_resume_prompts_restore_clarify_card();
   await s61_server_request_clarify_without_live_run();
+  await s62_foreign_run_does_not_yank_reader_to_bottom();
+  await s63_slow_resume_does_not_hold_blank_history();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
