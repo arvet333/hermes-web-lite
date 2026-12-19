@@ -3263,6 +3263,9 @@ function finishMark(sid, watched){
     setSessionUnread(sid, false, { force: true });
   } else {
     markDone(sid);
+    /* финиш — новое событие: старая локальная «прочитано» не должна 5 с глушить
+       свежий серверный unread (иначе зелёная точка опаздывает/пропадает) */
+    UNREAD_DIRTY.delete(sid);
     noteFinishedUnread(sid);
     readStateSoon();
   }
