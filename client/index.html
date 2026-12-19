@@ -434,7 +434,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 135";
+const BUILD = "v: 136";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -2196,6 +2196,48 @@ function histSigFor(id, msgs){
   return sigOf(vis);
 }
 
+/* Плавная замена в открытой ленте (soft-diff): не сносим и не подменяем пузыри
+   мгновенно (это выглядело как моргание), а переиспользуем совпавшие узлы и
+   анимируем новые/изменённые через WAAPI (классов не добавляем — outerHTML остаётся
+   прежним, чтобы следующий diff не считал их изменёнными). */
+function histTextKey(el){
+  if (!el || !el.classList) return "";
+  const role = el.classList.contains("agent") ? "agent" : el.classList.contains("user") ? "user" : "";
+  if (!role) return "";
+  let txt = "";
+  if (role === "agent"){
+    for (const n of el.children){
+      if (n.classList && (n.classList.contains("tools") || n.classList.contains("typing"))) continue;
+      txt += " " + (n.textContent || "");
+    }
+  } else txt = el.textContent || "";
+  return role + ":" + String(txt || "").replace(/\s+/g, " ").trim();
+}
+function syncBubbleNode(oldN, newN){
+  try {
+    oldN.className = newN.className;
+    for (const a of [...oldN.attributes]) if (a.name !== "class") oldN.removeAttribute(a.name);
+    for (const a of [...newN.attributes]) if (a.name !== "class") oldN.setAttribute(a.name, a.value);
+    oldN.innerHTML = newN.innerHTML;
+    return true;
+  } catch { return false; }
+}
+function histMotionOk(){
+  try { return !(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches); } catch { return true; }
+}
+function histAnimEnter(el){
+  try {
+    if (el && typeof el.animate === "function" && histMotionOk())
+      el.animate([{ opacity: 0, transform: "translateY(6px)" }, { opacity: 1, transform: "translateY(0)" }],
+        { duration: 260, easing: "cubic-bezier(.22,.85,.25,1)" });
+  } catch {}
+}
+function histAnimSettle(el){
+  try {
+    if (el && typeof el.animate === "function" && histMotionOk())
+      el.animate([{ opacity: 0.62 }, { opacity: 1 }], { duration: 220, easing: "ease-out" });
+  } catch {}
+}
 function renderHistory(msgs, animate, more, why){
   /* Сверка с уже нарисованной историей: не подменяем всю ленту, если изменился
      только хвост (пришло новое сообщение) или начало (догрузили старые) — иначе
@@ -2317,12 +2359,32 @@ function renderHistory(msgs, animate, more, why){
     try { (window.__hlRenderLog = window.__hlRenderLog || []).push({ t: Date.now(), sid: S.sessionId, full: true, old: 0, newer: newHist.length, keptLive: !!liveKept }); if (window.__hlRenderLog.length > 80) window.__hlRenderLog.shift(); } catch {}
     if (!booting) diagSend({ kind: "render", full: true, old: 0, newer: newHist.length, keptLive: !!liveKept, anim: !!(animate), hadAnyMsg, why: why || "", stack: shortStack(3), force: true });
   } else {
-    /* Убираем устаревшие НЕисторические пузыри: старый живой пузырь уже
-       завершившегося прогона (иначе после перечитки он остаётся рядом с ответом
-       из истории) и оптимистичные user-пузыри (их теперь представляет история /
-       localPending). Активный живой пузырь текущего ctx не трогаем. */
+    /* Устаревшие НЕисторические пузыри (завершившийся живой прогон, оптимистичные
+       user-пузыри) не сносим сразу: если их содержимое совпало с пузырём свежей
+       истории — переиспользуем тот же DOM-узел (без подмены/моргания). Активный
+       живой пузырь текущего ctx не трогаем. */
     const lcNow = S.runs.get(S.sessionId);
     const liveAgentNow = (lcNow && !lcNow.done) ? lcNow.agentEl : null;
+    const staleMsgs = [...log.children].filter(c => c && c.classList && c.classList.contains("msg")
+      && !(c.dataset && c.dataset.hist === "1") && c !== liveAgentNow
+      && !c.classList.contains("busy") && !c.classList.contains("placeholder"));
+    let adoptedAny = false, adoptedRef = null;
+    for (const oldN of staleMsgs){
+      if (!oldN.isConnected) continue;
+      const key = histTextKey(oldN);
+      if (!key || key.length < 9) continue;       /* пустые/технические не усыновляем */
+      for (let i = newHist.length - 1; i >= 0; i--){
+        const nn = newHist[i];
+        if (histTextKey(nn) !== key) continue;
+        if (syncBubbleNode(oldN, nn)){
+          oldN.dataset.hist = "1";
+          newHist.splice(i, 1);
+          adoptedAny = true;
+          if (!adoptedRef) adoptedRef = oldN;
+        }
+        break;
+      }
+    }
     for (const c of [...log.children]){
       if (c.dataset && c.dataset.hist === "1") continue;
       if (!c.classList || !c.classList.contains("msg")) continue;
@@ -2336,14 +2398,31 @@ function renderHistory(msgs, animate, more, why){
     let sfx = 0; while (sfx < O.length - p && sfx < N.length - p && same(O[O.length - 1 - sfx], N[N.length - 1 - sfx])) sfx++;
     const oldMid = O.slice(p, O.length - sfx), newMid = N.slice(p, N.length - sfx);
     if (!oldMid.length && !newMid.length){
-      domChanged = false;      /* лента визуально та же — вообще не трогаем DOM */
+      domChanged = adoptedAny;      /* лента визуально та же — вообще не трогаем DOM */
+      if (adoptedAny) histAnimSettle(adoptedRef);
+    } else if (oldMid.length && oldMid.length === newMid.length &&
+               oldMid.every((o, i) => {
+                 const r = (el) => el.classList.contains("agent") ? "agent"
+                   : el.classList.contains("user") ? "user" : "";
+                 return !!r(o) && r(o) === r(newMid[i]);
+               })){
+      /* тот же набор пузырей, но содержимое чуть изменилось (например, чипы/статусы):
+         обновляем узлы на месте и мягко проявляем, а не удаляем/вставляем */
+      for (let i = 0; i < oldMid.length; i++) syncBubbleNode(oldMid[i], newMid[i]);
+      domChanged = true;
+      for (const o of oldMid) histAnimSettle(o);
     } else {
       let ref = null;
       if (oldMid.length) ref = oldMid[0];
       else if (p < O.length) ref = O[p];
-      else ref = O.length ? O[O.length - 1].nextSibling : null;
-      for (const n of newMid) log.insertBefore(n, ref);
+      else if (O.length) ref = O[O.length - 1].nextSibling;
+      else ref = adoptedRef;
+      for (const n of newMid){
+        log.insertBefore(n, ref);
+        if (!booting && why !== "older") histAnimEnter(n);
+      }
       for (const o of oldMid) o.remove();
+      if (adoptedAny && !newMid.length) histAnimSettle(adoptedRef);
     }
     try { (window.__hlRenderLog = window.__hlRenderLog || []).push({ t: Date.now(), sid: S.sessionId, full: false, changed: domChanged, old: O.length, newer: N.length, plus: newMid.length, minus: oldMid.length }); if (window.__hlRenderLog.length > 80) window.__hlRenderLog.shift(); } catch {}
     if (domChanged) diagSend({ kind: "render", full: false, changed: true, old: O.length, newer: N.length, plus: newMid.length, minus: oldMid.length, wasAtBottom, why: why || "", stack: shortStack(3), force: true });

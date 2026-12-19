@@ -2704,6 +2704,49 @@ async function s69_silent_history_update_deferred_while_typing() {
   dom.window.close();
 }
 
+async function s70_history_update_reuses_live_bubble_and_animates_new() {
+  console.log("\n70. тихая перечитка после живого ответа: завершённый пузырь переиспользуется (не мигает), новые пузыри появляются плавно");
+  const srv = makeServer();
+  srv.addSession("a70", "Чат", { source: "api_server" });
+  srv.addMsg("a70", { id: 1, role: "user", content: "старый вопрос", timestamp: 1000 });
+  srv.addMsg("a70", { id: 2, role: "assistant", content: "старый ответ", timestamp: 1001 });
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "a70", hl_sess: "a70", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(800);
+  win.eval(`window.__anims = 0; if (window.Element && Element.prototype) Element.prototype.animate = function(){ window.__anims++; return { finished: Promise.resolve(), cancel(){} }; };`);
+  /* живой пузырь завершившегося хода: в историю он ещё не попал, S.runs уже нет */
+  win.eval(`(() => {
+    const live = document.createElement('div');
+    live.className = 'msg agent';
+    live.innerHTML = '<div class="tools"><div class="chip"><span>⚙</span><b>terminal</b><span class="tick">✓</span></div></div><div>готово</div>';
+    document.getElementById('log').appendChild(live);
+    window.__live70 = live;
+  })()`);
+  srv.addMsg("a70", { id: 3, role: "user", content: "новый вопрос", timestamp: 1002 });
+  srv.addMsg("a70", { id: 4, role: "assistant", content: "готово", timestamp: 1003,
+    tool_calls: [{ id: "z1", function: { name: "terminal", arguments: "{}" } }] });
+  await win.eval("loadSession('a70', { silent: true })");
+  await sleep(350);
+  const st = JSON.parse(win.eval(`JSON.stringify({
+    same: window.__live70 && window.__live70.isConnected,
+    hist: window.__live70 && window.__live70.dataset ? window.__live70.dataset.hist : null,
+    agents: document.querySelectorAll('#log .msg.agent').length,
+    got: (document.getElementById('log').textContent.match(/готово/g) || []).length
+  })`));
+  check(st.same === true && st.hist === "1", "завершённый живой пузырь переиспользован как исторический (тот же DOM-узел)", st);
+  check(st.agents === 2 && st.got === 1, "дубля пузыря/текста нет: старый ответ + переиспользованный «готово»", st);
+  /* новое сообщение истории пришло без набора в поле — должно появиться плавно */
+  srv.addMsg("a70", { id: 5, role: "assistant", content: "совсем новое сообщение", timestamp: 1004 });
+  const before = win.eval("window.__anims");
+  await win.eval("loadSession('a70', { silent: true })");
+  await sleep(350);
+  check(doc.getElementById("log").textContent.includes("совсем новое сообщение"), "новый пузырь истории на месте");
+  check(win.eval("window.__anims") > before, "новый пузырь появился через анимацию (WAAPI animate), а не мгновенной подменой", { before, after: win.eval("window.__anims") });
+  check(win.eval("window.__live70.isConnected") === true, "ранее переиспользованный пузырь остался на месте");
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -3051,6 +3094,7 @@ async function s66_search_spotlight() {
   await s67_stale_runs_and_passive_unread_do_not_lie();
   await s68_switch_to_busy_chat_shows_typing_immediately();
   await s69_silent_history_update_deferred_while_typing();
+  await s70_history_update_reuses_live_bubble_and_animates_new();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
