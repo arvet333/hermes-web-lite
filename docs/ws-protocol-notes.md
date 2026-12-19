@@ -1391,3 +1391,23 @@ WS-события + jsdom-страницу, пока агент работал):
 - Тест 33 переписан: markdown strong уже во время стрима; следующая дельта сразу и
   в `.md-new`; те же p/strong узлы; `**жир**` созревает в strong с md-in; финал сохраняет
   узлы и снимает streaming. 449 ok.
+
+
+## v: 146: тулколы, пришедшие пока приложение скрыто, появляются по очереди на возврате
+
+- Лог v143 (00:29:06 hidden → 00:31:38 visible; tool calls 00:29:42–00:30:59): на возврате
+  поток догоняет пачку tool.start; в v143 чипы создавались либо в фоне с `.fresh`
+  (анимация сгорала, а `calmAnimations` при reattach ставил animation:none), либо все
+  сразу с одинаковой задержкой 0 — визуально «без анимации». Отдельного pending для
+  тулчипов, в отличие от текста, не было.
+- v146:
+  * `tool.started` при `!textPartInView(ctx)` (скрыто/пузырь не на экране) создаёт чип без
+    fresh и `tp._pendingChipReveal=true`; `flushPendingReveals` вызывает `revealPendingChips`
+    и показывает их на возврате по очереди (animationDelay 0,70,140…мс);
+  * для пачки догонов/быстрых тулколов на виду `queueChipFresh` даёт ступеньки 70 мс
+    (одиночный — 0 мс), `applyChipFresh` сбрасывает animation/перезапускает fresh;
+  * `wsSyncCtxChips` новые чипы при невидимом пузыре тоже помечает pending вместо fresh;
+  * diag `kind:"reveal", action:"chips", n` при возврате pending-чипов.
+- Тест 74: 2 tool.start пока скрыто → возврат → 2 чипа fresh с задержками 0/70 и не
+  `animation:none`; видимая пачка тоже 0/70; detached→pending без fresh→flush→fresh.
+  459 ok.

@@ -440,7 +440,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 145";
+const BUILD = "v: 146";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -1594,8 +1594,47 @@ function revealLivePart(ctx, part, baseMs){
   diagSend({ kind: "reveal", action: "part", sid: String((ctx && ctx.sid) || "").slice(-8),
     chars: String(part.text || "").length, rw: part.el.querySelectorAll(".rw").length, force: true });
 }
+function applyChipFresh(ctx, chip, delayMs){
+  if (!chip || !chip.classList) return;
+  chip._freshAt = Date.now();
+  try { chip.style.animation = ""; } catch {}
+  chip.style.animationDelay = Math.max(0, delayMs || 0) + "ms";
+  chip.classList.remove("fresh");
+  /* перезапуск CSS-анимации с новым delay (после calmAnimations/невзведённого pending) */
+  try { void chip.offsetWidth; } catch {}
+  chip.classList.add("fresh");
+}
+/* Чипы, пришедшие пачкой (догон после фона / серия тулколов), появляются по очереди:
+   задержка растёт на 70 мс. Обычный одиночный тулкол получает 0 мс. */
+function queueChipFresh(ctx, chip){
+  let n = 0;
+  if (ctx){
+    const now = Date.now();
+    if (ctx._chipAnimAt && now - ctx._chipAnimAt < 600)
+      ctx._chipAnimN = (ctx._chipAnimN || 0) + 1;
+    else ctx._chipAnimN = 0;
+    ctx._chipAnimAt = now;
+    n = ctx._chipAnimN;
+  }
+  applyChipFresh(ctx, chip, Math.min(n, 14) * 70);
+}
+function revealPendingChips(ctx){
+  if (!ctx || !ctx.parts || !textPartInView(ctx)) return;
+  const pend = [];
+  for (const p of ctx.parts)
+    if (p && p.t === "tool" && p._pendingChipReveal && p.el && p.el.isConnected) pend.push(p);
+  if (!pend.length) return;
+  let n = 0;
+  for (const p of pend){
+    applyChipFresh(ctx, p.el, Math.min(n, 14) * 70);
+    p._pendingChipReveal = false;
+    n++;
+  }
+  diagSend({ kind: "reveal", action: "chips", sid: String(ctx.sid || "").slice(-8), n, force: true });
+}
 function flushPendingReveals(ctx){
   if (!ctx || !ctx.parts || !textPartInView(ctx)) return;
+  revealPendingChips(ctx);
   for (const p of ctx.parts){
     if (p && p.t === "text" && p._pendingReveal && p.done && p.el && p.el.isConnected)
       revealLivePart(ctx, p, 0);
@@ -1926,6 +1965,7 @@ function wsSyncCtxChips(ctx, msgs){
     };
     const freshClass = (el) => {
       el.classList.add("fresh");
+      el._freshAt = Date.now();
       el.style.animationDelay = Math.min(newCount, 14) * 70 + "ms";
       newCount++;
     };
@@ -1974,7 +2014,8 @@ function wsSyncCtxChips(ctx, msgs){
             curBox = document.createElement("div"); curBox.className = "tools";
             placeNew(curBox, idx);
           }
-          freshClass(chip);
+          if (textPartInView(ctx)) freshClass(chip);
+          else p._pendingChipReveal = true;
           curBox.appendChild(chip);
           p.el = chip;
         } else {
@@ -3043,15 +3084,22 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
         let growOldH = 0;
         try { growOldH = (growHost && growHost.isConnected) ? (growHost.getBoundingClientRect().height || 0) : 0; } catch {}
         const chip = document.createElement("div");
-        chip.className = "chip fresh";
+        chip.className = "chip";
         chip.innerHTML = `<span>⚙</span><b>${escapeHtml(ev.tool || ev.tool_name || "tool")}</b>` +
           `<span class="pv">${escapeHtml(ev.preview || "")}</span><span class="mark">…</span>`;
         box.appendChild(chip); scrollBottom();
-        animateBubbleGrowth(growHost, growOldH);
         const tp = { t: "tool", id: tid, name: ev.tool || ev.tool_name || "tool", pv: ev.preview || "",
                      ok: null, el: chip, ts: Date.now() / 1000 };
         ctx.parts = ctx.parts || []; ctx.parts.push(tp);
         ctx.tools.push(tp);
+        if (textPartInView(ctx)){
+          queueChipFresh(ctx, chip);
+          animateBubbleGrowth(growHost, growOldH);
+        } else {
+          /* пришло, пока приложение скрыто / пузырь не на экране: не проигрываем
+             анимацию в фоне, а откладываем до возврата (flushPendingReveals) */
+          tp._pendingChipReveal = true;
+        }
       } else if (event === "tool.completed" || event === "tool.failed"){
         const bad = event === "tool.failed" || ev.error;
         const tid = String(ev.toolId || "");

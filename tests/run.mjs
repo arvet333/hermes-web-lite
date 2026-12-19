@@ -3248,7 +3248,89 @@ async function s66_search_spotlight() {
   dom.window.close();
 }
 
+async function s74_hidden_tool_chips_reveal_on_wake() {
+  console.log("\n74. тулколы пришли пока приложение скрыто: на возврате чипы появляются по очереди (fresh + задержки), возврат не гасит анимацию");
+  const srv = makeServer();
+  srv.addSession("r74", "Фон-тулколы", { source: "api_server" });
+  srv.addMsg("r74", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
+  srv.resumeFor = (sid) => sid === "r74" ? { running: true,
+    pending: [{ admission_id: "adm74", status: "started", display_kind: null }], execution_generation: 5 } : {};
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "r74", hl_sess: "r74", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  check(win.eval("S.runs.has('r74')") === true, "живой ход есть");
+  let hidden = false;
+  Object.defineProperty(doc, "visibilityState", { get: () => hidden ? "hidden" : "visible", configurable: true });
+  hidden = true;
+  doc.dispatchEvent(new win.Event("visibilitychange"));
+  await sleep(80);
+  /* два инструмента начались, пока приложение скрыто; поток/SSE усыплён */
+  for (let i = 1; i <= 2; i++) {
+    gw.emit({ session_id: "r74", admission_id: "adm74", execution_generation: 5, seq: i, type: "tool.start",
+      payload: { name: "terminal", tool_id: "h" + i, context: "шаг " + i, args: { command: "echo " + i } } });
+  }
+  await sleep(180);
+  hidden = false;
+  doc.dispatchEvent(new win.Event("visibilitychange"));
+  await sleep(1800);   /* поток переподключается и догоняет оба tool.start */
+  const hid = JSON.parse(win.eval(`(() => {
+    const chips = [...document.querySelectorAll('#log .msg.agent .chip')];
+    return JSON.stringify({ n: chips.length, fresh: chips.filter(c => c.classList.contains("fresh")).length,
+      delays: chips.map(c => c.style.animationDelay), animNone: chips.map(c => c.style.animation) });
+  })()`));
+  check(hid.n === 2, "догнанные чипы созданы в живом пузыре", hid);
+  check(hid.fresh === 2, "на возврате чипы с fresh-анимацией", hid);
+  check(hid.delays[0] === "0ms" && hid.delays[1] === "70ms", "появляются по очереди: 0мс и 70мс", hid.delays);
+  check(hid.animNone.every(a => a !== "none"), "возврат/calmAnimations не погасили свежую анимацию", hid.animNone);
+  win.eval("window.__chips74 = [...document.querySelectorAll('#log .msg.agent .chip')]; 1");
+  /* серия тулколов на виду тоже идёт по очереди */
+  for (let i = 3; i <= 4; i++) {
+    gw.emit({ session_id: "r74", admission_id: "adm74", execution_generation: 5, seq: i, type: "tool.start",
+      payload: { name: "terminal", tool_id: "h" + i, context: "шаг " + i, args: { command: "echo " + i } } });
+  }
+  await sleep(180);
+  const live = JSON.parse(win.eval(`(() => {
+    const chips = [...document.querySelectorAll('#log .msg.agent .chip')];
+    const last = chips.slice(-2);
+    return JSON.stringify({ n: chips.length, oldSame: chips.slice(0, 2).every(c => window.__chips74.includes(c)),
+      fresh: last.filter(c => c.classList.contains("fresh")).length,
+      delays: last.map(c => c.style.animationDelay) });
+  })()`));
+  check(live.n === 4 && live.oldSame === true, "старые чипы те же DOM-узлы, добавлены 2 новых", live);
+  check(live.fresh === 2, "новые видимые тулколы тоже с fresh", live);
+  check(live.delays[0] === "0ms" && live.delays[1] === "70ms", "пачка видимых чипов появляется по очереди", live.delays);
+  /* если событие всё же обработалось, пока пузырь не на экране (detached/другой чат),
+     чип не анимируется, а ждёт возврата и потом проявляется */
+  win.eval("S.runs.get('r74').detached = true; 1");
+  gw.emit({ session_id: "r74", admission_id: "adm74", execution_generation: 5, seq: 5, type: "tool.start",
+    payload: { name: "terminal", tool_id: "h5", context: "шаг 5", args: { command: "echo 5" } } });
+  await sleep(180);
+  const away = JSON.parse(win.eval(`(() => {
+    const chips = [...document.querySelectorAll('#log .msg.agent .chip')];
+    const last = chips[chips.length - 1];
+    const ctx = S.runs.get('r74');
+    const p = ctx && ctx.parts && ctx.parts.find(x => x && x.id === "h5");
+    return JSON.stringify({ n: chips.length, fresh: last && last.classList.contains("fresh"), pending: !!(p && p._pendingChipReveal) });
+  })()`));
+  check(away.n === 5 && away.fresh === false && away.pending === true,
+    "пока пузырь не на экране — чип без fresh и помечен pending", away);
+  win.eval("S.runs.get('r74').detached = false; flushPendingReveals(S.runs.get('r74')); 1");
+  await sleep(60);
+  const back = JSON.parse(win.eval(`(() => {
+    const chips = [...document.querySelectorAll('#log .msg.agent .chip')];
+    const last = chips[chips.length - 1];
+    return JSON.stringify({ n: chips.length, fresh: last && last.classList.contains("fresh"), delay: last && last.style.animationDelay });
+  })()`));
+  check(back.n === 5 && back.fresh === true && back.delay === "0ms",
+    "после возврата отложенный чип получает fresh-анимацию", back);
+  dom.window.close();
+}
+
 (async () => {
+  await s74_hidden_tool_chips_reveal_on_wake();
   await s1_boot_and_chips();
   await s2_run_and_steer();
   await s3_attach_terminal();
