@@ -2246,8 +2246,11 @@ async function s56_live_bubble_smooth_growth() {
   await sleep(90);
   const mid = JSON.parse(win.eval(`(() => { const h = S.runs.get('gr').agentEl;
     return JSON.stringify({ h: h.style.height, tr: h.style.transition }); })()`));
-  check(mid.h === "128px" && /height/.test(mid.tr), "через кадр высота едет к новой с transition", mid);
-  await sleep(320);
+  check(mid.h === "128px" && /height/.test(mid.tr) && mid.tr.includes("0.38s"), "через кадр высота едет к новой с transition .38s (синхронно чипу)", mid);
+  check(win.eval("document.documentElement.innerHTML").includes(".chip.fresh{animation:chipIn .38s")
+    || win.eval("document.querySelector('style').textContent").includes(".chip.fresh{animation:chipIn .38s"),
+    "CSS chip.fresh тоже .38s — чип и пузырь растут вместе");
+  await sleep(600);
   const done = JSON.parse(win.eval(`(() => { const h = S.runs.get('gr').agentEl;
     return JSON.stringify({ h: h.style.height, ov: h.style.overflow, tr: h.style.transition }); })()`));
   check(done.h === "" && done.ov === "" && done.tr === "", "после анимации inline-стили высоты сняты (дальше auto)", done);

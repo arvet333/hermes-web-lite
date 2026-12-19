@@ -116,10 +116,10 @@ header{display:flex;align-items:center;gap:4px;
 .chip .mark{transition:color .2s}
 /* Плавное «дописывание» после сна/фона: новые чипы и текстовые части, догруженные
    из истории в живой пузырь, появляются по очереди, а не подменяют весь пузырь разом */
-@keyframes chipIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+@keyframes chipIn{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
 @keyframes partIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 @keyframes chunkIn{from{opacity:0}to{opacity:1}}
-.chip.fresh{animation:chipIn .26s cubic-bezier(.2,.9,.3,1) both}
+.chip.fresh{animation:chipIn .38s cubic-bezier(.22,.85,.25,1) both}
 .msg.agent>div.fresh{animation:partIn .28s cubic-bezier(.2,.9,.3,1) both}
 /* Готовый текст, пришедший после сна/фона, появляется не рывком, а «дописывается»:
    слова/куски внутри абзаца проявляются по очереди (см. revealDoneText). */
@@ -363,7 +363,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "ver: 122";
+const BUILD = "ver: 123";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -2324,9 +2324,10 @@ function liveToolsBox(ctx){
 }
 /* Живой тулкол приходит на экран: сам чип появляется с fresh-анимацией, но высота
    пузыря иначе прыгает на строчку мгновенно. FLIP по высоте: запоминаем старую высоту,
-   после вставки чипа фиксируем её и плавно отпускаем до новой (200 мс). Если пользователь
+   после вставки чипа фиксируем её и плавно отпускаем до новой (380 мс, синхронно с чипом). Если пользователь
    у нижнего края — держим низ ленты прижатым, пока пузырь растёт. Без анимации, если
    prefers-reduced-motion или элемент не на экране. */
+const LIVE_GROW_MS = 380;   /* как .chip.fresh .38s — рост пузыря и появление чипа синхронны */
 function animateBubbleGrowth(host, oldH){
   if (!host || !host.isConnected || !(oldH > 0)) return;
   let newH = 0;
@@ -2341,7 +2342,7 @@ function animateBubbleGrowth(host, oldH){
   void host.offsetHeight;
   requestAnimationFrame(() => {
     if (!host.isConnected) return;
-    host.style.transition = "height .2s cubic-bezier(.2,.8,.2,1)";
+    host.style.transition = "height " + (LIVE_GROW_MS / 1000) + "s cubic-bezier(.22,.85,.25,1)";
     host.style.height = newH + "px";
   });
   const done = () => {
@@ -2349,10 +2350,10 @@ function animateBubbleGrowth(host, oldH){
     host.removeEventListener("transitionend", done);
   };
   host.addEventListener("transitionend", done);
-  setTimeout(done, 260);
+  setTimeout(done, LIVE_GROW_MS + 80);
   const t0 = Date.now();
   const tick = setInterval(() => {
-    if (Date.now() - t0 > 240 || !host.isConnected){ clearInterval(tick); return; }
+    if (Date.now() - t0 > LIVE_GROW_MS + 20 || !host.isConnected){ clearInterval(tick); return; }
     if (S.stick) follow();
   }, 30);
 }
