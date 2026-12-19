@@ -68,12 +68,16 @@ header{display:flex;align-items:center;gap:4px;
   background:var(--text-dim);opacity:.5;animation:pbar 1.1s ease-in-out infinite}
 @keyframes pbar{from{left:-35%}to{left:100%}}
 .msg{max-width:87%;margin:0 0 10px;padding:10px 13px;border-radius:18px;
-  animation:pop .22s cubic-bezier(.2,.9,.3,1) both;transform-origin:0 100%;word-wrap:break-word}
+  transform-origin:0 100%;word-wrap:break-word}
+/* pop/sendPop — только класс .pop на новый пузырь (снимается после анимации):
+   иначе при переподключении пузыря в DOM (ушёл в другой чат и вернулся) CSS
+   перезапускал анимацию, и чипы/текст визуально «дописывались» ещё раз. */
+.msg.pop{animation:pop .22s cubic-bezier(.2,.9,.3,1) both}
 .msg.user.steer::before{content:"на ходу";display:block;font-size:11px;line-height:1.2;
   opacity:.65;margin:0 0 3px}
 .msg.user{margin-left:auto;background:var(--user-bg);color:var(--user-ink);
-  border-bottom-right-radius:6px;box-shadow:var(--shadow);transform-origin:100% 100%;
-  animation:sendPop .26s cubic-bezier(.18,.9,.3,1.06) both}
+  border-bottom-right-radius:6px;box-shadow:var(--shadow);transform-origin:100% 100%}
+.msg.user.pop{animation:sendPop .26s cubic-bezier(.18,.9,.3,1.06) both}
 .msg.agent{background:var(--panel);border:1px solid var(--line);border-bottom-left-radius:6px;box-shadow:var(--shadow)}
 @media (max-width:560px){ .msg.agent{max-width:100%} }
 
@@ -359,7 +363,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "ver: 119";
+const BUILD = "ver: 120";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -1296,6 +1300,13 @@ let logOwner = null;       /* чья история сейчас на экран
 function bubble(role){
   const el = document.createElement("div");
   el.className = "msg " + role;
+  if (!renderTarget){
+    /* animate only live-created bubbles; history renders into a fragment without pop */
+    el.classList.add("pop");
+    const clr = () => { try { el.classList.remove("pop"); } catch {} };
+    try { el.addEventListener("animationend", clr, { once: true }); } catch {}
+    setTimeout(clr, 700);
+  }
   (renderTarget || log).appendChild(el);
   if (!suppressScroll) scrollBottom(true, true);
   return el;
@@ -1493,6 +1504,27 @@ function chipsAnchor(msgs, liveNow){
    комментарии-текст (по содержимому). Всё сливается по времени (ts строк истории / ts
    событий) и пузырь перерисовывается частями — как у официала («слияние inflight по
    segment»; у нас роль segment-идентификатора играют id инструмента и текст + ts). */
+/* Возврат в чат: живой пузырь уже показывал чипы/текст и его анимации (fresh/pop/rw)
+   однажды проиграли, но CSS-классы остались навсегда. При повторном добавлении узла
+   в DOM браузер перезапускает эти анимации — «тулколы дописываются заново». Гасим
+   transient-классы и animation на уже показанных узлах перед reattach. */
+function calmAnimations(root){
+  if (!root || !root.querySelectorAll) return;
+  try {
+    const kill = (el) => {
+      if (!el || !el.classList) return;
+      el.classList.remove("fresh", "pop", "revealHost", "rw");
+      try { el.style.animation = "none"; } catch {}
+    };
+    if (root.classList && (root.classList.contains("fresh") || root.classList.contains("pop") ||
+        root.classList.contains("rw") || root.classList.contains("msg"))) kill(root);
+    if (root.classList && root.classList.contains("msg")){
+      try { root.style.animation = "none"; } catch {}
+    }
+    root.querySelectorAll(".fresh,.pop,.revealHost,.rw,.msg").forEach(kill);
+  } catch {}
+}
+
 function wsSyncCtxChips(ctx, msgs){
   if (!ctx || ctx.done || !ctx.agentEl || !Array.isArray(msgs)) return;
   const chipsById = chipsFromHistory(msgs);
@@ -3607,8 +3639,12 @@ async function loadSessionNow(id, opts){
       const nrm = (t) => String(t || "").replace(/\s+/g, " ").trim();
       const userText = liveEarly.userEl ? nrm(liveEarly.userEl.textContent) : "";
       const shown = userText && [...log.querySelectorAll(".msg.user")].some(e => nrm(e.textContent) === userText);
-      if (liveEarly.userEl && !shown) log.appendChild(liveEarly.userEl);
-      if (liveEarly.agentEl.parentNode !== log) log.appendChild(liveEarly.agentEl);
+      if (liveEarly.userEl && !shown){ calmAnimations(liveEarly.userEl); log.appendChild(liveEarly.userEl); }
+      if (liveEarly.agentEl.parentNode !== log){
+        /* уже показанные чипы/текст не должны анимироваться заново при возврате */
+        calmAnimations(liveEarly.agentEl);
+        log.appendChild(liveEarly.agentEl);
+      }
       liveSetTyping(liveEarly, true);   /* индикатор сразу, не ждём следующего события */
       if (earlyDetached) wsCatchUpRun(liveEarly);
       setRunning(true);
@@ -3754,7 +3790,8 @@ async function loadSessionNow(id, opts){
       /* История — по сообщению на шаг хода, живой пузырь — один на прогон. Сообщения
          текущего прогона renderHistory выкидывает, поэтому достаточно вернуть пузырь
          в ленту: дубля не будет, чужие шаги не перемешаются. */
-      if (ctx.userEl && !shown) log.appendChild(ctx.userEl);
+      if (ctx.userEl && !shown){ calmAnimations(ctx.userEl); log.appendChild(ctx.userEl); }
+      calmAnimations(ctx.agentEl);
       log.appendChild(ctx.agentEl);
     }
     if (!ctx.agentEl){

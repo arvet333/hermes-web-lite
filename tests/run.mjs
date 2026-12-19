@@ -2159,6 +2159,69 @@ async function s54_unread_shared_between_devices() {
   dom2.window.close();
 }
 
+async function s55_returning_to_chat_does_not_replay_chip_animations() {
+  console.log("\n55. вернулся в чат с идущим ходом: уже показанные тулколы не анимируются заново, новые — анимируются");
+  const srv = makeServer();
+  srv.addSession("cs", "Идёт ход", { source: "api_server" });
+  srv.addMsg("cs", { id: 1, role: "user", content: "старт", timestamp: 1000 });
+  srv.addSession("oth", "Другой", { source: "api_server" });
+  srv.addMsg("oth", { id: 1, role: "user", content: "другой чат", timestamp: 1001 });
+  srv.addMsg("oth", { id: 2, role: "assistant", content: "ответ в другом", timestamp: 1002 });
+  srv.resumeFor = (sid) => sid === "cs" ? { running: true,
+    pending: [{ admission_id: "admC", status: "started", text: "старт", display_kind: null }], execution_generation: 4 } : {};
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "cs", hl_sess: "cs", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  const emit = (ev) => gw.emit(Object.assign({ session_id: "cs", admission_id: "admC", execution_generation: 4 }, ev));
+  emit({ type: "tool.start", seq: 1, payload: { tool_id: "T1", name: "terminal", context: "echo 1", args: { command: "echo 1" } } });
+  emit({ type: "tool.start", seq: 2, payload: { tool_id: "T2", name: "terminal", context: "echo 2", args: { command: "echo 2" } } });
+  await sleep(150);
+  /* в историю записались шаги 1..4 (пока смотрели/после сна) — wsSync догрузит 3,4 с fresh */
+  const ts0 = Date.now() / 1000;
+  for (let i = 1; i <= 4; i++){
+    srv.addMsg("cs", { id: 10 + i, role: "assistant", content: "", timestamp: ts0 + i,
+      tool_calls: [{ id: "T" + i, function: { name: "terminal", arguments: JSON.stringify({ command: "echo " + i }) } }] });
+    srv.addMsg("cs", { id: 50 + i, role: "tool", tool_call_id: "T" + i, tool_name: "terminal", content: '{"status":"ok"}', timestamp: ts0 + i + 0.1 });
+  }
+  await win.eval("loadSession('cs', { silent: true, forceResume: true })");
+  await sleep(250);
+  const before = JSON.parse(win.eval(`(() => {
+    const c = S.runs.get('cs');
+    const chips = [...c.agentEl.querySelectorAll('.chip')];
+    window.__csRoot = c.agentEl; window.__csChips = chips;
+    return JSON.stringify({ chips: chips.length, fresh: [...c.agentEl.querySelectorAll('.chip.fresh')].length });
+  })()`));
+  check(before.chips >= 4 && before.fresh >= 1, "при первой догрузке новые чипы анимируются (fresh есть)", before);
+  await win.eval("loadSession('oth')");
+  await sleep(500);
+  await win.eval("loadSession('cs')");
+  await sleep(600);
+  const after = JSON.parse(win.eval(`(() => {
+    const c = S.runs.get('cs');
+    const chips = [...c.agentEl.querySelectorAll('.chip')];
+    return JSON.stringify({
+      rootSame: c.agentEl === window.__csRoot && c.agentEl.isConnected,
+      nodesSame: window.__csChips.every(n => n.isConnected) && chips.length === window.__csChips.length,
+      chips: chips.length,
+      fresh: c.agentEl.querySelectorAll('.fresh').length,
+      pop: c.agentEl.querySelectorAll('.pop').length,
+      anim: c.agentEl.style.animation || ''
+    });
+  })()`));
+  check(after.rootSame === true, "живой пузырь тот же DOM-узел и на месте");
+  check(after.nodesSame === true, "уже показанные чипы — те же узлы, ничего не пересоздано", after.chips);
+  check(after.fresh === 0, "после возврата нет fresh-классов (анимация не повторяется)", after.fresh);
+  check(after.pop === 0 && after.anim === "none", "пузырь тоже не pop-ает заново", [after.pop, after.anim]);
+  /* новые события после возврата всё ещё анимируются */
+  emit({ type: "tool.start", seq: 3, payload: { tool_id: "T5", name: "terminal", context: "echo 5", args: { command: "echo 5" } } });
+  await sleep(120);
+  check(win.eval("!!S.runs.get('cs').agentEl.querySelector('.chip.fresh')") === true, "новый тулкол после возврата по-прежнему с fresh-анимацией");
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -2391,6 +2454,7 @@ async function s30_rename_and_footer_version() {
   await s52_answer_persisted_before_stream_end_no_duplicate();
   await s53_silent_refresh_does_not_jump_to_bottom_while_reading();
   await s54_unread_shared_between_devices();
+  await s55_returning_to_chat_does_not_replay_chip_animations();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
