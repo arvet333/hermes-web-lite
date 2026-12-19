@@ -1080,7 +1080,7 @@ async function s23_live_parts_and_segment_sync() {
   emit({ type: "message.delta", seq: 6, payload: { text: "теперь " } });
   await sleep(120);
   emit({ type: "message.delta", seq: 7, payload: { text: "ответ" } });
-  await sleep(250);
+  await sleep(450);
   const bubble = () => [...doc.querySelectorAll("#log .msg.agent")].find(a => (a.textContent || "").includes("теперь"));
   const kids = () => bubble() ? [...bubble().children].map(c => c.className === "tools" ? "tools" : "txt") : [];
   check(JSON.stringify(kids()) === JSON.stringify(["txt","tools","txt"]), "части в хронологическом порядке: текст → чипы → текст", kids());
@@ -1090,9 +1090,9 @@ async function s23_live_parts_and_segment_sync() {
 
   /* перечитка истории, пока ход идёт: первый шаг уже в базе (текст + k1) — сливается без дублей */
   const nowS = Date.now() / 1000;
-  srv.addMsg("p2", { id: 10, role: "assistant", content: "сначала подумаю", timestamp: nowS - 0.5,
+  srv.addMsg("p2", { id: 10, role: "assistant", content: "сначала подумаю", timestamp: nowS - 1.5,
     tool_calls: [{ id: "k1", function: { name: "terminal", arguments: '{"command":"ls"}' } }] });
-  srv.addMsg("p2", { id: 11, role: "tool", tool_call_id: "k1", tool_name: "terminal", content: '{"output":"ok"}', timestamp: nowS - 0.5 });
+  srv.addMsg("p2", { id: 11, role: "tool", tool_call_id: "k1", tool_name: "terminal", content: '{"output":"ok"}', timestamp: nowS - 1.5 });
   await ev(dom, "loadSession('p2', {silent: true})");
   await sleep(400);
   check(JSON.stringify(kids()) === JSON.stringify(["txt","tools","txt"]), "после слияния дубля нет (те же три части)", kids());
@@ -1418,9 +1418,10 @@ async function s33_streaming_trim_and_wheel_unstick() {
   await sleep(500);
   const res = win.eval(`(() => {
     const el = document.createElement("div"); document.body.appendChild(el);
-    paintText(el, "\\n\\n  привет\\nмир\\n\\n", false);
+    paintText(el, "\\n\\n  **привет**\\nмир\\n\\n", false);
     const streamed = el.textContent;
-    paintText(el, "\\n\\n  привет\\nмир\\n\\n", true);
+    const streamHtml = el.innerHTML;
+    paintText(el, "\\n\\n  **привет**\\nмир\\n\\n", true);
     const finalHtml = el.innerHTML;
     el.remove();
     /* wheel вверх во время стрима: прилипание снимается, автопрокрутка молчит */
@@ -1429,10 +1430,12 @@ async function s33_streaming_trim_and_wheel_unstick() {
     log.dispatchEvent(w);
     const stickAfterWheel = S.stick;
     const touchingAfterWheel = touching;
-    return JSON.stringify({ streamed, finalHasPrivet: finalHtml.includes("привет"), stickAfterWheel, touchingAfterWheel });
+    return JSON.stringify({ streamed, streamHasStrong: streamHtml.includes("<strong>"), finalHasPrivet: finalHtml.includes("привет"), stickAfterWheel, touchingAfterWheel });
   })()`);
   const o = JSON.parse(res);
-  check(o.streamed === "привет\nмир", "в стриме ведущие/хвостовые пустые строки срезаны (отступ как у markdown)", o.streamed);
+  check(o.streamed.startsWith("привет") && o.streamed.includes("мир"),
+    "в стриме markdown без ведущих пустых строк", o.streamed);
+  check(o.streamHasStrong === true, "в стриме markdown уже отрисован");
   check(o.finalHasPrivet === true, "финальный markdown рисуется");
   check(o.stickAfterWheel === false, "wheel вверх снимает прилипание к низу (Mac-скролл не прибивает)", o.stickAfterWheel);
   check(o.touchingAfterWheel === true, "пока крутится колесо, follow() молчит", o.touchingAfterWheel);
@@ -2511,6 +2514,48 @@ async function s64_switch_clears_and_fades_new_chat() {
   dom.window.close();
 }
 
+async function s65_rapid_tool_chips_growth_not_frozen() {
+  console.log("\n65. тулколы идут подряд: рост пузыря не замирает на зафиксированной высоте (отмена прошлого FLIP)");
+  const srv = makeServer();
+  srv.addSession("gr2", "Рост подряд", { source: "api_server" });
+  srv.addMsg("gr2", { id: 1, role: "user", content: "пуск", timestamp: 1000 });
+  srv.resumeFor = (sid) => sid === "gr2" ? { running: true,
+    pending: [{ admission_id: "admG2", status: "started", text: "пуск", display_kind: null }], execution_generation: 8 } : {};
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "gr2", hl_sess: "gr2", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom);
+  await sleep(700);
+  win.eval(`(() => {
+    const c = S.runs.get('gr2'); const h = c.agentEl;
+    window.__nat = 120;
+    h.getBoundingClientRect = () => ({ height: (h.style.height && /px$/.test(h.style.height)) ? parseFloat(h.style.height) : window.__nat,
+      width: 300, top: 0, left: 0, right: 300, bottom: 0 });
+    window.__h = h;
+    animateBubbleGrowth(h, 100);
+  })()`);
+  await sleep(80);
+  const first = JSON.parse(win.eval(`JSON.stringify({h: window.__h.style.height, has: !!window.__h._grow})`));
+  check(first.h === "120px" && first.has === true, "первый рост: высота едет к 120px", first);
+  /* второй чип пришёл, пока первая анимация ещё активна: стиль зафиксирован на 120px */
+  const second = JSON.parse(win.eval(`(() => {
+    const h = window.__h;
+    window.__nat = 140;
+    const before = h.getBoundingClientRect().height;   // как в streamEvents до append: 120
+    animateBubbleGrowth(h, before);
+    return JSON.stringify({ before, has: !!h._grow });
+  })()`));
+  check(second.before === 120 && second.has === true, "второй рост начат во время первого", second);
+  await sleep(90);
+  const mid = JSON.parse(win.eval(`JSON.stringify({h: window.__h.style.height, tr: window.__h.style.transition})`));
+  check(mid.h === "140px" && /height/.test(mid.tr), "рост продолжился до новой естественной высоты 140px, а не замер на 120px", mid);
+  await sleep(520);
+  const done = JSON.parse(win.eval(`JSON.stringify({h: window.__h.style.height, ov: window.__h.style.overflow, tr: window.__h.style.transition, grow: !!window.__h._grow})`));
+  check(done.h === "" && done.ov === "" && done.tr === "" && done.grow === false, "после анимации inline-стили сняты", done);
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -2765,6 +2810,7 @@ async function s30_rename_and_footer_version() {
   await s62_foreign_run_does_not_yank_reader_to_bottom();
   await s63_slow_resume_does_not_hold_blank_history();
   await s64_switch_clears_and_fades_new_chat();
+  await s65_rapid_tool_chips_growth_not_frozen();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

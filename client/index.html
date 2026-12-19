@@ -363,7 +363,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 130";
+const BUILD = "v: 132";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -1653,6 +1653,7 @@ function chipsAnchor(msgs, liveNow){
 function calmAnimations(root){
   if (!root || !root.querySelectorAll) return;
   try {
+    if (root._grow){ cancelBubbleGrowth(root); clearBubbleGrowthStyles(root); }
     const kill = (el) => {
       if (!el || !el.classList) return;
       el.classList.remove("fresh", "pop", "revealHost", "rw");
@@ -2304,17 +2305,43 @@ function streamToast(msg){
 }
 const RUN_TERMINAL_EVENTS = new Set(["run.completed", "run.failed", "run.cancelled", "run.interrupted"]);
 
-/* Во время стрима — обычный текст (textContent, ~1 мс), markdown один раз на финише:
-   разбор 40 КБ стоит ~270 мс, а дельта-кадры идут каждые 55 мс. */
+/* Во время стрима markdown рисуем не каждый кадр, а не чаще раза в 400 мс:
+   разбор 40 КБ стоит ~270 мс, а дельта-кадры идут каждые 55 мс — если рендерить
+   на каждый кадр, телефон не успевает. Промежуточные дельты копятся в тексте,
+   на финише markdown рисуется всегда. */
+const STREAM_MD_MS = 400;
 function paintText(el, text, final){
   if (!el) return;
-  if (final){ el.classList.remove("streaming"); el.innerHTML = md(text || ""); }
-  else {
-    el.classList.add("streaming");
-    /* как markdown на финише: ведущие/хвостовые пустые строки не показываем — иначе
-       отступ между чипами и текстом в стриме больше, чем после рендера, и лента
-       подпрыгивает вверх в момент финала */
-    el.textContent = String(text || "").replace(/^\s+/, "").replace(/\s+$/, "");
+  if (final){
+    if (el._mdTimer){ clearTimeout(el._mdTimer); el._mdTimer = 0; }
+    el._pendingMd = null;
+    el.classList.remove("streaming");
+    el.innerHTML = md(text || "");
+    el._mdAt = 0;
+    return;
+  }
+  const clean = String(text || "").replace(/^\s+/, "").replace(/\s+$/, "");
+  const now = Date.now();
+  if (!el._mdAt || now - el._mdAt >= STREAM_MD_MS){
+    el._mdAt = now;
+    el._pendingMd = null;
+    if (el._mdTimer){ clearTimeout(el._mdTimer); el._mdTimer = 0; }
+    el.classList.remove("streaming");
+    el.innerHTML = md(clean);
+  } else {
+    /* между кадрами markdown держим последний текст — дорисуем его по таймеру,
+       даже если новых дельт после этого не пришло */
+    el._pendingMd = clean;
+    if (!el._mdTimer){
+      el._mdTimer = setTimeout(() => {
+        el._mdTimer = 0;
+        if (el._pendingMd == null) return;
+        const t = el._pendingMd; el._pendingMd = null;
+        el._mdAt = Date.now();
+        el.classList.remove("streaming");
+        el.innerHTML = md(t);
+      }, Math.max(0, STREAM_MD_MS - (now - el._mdAt)));
+    }
   }
 }
 
@@ -2411,32 +2438,56 @@ function liveToolsBox(ctx){
    у нижнего края — держим низ ленты прижатым, пока пузырь растёт. Без анимации, если
    prefers-reduced-motion или элемент не на экране. */
 const LIVE_GROW_MS = 380;   /* как .chip.fresh .38s — рост пузыря и появление чипа синхронны */
+function cancelBubbleGrowth(host){
+  const st = host && host._grow;
+  if (!st) return;
+  try { cancelAnimationFrame(st.raf); } catch {}
+  clearTimeout(st.timer);
+  clearInterval(st.tick);
+  if (st.onEnd){ try { host.removeEventListener("transitionend", st.onEnd); } catch {} }
+  host._grow = null;
+}
+function clearBubbleGrowthStyles(host){
+  if (!host) return;
+  try { host.style.height = ""; host.style.overflow = ""; host.style.transition = ""; } catch {}
+}
 function animateBubbleGrowth(host, oldH){
-  if (!host || !host.isConnected || !(oldH > 0)) return;
+  if (!host) return;
+  /* Несколько тулколов подряд: предыдущая анимация держала inline height и overflow:hidden,
+     замер «новой» высоты возвращал старую зафиксированную → рост останавливался, а пузырь
+     клипал новые чипы до таймаута. Отменяем прошлый шаг и меряем естественную высоту. */
+  if (host._grow) cancelBubbleGrowth(host);
+  clearBubbleGrowthStyles(host);
+  if (!host.isConnected || !(oldH > 0)) return;
   let newH = 0;
   try { newH = host.getBoundingClientRect().height || 0; } catch {}
   if (!(newH > oldH + 0.5)) return;
   try {
     if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
   } catch {}
+  const st = { raf: 0, timer: 0, tick: 0, onEnd: null };
+  host._grow = st;
   host.style.overflow = "hidden";
   host.style.transition = "none";
   host.style.height = oldH + "px";
   void host.offsetHeight;
-  requestAnimationFrame(() => {
-    if (!host.isConnected) return;
+  st.raf = requestAnimationFrame(() => {
+    if (host._grow !== st || !host.isConnected) return;
     host.style.transition = "height " + (LIVE_GROW_MS / 1000) + "s cubic-bezier(.22,.85,.25,1)";
     host.style.height = newH + "px";
   });
   const done = () => {
-    try { host.style.height = ""; host.style.overflow = ""; host.style.transition = ""; } catch {}
-    host.removeEventListener("transitionend", done);
+    if (host._grow === st){ clearBubbleGrowthStyles(host); host._grow = null; }
+    try { host.removeEventListener("transitionend", done); } catch {}
   };
+  st.onEnd = done;
   host.addEventListener("transitionend", done);
-  setTimeout(done, LIVE_GROW_MS + 80);
+  st.timer = setTimeout(done, LIVE_GROW_MS + 80);
   const t0 = Date.now();
-  const tick = setInterval(() => {
-    if (Date.now() - t0 > LIVE_GROW_MS + 20 || !host.isConnected){ clearInterval(tick); return; }
+  st.tick = setInterval(() => {
+    if (host._grow !== st || Date.now() - t0 > LIVE_GROW_MS + 20 || !host.isConnected){
+      clearInterval(st.tick); return;
+    }
     if (S.stick) follow();
   }, 30);
 }
