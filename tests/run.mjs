@@ -2479,8 +2479,8 @@ async function s63_slow_resume_does_not_hold_blank_history() {
   dom.window.close();
 }
 
-async function s64_switch_keeps_old_chat_until_new_is_ready() {
-  console.log("\n64. переход в другой чат: старый экран остаётся до прихода новой истории, замена без пустого экрана и без общего fade");
+async function s64_switch_clears_and_fades_new_chat() {
+  console.log("\n64. переключение на другой чат: лента очищается сразу, как раньше, новый чат появляется с fade-анимацией");
   const srv = makeServer();
   srv.addSession("old1", "Старый", { source: "api_server" });
   srv.addMsg("old1", { id: 1, role: "user", content: "старый вопрос", timestamp: 1000 });
@@ -2502,13 +2502,12 @@ async function s64_switch_keeps_old_chat_until_new_is_ready() {
   check(doc.getElementById("log").textContent.includes("старый ответ на экране"), "старый чат открыт");
   win.eval("window.__an=0; log.animate=(...a)=>{window.__an++; return { finished: Promise.resolve(), cancel(){} };};");
   win.eval("loadSession('new1')");
-  await sleep(150);
-  check(doc.getElementById("log").textContent.includes("старый ответ на экране"), "пока новый чат грузится — старый контент остаётся, экран не пустой");
-  check(win.eval("window.__an") === 0, "общий fade ленты не запущен");
-  await sleep(550);
+  await sleep(100);
+  check(doc.querySelectorAll("#log .msg").length === 0, "при осознанном переключении старая лента очищена сразу");
+  await sleep(650);
   const txt = doc.getElementById("log").textContent;
-  check(txt.includes("новый ответ готов") && !txt.includes("старый ответ на экране"), "после загрузки старый чат заменён новым", txt.slice(0, 120));
-  check(win.eval("window.__an") === 0, "замена без log.animate fade (нет белой вспышки)", win.eval("window.__an"));
+  check(txt.includes("новый ответ готов") && !txt.includes("старый ответ на экране"), "после загрузки показан новый чат", txt.slice(0, 120));
+  check(win.eval("window.__an") >= 1, "fade-анимация ленты при переключении сохранена", win.eval("window.__an"));
   dom.window.close();
 }
 
@@ -2765,7 +2764,7 @@ async function s30_rename_and_footer_version() {
   await s61_server_request_clarify_without_live_run();
   await s62_foreign_run_does_not_yank_reader_to_bottom();
   await s63_slow_resume_does_not_hold_blank_history();
-  await s64_switch_keeps_old_chat_until_new_is_ready();
+  await s64_switch_clears_and_fades_new_chat();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

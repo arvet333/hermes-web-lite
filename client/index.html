@@ -363,7 +363,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 129";
+const BUILD = "v: 130";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -759,7 +759,7 @@ function wsForeignRun(sid, admissionId, admissionText){
                 startedAt: Date.now(), lastEvent: Date.now(), admissionText: admissionText || "" };
   ctx.toolsEl = toolsEl; ctx.textEl = textEl; ctx.typingEl = typingEl;
   S.runs.set(sid, ctx);
-  if (sid === S.sessionId && logOwner === sid){
+  if (sid === S.sessionId){
     clearBusyMark();   /* отдельный «чужой» пузырь из точек больше не нужен — есть живой */
     log.querySelectorAll(".msg.agent.busy, .typing.placeholder").forEach(n => n.remove());
     /* ход уже шёл, пока мы не смотрели: граница хода — последнее user-сообщение,
@@ -2121,7 +2121,7 @@ function renderHistory(msgs, animate, more){
      пузырей в detached-фрагменте и патчим только отличающуюся середину; старые
      DOM-узлы остаются на месте. */
   const oldHist = [...log.children].filter(c => c.dataset && c.dataset.hist === "1");
-  const soft = logOwner === S.sessionId && oldHist.length > 0;
+  const soft = oldHist.length > 0;
   const hadAnyMsg = !!log.querySelector(".msg");
   const wasAtBottom = S.stick || (log.scrollHeight - log.scrollTop - log.clientHeight < 48);
   const lcBefore = S.runs.get(S.sessionId);
@@ -2263,7 +2263,7 @@ function renderHistory(msgs, animate, more){
       for (const o of oldMid) o.remove();
     }
     try { (window.__hlRenderLog = window.__hlRenderLog || []).push({ t: Date.now(), sid: S.sessionId, full: false, changed: domChanged, old: O.length, newer: N.length, plus: newMid.length, minus: oldMid.length }); if (window.__hlRenderLog.length > 80) window.__hlRenderLog.shift(); } catch {}
-    if (domChanged) diagSend({ kind: "render", full: false, changed: true, old: O.length, newer: N.length, plus: newMid.length, minus: oldMid.length, wasAtBottom });
+    if (domChanged) diagSend({ kind: "render", full: false, changed: true, old: O.length, newer: N.length, plus: newMid.length, minus: oldMid.length, wasAtBottom, stack: shortStack(3), force: true });
   }
   logOwner = S.sessionId;
   if (!domChanged){ suppressScroll = false; return; }
@@ -2907,7 +2907,6 @@ function dropCards(ctx){
 
 /* отложенные вопросы: рисуем, когда человек зашёл в свой чат */
 function flushCards(){
-  if (logOwner !== S.sessionId) return;
   const q = S.cards.get(S.sessionId);
   if (!q || !q.length) return;
   S.cards.delete(S.sessionId);
@@ -3227,7 +3226,7 @@ async function attachRun(sid, runId){
   agentEl.append(toolsEl, textEl, typingEl);
   ctx.agentEl = agentEl;
 
-  const live = (sid === S.sessionId && logOwner === sid);
+  const live = (sid === S.sessionId);
   if (live){
     log.querySelectorAll(".msg.agent.busy, .typing.placeholder").forEach(n => n.remove());
     log.appendChild(agentEl); if (S.stick) follow(); setRunning(true);
@@ -3822,13 +3821,10 @@ async function loadSessionNow(id, opts){
   /* Осознанное переключение: старый чат убираем сразу, чтобы он не висел, пока грузится новый.
      Фоновые обновления (silent) ленту не трогают вообще. */
   if (hardOpen){
-    /* НЕ очищаем ленту до прихода данных: старый чат остаётся на экране, пока новый не
-       готов (белого/пустого экрана нет). logOwner=null — чтобы renderHistory не делал
-       soft-diff чужой ленты и не пускал живые события в старую ленту. */
+    log.replaceChildren();
     logOwner = null;
     /* (C) возврат в уже открывавшийся чат: рисуем сохранённую ленту сразу, не дожидаясь
-       сети (официальный тоже держит состояние сессии в памяти); свежая история потом
-       патчит только изменившиеся пузыри (soft-diff). */
+       сети (официальный тоже держит состояние сессии в памяти) */
     let cached = histCache.get(id);
     /* холодное открытие страницы: в памяти кэша нет — берём снимок из localStorage,
        чтобы сразу был виден последний экран (сообщение пользователя, ответ), а не пустота */
