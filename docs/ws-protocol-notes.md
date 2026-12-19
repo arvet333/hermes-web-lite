@@ -926,3 +926,17 @@ WS-события + jsdom-страницу, пока агент работал):
 - Тест 55: живые события 1,2; persisted 1..4 догружены fresh; ушли в другой чат и вернулись —
   те же узлы, fresh/pop = 0, animation none; новый tool.start после возврата снова fresh.
   329 ok / 0 fail.
+
+
+## ver 121: плавный рост живого пузыря при приходе тулкола (чат на экране)
+
+- Раньше чип появлялся с chipIn, но высота пузыря росла на строчку мгновенным прыжком (layout reflow).
+- `animateBubbleGrowth(host, oldH)` (FLIP по высоте): перед вставкой чипа запоминаем высоту
+  живого пузыря; после вставки фиксируем `height=oldH` + `overflow:hidden`, затем в rAF
+  ставим `transition: height .2s cubic-bezier(.2,.8,.2,1)` к новой высоте; по transitionend/
+  260 мс очищаем inline height/overflow/transition (снова auto). Если S.stick — 240 мс
+  подтягиваем низ (`follow()`), чтобы лента не отрывалась. Учитывает prefers-reduced-motion
+  и только подключённый к DOM пузырь.
+- Вызов в `streamEvents` → `tool.started` (тот же путь, что WS-кадры через sseFromRun).
+  Тест 56: старая высота зафиксирована, через кадр едет к новой с transition, потом стили сняты.
+  332 ok / 0 fail.

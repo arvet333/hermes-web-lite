@@ -363,7 +363,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "ver: 120";
+const BUILD = "ver: 121";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -2253,6 +2253,40 @@ function liveToolsBox(ctx){
   ctx.curToolsBox = box; ctx.toolsEl = box;
   return box;
 }
+/* Живой тулкол приходит на экран: сам чип появляется с fresh-анимацией, но высота
+   пузыря иначе прыгает на строчку мгновенно. FLIP по высоте: запоминаем старую высоту,
+   после вставки чипа фиксируем её и плавно отпускаем до новой (200 мс). Если пользователь
+   у нижнего края — держим низ ленты прижатым, пока пузырь растёт. Без анимации, если
+   prefers-reduced-motion или элемент не на экране. */
+function animateBubbleGrowth(host, oldH){
+  if (!host || !host.isConnected || !(oldH > 0)) return;
+  let newH = 0;
+  try { newH = host.getBoundingClientRect().height || 0; } catch {}
+  if (!(newH > oldH + 0.5)) return;
+  try {
+    if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  } catch {}
+  host.style.overflow = "hidden";
+  host.style.transition = "none";
+  host.style.height = oldH + "px";
+  void host.offsetHeight;
+  requestAnimationFrame(() => {
+    if (!host.isConnected) return;
+    host.style.transition = "height .2s cubic-bezier(.2,.8,.2,1)";
+    host.style.height = newH + "px";
+  });
+  const done = () => {
+    try { host.style.height = ""; host.style.overflow = ""; host.style.transition = ""; } catch {}
+    host.removeEventListener("transitionend", done);
+  };
+  host.addEventListener("transitionend", done);
+  setTimeout(done, 260);
+  const t0 = Date.now();
+  const tick = setInterval(() => {
+    if (Date.now() - t0 > 240 || !host.isConnected){ clearInterval(tick); return; }
+    if (S.stick) follow();
+  }, 30);
+}
 /* для финального текста: если последняя часть — ещё открытый текст, пишем в неё, иначе новая часть */
 function liveCurOrNewTextPart(ctx){
   liveDropPlaceholders(ctx);
@@ -2410,11 +2444,15 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
         const tid = String(ev.toolId || "");
         if (tid){ ctx.toolIds = ctx.toolIds || new Set(); if (ctx.toolIds.has(tid)) continue; ctx.toolIds.add(tid); }
         const box = liveToolsBox(ctx);
+        const growHost = ctx.agentEl;
+        let growOldH = 0;
+        try { growOldH = (growHost && growHost.isConnected) ? (growHost.getBoundingClientRect().height || 0) : 0; } catch {}
         const chip = document.createElement("div");
         chip.className = "chip fresh";
         chip.innerHTML = `<span>⚙</span><b>${escapeHtml(ev.tool || ev.tool_name || "tool")}</b>` +
           `<span class="pv">${escapeHtml(ev.preview || "")}</span><span class="mark">…</span>`;
         box.appendChild(chip); scrollBottom();
+        animateBubbleGrowth(growHost, growOldH);
         const tp = { t: "tool", id: tid, name: ev.tool || ev.tool_name || "tool", pv: ev.preview || "",
                      ok: null, el: chip, ts: Date.now() / 1000 };
         ctx.parts = ctx.parts || []; ctx.parts.push(tp);

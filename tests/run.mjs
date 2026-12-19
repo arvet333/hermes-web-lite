@@ -2222,6 +2222,38 @@ async function s55_returning_to_chat_does_not_replay_chip_animations() {
   dom.window.close();
 }
 
+async function s56_live_bubble_smooth_growth() {
+  console.log("\n56. живой тулкол: пузырь плавно растёт по высоте (FLIP), затем стили снимаются");
+  const srv = makeServer();
+  srv.addSession("gr", "Рост", { source: "api_server" });
+  srv.addMsg("gr", { id: 1, role: "user", content: "пуск", timestamp: 1000 });
+  srv.resumeFor = (sid) => sid === "gr" ? { running: true,
+    pending: [{ admission_id: "admG", status: "started", text: "пуск", display_kind: null }], execution_generation: 5 } : {};
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "gr", hl_sess: "gr", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom);
+  await sleep(700);
+  const start = JSON.parse(win.eval(`(() => {
+    const c = S.runs.get('gr'); const host = c.agentEl;
+    let n = 0;
+    host.getBoundingClientRect = () => ({ height: 128, width: 300, top: 0, left: 0, right: 300, bottom: 100 });
+    animateBubbleGrowth(host, 100);
+    return JSON.stringify({ h: host.style.height, ov: host.style.overflow, tr: host.style.transition });
+  })()`));
+  check(start.h === "100px" && start.ov === "hidden" && start.tr === "none", "старт роста: высота зафиксирована на старой, overflow hidden", start);
+  await sleep(90);
+  const mid = JSON.parse(win.eval(`(() => { const h = S.runs.get('gr').agentEl;
+    return JSON.stringify({ h: h.style.height, tr: h.style.transition }); })()`));
+  check(mid.h === "128px" && /height/.test(mid.tr), "через кадр высота едет к новой с transition", mid);
+  await sleep(320);
+  const done = JSON.parse(win.eval(`(() => { const h = S.runs.get('gr').agentEl;
+    return JSON.stringify({ h: h.style.height, ov: h.style.overflow, tr: h.style.transition }); })()`));
+  check(done.h === "" && done.ov === "" && done.tr === "", "после анимации inline-стили высоты сняты (дальше auto)", done);
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -2455,6 +2487,7 @@ async function s30_rename_and_footer_version() {
   await s53_silent_refresh_does_not_jump_to_bottom_while_reading();
   await s54_unread_shared_between_devices();
   await s55_returning_to_chat_does_not_replay_chip_animations();
+  await s56_live_bubble_smooth_growth();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
