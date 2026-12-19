@@ -198,7 +198,7 @@ button.act.bad{color:var(--bad)}
 #drawer .dhead .t{flex:1;font-weight:650;font-size:16px}
 #sessions{flex:1;overflow-y:auto;padding:6px 0 4px}
 .srow{display:flex;gap:10px;align-items:center;padding:11px 12px;margin:2px 8px;
-  border-radius:12px;transition:background .15s ease;position:relative}
+  border-radius:12px;transition:background .15s ease;position:relative;cursor:pointer}
 .srow.proj::before{content:"";position:absolute;left:3px;top:50%;transform:translateY(-50%);
   width:3px;height:18px;border-radius:2px;background:var(--pc,var(--accent))}
 .srow:active{background:var(--panel2)}
@@ -363,7 +363,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "ver: 123";
+const BUILD = "ver: 125";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -4023,6 +4023,14 @@ async function deleteCurrent(){
 
 /* ---------- меню сессий ---------- */
 function openDrawer(){
+  /* кнопка «Сессии» и свайп слева всегда открывают главный список,
+     даже если до этого смотрели проект или список проектов */
+  if (listView !== "all" || viewPid || editPid){
+    listView = "all"; viewPid = ""; editPid = ""; projRows = null;
+    projCrumbs();
+    S.listSig = "";
+    if (Array.isArray(lastRows)) renderSessions(lastRows);
+  }
   $("drawer").classList.add("open");
   loadSessionList();
 }
@@ -4194,7 +4202,7 @@ function srowEl(s, marks, withTag){
   }
   row.innerHTML = `<div class="meta"><div class="t">${escapeHtml(s.title || "Новый чат")}</div></div>
     <span class="${dotClass(s.id, marks)}"></span>`;
-  row.querySelector(".meta").addEventListener("click", async () => {
+  row.addEventListener("click", async () => {
     closeDrawer();
     if (s.id === S.sessionId){      /* уже открытый чат: не перерисовываем ленту зря */
       if (!S.runs.has(s.id)) loadSession(s.id, { silent: true });
@@ -4308,7 +4316,7 @@ function renderProjects(force){
       <button class="ibtn pedit" aria-label="Изменить проект" title="Изменить">
         <svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16v4zM13 7l4 4"/></svg>
       </button>`;
-    row.querySelector(".meta").addEventListener("click", () => openProject(p.id));
+    row.addEventListener("click", () => openProject(p.id));
     row.querySelector(".pedit").addEventListener("click", (e) => { e.stopPropagation(); openProjectEdit(p.id); });
     box.appendChild(row);
   }

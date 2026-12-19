@@ -2465,6 +2465,13 @@ async function s19_project_edit_name_and_color() {
   await sleep(200);
   const nUpd = gw.sent.filter(m => m.method === "projects.update").length;
   check(nUpd === 1 && win.eval("listView") === "projects", "«Отмена» не шлёт projects.update", nUpd);
+  /* открытие списка из проекта (кнопка/свайп) всегда показывает главный список */
+  win.eval("listView = 'project'; viewPid = 'p_1'; projCrumbs(); openDrawer();");
+  await sleep(250);
+  check(win.eval("listView") === "all" && doc.getElementById("dhead-title").textContent === "Сессии"
+    && doc.getElementById("btn-back").hidden === true,
+    "открытие списка из проекта возвращает главный список сессий",
+    win.eval("listView") + " / " + doc.getElementById("dhead-title").textContent);
   dom.window.close();
 }
 
@@ -2516,6 +2523,10 @@ async function s30_rename_and_footer_version() {
   doc.getElementById("btn-new2").click();
   await sleep(300);
   check(srv.requests.some(r => r.method === "POST" && r.path === "/api/sessions"), "кнопка под списком создаёт новый чат");
+  /* клик по любой части строки (точка справа), а не только по названию */
+  doc.querySelector('#sessions .srow[data-sid="n1"] .dot').click();
+  await sleep(300);
+  check(win.eval("S.sessionId") === "n1", "клик по точке строки открывает сессию", win.eval("S.sessionId"));
   dom.window.close();
 }
 
