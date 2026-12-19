@@ -434,7 +434,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 136";
+const BUILD = "v: 137";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -2227,15 +2227,32 @@ function histMotionOk(){
 }
 function histAnimEnter(el){
   try {
-    if (el && typeof el.animate === "function" && histMotionOk())
-      el.animate([{ opacity: 0, transform: "translateY(6px)" }, { opacity: 1, transform: "translateY(0)" }],
-        { duration: 260, easing: "cubic-bezier(.22,.85,.25,1)" });
+    if (!el || typeof el.animate !== "function" || !histMotionOk()) return;
+    let h = 0;
+    try { h = el.getBoundingClientRect().height || 0; } catch {}
+    const from = { opacity: 0, transform: "translateY(6px)", overflow: "hidden" };
+    const to = { opacity: 1, transform: "translateY(0)", overflow: "hidden" };
+    if (h > 1){ from.height = "0px"; to.height = h + "px"; }   /* пузырь плавно вырастает, а не прыгает */
+    el.animate([from, to], { duration: 260, easing: "cubic-bezier(.22,.85,.25,1)" });
+    if (h > 1 && typeof setInterval === "function"){
+      const t0 = Date.now();
+      const tick = setInterval(() => {
+        if (Date.now() - t0 > 320){ clearInterval(tick); return; }
+        if (S.stick) follow();
+      }, 40);
+    }
   } catch {}
 }
-function histAnimSettle(el){
+function histAnimSettle(el, oldH, newH){
   try {
-    if (el && typeof el.animate === "function" && histMotionOk())
-      el.animate([{ opacity: 0.62 }, { opacity: 1 }], { duration: 220, easing: "ease-out" });
+    if (!el || typeof el.animate !== "function" || !histMotionOk()) return;
+    const from = { opacity: 0.62 };
+    const to = { opacity: 1 };
+    if (typeof oldH === "number" && typeof newH === "number" && oldH > 1 && newH > 1 && Math.abs(newH - oldH) > 1){
+      from.height = oldH + "px"; to.height = newH + "px";
+      from.overflow = "hidden"; to.overflow = "hidden";
+    }
+    el.animate([from, to], { duration: 220, easing: "ease-out" });
   } catch {}
 }
 function renderHistory(msgs, animate, more, why){
@@ -2369,6 +2386,7 @@ function renderHistory(msgs, animate, more, why){
       && !(c.dataset && c.dataset.hist === "1") && c !== liveAgentNow
       && !c.classList.contains("busy") && !c.classList.contains("placeholder"));
     let adoptedAny = false, adoptedRef = null;
+    const adoptedAnim = [];
     for (const oldN of staleMsgs){
       if (!oldN.isConnected) continue;
       const key = histTextKey(oldN);
@@ -2376,10 +2394,13 @@ function renderHistory(msgs, animate, more, why){
       for (let i = newHist.length - 1; i >= 0; i--){
         const nn = newHist[i];
         if (histTextKey(nn) !== key) continue;
+        const oh = (() => { try { return oldN.getBoundingClientRect().height || 0; } catch { return 0; } })();
         if (syncBubbleNode(oldN, nn)){
+          let nh = 0; try { nh = oldN.getBoundingClientRect().height || 0; } catch {}
           oldN.dataset.hist = "1";
           newHist.splice(i, 1);
           adoptedAny = true;
+          adoptedAnim.push([oldN, oh, nh]);
           if (!adoptedRef) adoptedRef = oldN;
         }
         break;
@@ -2399,7 +2420,7 @@ function renderHistory(msgs, animate, more, why){
     const oldMid = O.slice(p, O.length - sfx), newMid = N.slice(p, N.length - sfx);
     if (!oldMid.length && !newMid.length){
       domChanged = adoptedAny;      /* лента визуально та же — вообще не трогаем DOM */
-      if (adoptedAny) histAnimSettle(adoptedRef);
+      for (const [el, oh, nh] of adoptedAnim) histAnimSettle(el, oh, nh);
     } else if (oldMid.length && oldMid.length === newMid.length &&
                oldMid.every((o, i) => {
                  const r = (el) => el.classList.contains("agent") ? "agent"
@@ -2408,9 +2429,13 @@ function renderHistory(msgs, animate, more, why){
                })){
       /* тот же набор пузырей, но содержимое чуть изменилось (например, чипы/статусы):
          обновляем узлы на месте и мягко проявляем, а не удаляем/вставляем */
+      const morphH = oldMid.map(o => { try { return o.getBoundingClientRect().height || 0; } catch { return 0; } });
       for (let i = 0; i < oldMid.length; i++) syncBubbleNode(oldMid[i], newMid[i]);
       domChanged = true;
-      for (const o of oldMid) histAnimSettle(o);
+      for (let i = 0; i < oldMid.length; i++){
+        let nh = 0; try { nh = oldMid[i].getBoundingClientRect().height || 0; } catch {}
+        histAnimSettle(oldMid[i], morphH[i], nh);
+      }
     } else {
       let ref = null;
       if (oldMid.length) ref = oldMid[0];
@@ -2422,7 +2447,7 @@ function renderHistory(msgs, animate, more, why){
         if (!booting && why !== "older") histAnimEnter(n);
       }
       for (const o of oldMid) o.remove();
-      if (adoptedAny && !newMid.length) histAnimSettle(adoptedRef);
+      for (const [el, oh, nh] of adoptedAnim) histAnimSettle(el, oh, nh);
     }
     try { (window.__hlRenderLog = window.__hlRenderLog || []).push({ t: Date.now(), sid: S.sessionId, full: false, changed: domChanged, old: O.length, newer: N.length, plus: newMid.length, minus: oldMid.length }); if (window.__hlRenderLog.length > 80) window.__hlRenderLog.shift(); } catch {}
     if (domChanged) diagSend({ kind: "render", full: false, changed: true, old: O.length, newer: N.length, plus: newMid.length, minus: oldMid.length, wasAtBottom, why: why || "", stack: shortStack(3), force: true });
@@ -4049,21 +4074,6 @@ const msgKey = (m) => {
   }
   return (m.role || "") + ":" + ts + ":" + (m.tool_call_id || "") + ":" + tc + ":" + c;
 };
-/* Молчаливые обновления открытого чата не перерисовывают ленту, пока человек печатает:
-   иначе законченный ответ/подтянувшиеся строки истории подменяют пузырь прямо под курсором
-   (баг «предыдущий бабл переморгал, пока печатаю»). Догоним после отправки/очистки. */
-let typingRenderT = 0;
-function deferSilentRenderWhileTyping(id){
-  if (typingRenderT) return;
-  const retry = () => {
-    typingRenderT = 0;
-    if (S.sessionId !== id) return;
-    if (S.runs.has(id)) return;          /* идёт живой ход — его ведёт живой пузырь */
-    if (getText()){ typingRenderT = setTimeout(retry, 600); return; }
-    loadSession(id, { silent: true });
-  };
-  typingRenderT = setTimeout(retry, 600);
-}
 let histMsgs = [];       /* загруженные сообщения текущей сессии, по возрастанию */
 let histMore = false;    /* выше есть ещё страницы */
 let histSid = "";        /* для какой сессии накоплено */
@@ -4339,19 +4349,15 @@ async function loadSessionNow(id, opts){
       const sig = histSigFor(id, histMsgs);
       const known = histSig[id];
       finished = true; clearTimeout(spinT); dropBar();
-      /* история та же И лента уже показывает эту сессию — только тогда не трогаем */
+      /* история та же И лента уже показывает эту сессию — только тогда не трогаем;
+         если изменилась — применяем сразу, но плавно (soft-diff переиспользует узлы
+         и анимирует только новое/изменённое; никакой заморозки на время набора) */
       if (known !== sig || logOwner !== id){
-        const typingHere = silent && S.sessionId === id && logOwner === id && !!getText();
-        if (typingHere){
-          /* человек печатает — не подменяем пузыри под курсором; догоним после отправки */
-          deferSilentRenderWhileTyping(id);
-        } else {
-          histSig[id] = sig;
-          renderHistory(histMsgs, hardOpen && !booting, histMore, silent ? "silent" : "open");
-          if (S.sessionId === id){
-            if (resumeR && !resumeR.running && !S.runs.has(id)) clearPendingTyping();
-            else showPendingTyping(id);
-          }
+        histSig[id] = sig;
+        renderHistory(histMsgs, hardOpen && !booting, histMore, silent ? "silent" : "open");
+        if (S.sessionId === id){
+          if (resumeR && !resumeR.running && !S.runs.has(id)) clearPendingTyping();
+          else showPendingTyping(id);
         }
       }
     }

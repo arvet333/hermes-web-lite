@@ -2676,8 +2676,8 @@ async function s68_switch_to_busy_chat_shows_typing_immediately() {
   dom.window.close();
 }
 
-async function s69_silent_history_update_deferred_while_typing() {
-  console.log("\n69. тихое обновление истории не подменяет пузыри, пока человек печатает; после отправки/очистки догоняет");
+async function s69_silent_history_update_while_typing_is_smooth() {
+  console.log("\n69. тихое обновление во время набора применяется сразу, но плавно: старые узлы не пересоздаются, новое входит с анимацией");
   const srv = makeServer();
   srv.addSession("t69", "Чат", { source: "api_server" });
   srv.addMsg("t69", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
@@ -2687,20 +2687,35 @@ async function s69_silent_history_update_deferred_while_typing() {
   const win = W(dom), doc = win.document;
   await sleep(800);
   check(doc.getElementById("log").textContent.includes("первый ответ"), "исходная лента на месте");
+  win.eval(`window.__anims69 = 0; if (window.Element && Element.prototype) {
+    const _a = Element.prototype.animate;
+    Element.prototype.animate = function(...args){ window.__anims69++; return _a ? _a.apply(this, args) : { finished: Promise.resolve(), cancel(){} }; };
+  }`);
+  win.eval("window.__oldAgent69 = document.querySelector('#log .msg.agent');");
   const input = doc.getElementById("input");
   input.textContent = "печатаю следующий вопрос";
   input.dispatchEvent(new win.Event("input", { bubbles: true }));
-  srv.addMsg("t69", { id: 3, role: "assistant", content: "второй ответ дописался в базу", timestamp: 1002 });
+  srv.addMsg("t69", { id: 3, role: "user", content: "следующий вопрос", timestamp: 1002 });
+  srv.addMsg("t69", { id: 4, role: "assistant", content: "второй ответ дописался в базу", timestamp: 1003 });
   await win.eval("loadSession('t69', { silent: true })");
   await sleep(350);
-  check(!doc.getElementById("log").textContent.includes("второй ответ"),
-    "пока в поле есть текст, silent-обновление не трогает ленту (нет подмены пузыря под курсором)");
-  check(doc.getElementById("log").textContent.includes("первый ответ"), "старые пузыри остались как были");
-  input.textContent = "";
-  input.dispatchEvent(new win.Event("input", { bubbles: true }));
-  await sleep(1100);
-  check(doc.getElementById("log").textContent.includes("второй ответ"), "после очистки поля отложенное обновление доехало");
-  check((doc.getElementById("log").textContent.match(/второй ответ/g) || []).length === 1, "и появилось ровно один раз");
+  check(doc.getElementById("log").textContent.includes("второй ответ дописался в базу"),
+    "лента обновилась сразу, не дожидаясь очистки поля ввода");
+  check(win.eval("window.__oldAgent69 && window.__oldAgent69.isConnected") === true,
+    "старый пузырь остался тем же DOM-узлом (не пересобран)");
+  check(win.eval("window.__anims69") >= 1, "новый пузырь появился с анимацией (плавно), а не мгновенной подменой", win.eval("window.__anims69"));
+  check((doc.getElementById("log").textContent.match(/второй ответ дописался в базу/g) || []).length === 1,
+    "новый ответ добавился ровно один раз");
+  /* повторная перечитка с теми же данными — DOM не меняется вообще */
+  const nodesBefore = doc.querySelectorAll("#log .msg").length;
+  const htmlBefore = doc.getElementById("log").innerHTML;
+  const animsBefore = win.eval("window.__anims69");
+  srv.addMsg("t69", { id: 5, role: "tool", tool_call_id: "x", tool_name: "t", content: "{}", timestamp: 1004 });
+  await win.eval("loadSession('t69', { silent: true })");
+  await sleep(300);
+  check(doc.querySelectorAll("#log .msg").length === nodesBefore && doc.getElementById("log").innerHTML === htmlBefore,
+    "те же данные → DOM не изменился ни на узел");
+  check(win.eval("window.__anims69") === animsBefore, "и ни одной лишней анимации/рендера не запущено");
   dom.window.close();
 }
 
@@ -3093,7 +3108,7 @@ async function s66_search_spotlight() {
   await s66_search_spotlight();
   await s67_stale_runs_and_passive_unread_do_not_lie();
   await s68_switch_to_busy_chat_shows_typing_immediately();
-  await s69_silent_history_update_deferred_while_typing();
+  await s69_silent_history_update_while_typing_is_smooth();
   await s70_history_update_reuses_live_bubble_and_animates_new();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
