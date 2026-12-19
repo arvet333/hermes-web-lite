@@ -958,6 +958,36 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def do_POST(self):
         self._cache_done = False
         path = self.path.split("?")[0]
+        if path == "/diag":
+            # Приём клиентской диагностики (рендеры/прыжки скролла/тихие перечитки):
+            # пишем JSON-строки в /root/work/ui-diag.log, чтобы разбирать «моргания»
+            # без консоли на устройстве пользователя.
+            if not self._local_only():
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length <= 0 or length > 65536:
+                    raise ValueError
+                raw = self.rfile.read(length)
+                data = json.loads(raw or b"{}")
+            except (ValueError, OSError):
+                self._json({"error": "bad body"}, 400)
+                return
+            try:
+                logp = "/root/work/ui-diag.log"
+                try:
+                    if os.path.getsize(logp) > 4 * 1024 * 1024:
+                        os.replace(logp, logp + ".1")
+                except OSError:
+                    pass
+                rec = {"ts": time.time(), "ip": self.client_address[0],
+                       "ua": self._ua()[:120], "data": data}
+                with open(logp, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            except OSError:
+                pass
+            self._json({"ok": True})
+            return
         if path != "/live/claim":
             self.send_error(404)
             return

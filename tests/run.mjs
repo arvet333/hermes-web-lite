@@ -2079,6 +2079,38 @@ async function s52_answer_persisted_before_stream_end_no_duplicate() {
   dom.window.close();
 }
 
+async function s53_silent_refresh_does_not_jump_to_bottom_while_reading() {
+  console.log("\n53. тихая перечитка (возврат из фона/реконнект) не дёргает читающего вниз и не перерисовывает ленту");
+  const srv = makeServer();
+  srv.addSession("read1", "Чтение", { source: "api_server" });
+  srv.addMsg("read1", { id: 1, role: "user", content: "вопрос 1", timestamp: 1000 });
+  srv.addMsg("read1", { id: 2, role: "assistant", content: "ответ 1", timestamp: 1001 });
+  srv.addMsg("read1", { id: 3, role: "user", content: "вопрос 2", timestamp: 1002 });
+  srv.addMsg("read1", { id: 4, role: "assistant", content: "ответ 2", timestamp: 1003 });
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "read1", hl_sess: "read1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  win.eval(`window.__pb = 0; const _pb = pinBottom; pinBottom = function(){ window.__pb++; return _pb.apply(this, arguments); };
+    window.__oldRead = document.querySelector('#log .msg.user');
+    window.__hlRenderLog = []; window.__hlScrollLog = [];
+    S.stick = false; 1`);
+  await win.eval("loadSession('read1', { silent: true, forceResume: true })");
+  await sleep(350);
+  const r = JSON.parse(win.eval(`JSON.stringify({
+    pin: window.__pb, stick: S.stick,
+    same: window.__oldRead.isConnected,
+    renders: window.__hlRenderLog || [],
+    scrollJumps: window.__hlScrollLog || []
+  })`));
+  check(r.pin === 0, "pinBottom не вызван при тихой перечитке", r.pin);
+  check(r.stick === false, "состояние чтения (не прилипать к низу) сохранено");
+  check(r.same === true, "пузыри ленты — те же DOM-узлы");
+  check(r.scrollJumps.length === 0, "программных прыжков скролла нет", r.scrollJumps);
+  check(!r.renders.some(e => e.full || e.changed), "DOM не перерисовывался (нет full/changed рендера)", r.renders);
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -2309,6 +2341,7 @@ async function s30_rename_and_footer_version() {
   await s50_history_refresh_patches_dom_instead_of_full_redraw();
   await s51_same_message_new_id_not_duplicated();
   await s52_answer_persisted_before_stream_end_no_duplicate();
+  await s53_silent_refresh_does_not_jump_to_bottom_while_reading();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

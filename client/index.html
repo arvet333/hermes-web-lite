@@ -72,12 +72,14 @@ header{display:flex;align-items:center;gap:4px;
 .msg.user.steer::before{content:"на ходу";display:block;font-size:11px;line-height:1.2;
   opacity:.65;margin:0 0 3px}
 .msg.user{margin-left:auto;background:var(--user-bg);color:var(--user-ink);
-  border-bottom-right-radius:6px;box-shadow:var(--shadow);transform-origin:100% 100%}
+  border-bottom-right-radius:6px;box-shadow:var(--shadow);transform-origin:100% 100%;
+  animation:sendPop .26s cubic-bezier(.18,.9,.3,1.06) both}
 .msg.agent{background:var(--panel);border:1px solid var(--line);border-bottom-left-radius:6px;box-shadow:var(--shadow)}
 @media (max-width:560px){ .msg.agent{max-width:100%} }
 
 #log.bulk .msg{animation:none}
 @keyframes pop{from{opacity:0;transform:translateY(8px) scale(.98)}to{opacity:1;transform:none}}
+@keyframes sendPop{from{opacity:0;transform:translateY(14px) scale(.92)}to{opacity:1;transform:none}}
 
 .msg>*:first-child{margin-top:0} .msg>*:last-child{margin-bottom:0}
 .msg>div>*:first-child{margin-top:0} .msg>div>*:last-child{margin-bottom:0}
@@ -119,7 +121,7 @@ header{display:flex;align-items:center;gap:4px;
    слова/куски внутри абзаца проявляются по очереди (см. revealDoneText). */
 .msg.agent>div.fresh.revealHost{animation:none}
 .rw{animation:chunkIn .38s ease both}
-@media (prefers-reduced-motion:reduce){.chip.fresh,.msg.agent>div.fresh,.rw{animation:none}}
+@media (prefers-reduced-motion:reduce){.chip.fresh,.msg.agent>div.fresh,.msg.user,.rw{animation:none}}
 .chip .tick{color:var(--ok)} .chip .err{color:var(--bad)}
 
 .typing{display:flex;gap:4px;align-items:center;padding:3px 0}
@@ -339,7 +341,25 @@ button.act.bad{color:var(--bad)}
 <script>
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
-const BUILD = "ver: 117";
+/* Клиентская диагностика «морганий»: события уходят на свой же сервер POST /diag
+   (serve.py пишет в /root/work/ui-diag.log). Без консоли на устройстве можно потом
+   посмотреть, какой именно рендер/прыжок скролла/тихая перечитка случился. */
+let _diagLast = 0;
+function diagSend(ev){
+  try {
+    if (typeof location === "undefined" || !/^https?:/.test(location.protocol)) return;
+    const now = Date.now();
+    if (now - _diagLast < 100) return;
+    _diagLast = now;
+    const body = Object.assign({ t: now, sid: (S && S.sessionId || "").slice(-8),
+      vis: document.visibilityState, stick: !!(S && S.stick), booting: !!booting,
+      ua: String(navigator.userAgent || "").slice(0, 80) }, ev || {});
+    try { (window.__hlDiag = window.__hlDiag || []).push(body); if (window.__hlDiag.length > 100) window.__hlDiag.shift(); } catch {}
+    fetch(location.origin + "/diag", { method: "POST", cache: "no-store",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
+  } catch {}
+}
+const BUILD = "ver: 118";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -1172,6 +1192,8 @@ function follow(){
 }
 function jumpBottom(){
   clearTimeout(touchT); touching = false; S.stick = true;
+  try { const r = window.__hlScrollLog = window.__hlScrollLog || []; r.push({ t: Date.now(), kind: "jumpBottom", top: log.scrollTop, h: log.scrollHeight }); if (r.length > 80) r.shift(); } catch {}
+  diagSend({ kind: "jumpBottom", top: log.scrollTop, h: log.scrollHeight });
   log.scrollTop = log.scrollHeight;
 }
 function pinBottom(){ jumpBottom(); }
@@ -2025,6 +2047,7 @@ function renderHistory(msgs, animate, more){
       log.replaceChildren(frag);
     }
     try { (window.__hlRenderLog = window.__hlRenderLog || []).push({ t: Date.now(), sid: S.sessionId, full: true, old: 0, newer: newHist.length, keptLive: !!liveKept }); if (window.__hlRenderLog.length > 80) window.__hlRenderLog.shift(); } catch {}
+    if (!booting) diagSend({ kind: "render", full: true, old: 0, newer: newHist.length, keptLive: !!liveKept, anim: !!(animate), hadAnyMsg });
   } else {
     /* Убираем устаревшие НЕисторические пузыри: старый живой пузырь уже
        завершившегося прогона (иначе после перечитки он остаётся рядом с ответом
@@ -2055,6 +2078,7 @@ function renderHistory(msgs, animate, more){
       for (const o of oldMid) o.remove();
     }
     try { (window.__hlRenderLog = window.__hlRenderLog || []).push({ t: Date.now(), sid: S.sessionId, full: false, changed: domChanged, old: O.length, newer: N.length, plus: newMid.length, minus: oldMid.length }); if (window.__hlRenderLog.length > 80) window.__hlRenderLog.shift(); } catch {}
+    if (domChanged) diagSend({ kind: "render", full: false, changed: true, old: O.length, newer: N.length, plus: newMid.length, minus: oldMid.length, wasAtBottom });
   }
   logOwner = S.sessionId;
   if (!domChanged){ suppressScroll = false; return; }
@@ -3421,6 +3445,9 @@ function mergeMsgs(oldList, page){
 /* подпись загруженной истории по сессиям: не перерисовывать ленту, если не изменилось */
 const histSig = {};
 function loadSession(id, opts){
+  diagSend({ kind: "loadSession", id: String(id || "").slice(-8), silent: !!(opts && opts.silent),
+    forceResume: !!(opts && opts.forceResume),
+    stack: (() => { try { return (new Error()).stack.split("\n").slice(2, 5).map(x => x.trim().replace(/^at /, "")).join(" <- ").slice(0, 220); } catch { return ""; } })() });
   if (!id) return Promise.resolve();
   if (loadPending.has(id)){
     loadAgain.add(id);
@@ -3676,7 +3703,11 @@ async function loadSessionNow(id, opts){
       log.appendChild(wrap);
       ctx.agentEl = wrap; ctx.toolsEl = tEl; ctx.textEl = xEl; ctx.typingEl = typ;
     }
-    log.scrollTop = log.scrollHeight;
+    if (hardOpen || S.stick || wasCurrent) {
+      /* осознанное открытие — да; тихая перечитка во время чтения старого
+         места — не дёргаем скролл вниз */
+      if (hardOpen) log.scrollTop = log.scrollHeight; else follow();
+    }
     ctx.whenDone = () => { if (S.sessionId === id) loadSession(id, { silent: true }); };
     setRunning(true);
   } else {
@@ -3692,7 +3723,12 @@ async function loadSessionNow(id, opts){
   }
   updateSendButton();
   flushCards();
-  pinBottom();
+  /* ВАЖНО: раньше здесь был безусловный pinBottom() — каждая тихая перечитка
+     (возврат из фона, реконнект сокета, обновление после прогона) швыряла
+     читающего вниз страницы. Теперь: открытие/переключение чата — вниз;
+     фоновая перечитка — только если пользователь и так у нижнего края. */
+  if (hardOpen) pinBottom();
+  else if (S.stick) follow();
 }
 
 /* Автодогрузка у верха: предыдущая порция, пока не наберётся ~HIST_VISIBLE видимых
