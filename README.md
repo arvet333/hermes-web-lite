@@ -10,6 +10,13 @@ Everything is tuned for Apple devices (iPhone, iPad, Mac): if it looks or behave
 - Sessions and projects, search, drafts, read-state synced across devices, live progress of runs started from another device or from Telegram.
 - Installable as an app on iOS/iPadOS/macOS: add an icon to the home screen (or Dock) and it opens like a native app.
 
+<p align="center">
+  <img src="docs/screenshots/desktop.png" width="720" alt="Desktop view">
+  <img src="docs/screenshots/mobile.png" width="230" alt="iPhone view">
+</p>
+
+<p align="center"><sub>Screenshots are rendered on the built-in demo stand (fake chats, English labels).</sub></p>
+
 ## Install with your agent
 
 The easiest way: send this repository link to your Hermes Agent and ask it to install the client — and to translate the UI labels into your language:
@@ -92,6 +99,8 @@ Everything has sensible defaults; override with environment variables:
 | `client/manifest.json`, `client/icon-*`, `favicon.*` | Icons and manifest for "Add to Home Screen" / Dock |
 | `serve.py` | Static server + API proxy: WebSocket proxy to the gateway (`/ws`), live-runs registry, key auto-login, project/session helpers |
 | `mock2.py` | Fake api_server on the standard library with the same event format — to work on the UI without a live agent and without spending tokens |
+| `demo.py` | Demo stand: pre-recorded English chats + the real client on one port — no Hermes needed (`python3 demo.py 8081`, open `http://127.0.0.1:8081/?api=1`) |
+| `tools/screenshots.mjs` | Regenerates `docs/screenshots/*.png` from the demo stand with headless Chromium |
 | `tests/` | jsdom test suite against the mock server (`tests/README.md`) |
 | `tools/livecheck.mjs` | Automatic live check against a running server |
 | `livetest.sh`, `partest.sh` | Small curl scripts for the SSE event stream |
@@ -101,9 +110,15 @@ Everything has sensible defaults; override with environment variables:
 ## Development and testing
 
 ```bash
-# UI without a real agent:
+# Demo stand: fake chats, no agent needed (open the printed URL):
+python3 demo.py 8081
+
+# UI against the mock api_server:
 MOCK_DELAY=1 MOCK_SEED=180 python3 mock2.py 8643
 # then open client/index.html?srv=http://127.0.0.1:8643&key=mock-key-0123456789abcdef
+
+# Regenerate README screenshots (needs demo.py running and a local chromium):
+node tools/screenshots.mjs
 
 # Automated suite (no browser, no network):
 cd tests && npm install && node run.mjs
