@@ -2254,6 +2254,90 @@ async function s56_live_bubble_smooth_growth() {
   dom.window.close();
 }
 
+async function s57_hidden_final_history_reveals_on_return() {
+  console.log("\n57. ответ сгенерирован, пока приложение было скрыто (его нет в живом пузыре): при возврате текст плавно раскрывается, а не выскакивает");
+  const srv = makeServer();
+  srv.addSession("hf", "Фон-история", { source: "api_server" });
+  srv.addMsg("hf", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
+  srv.addMsg("hf", { id: 2, role: "assistant", content: "старый короткий ответ", timestamp: 1001 });
+  srv.resumeFor = (sid) => sid === "hf" ? { running: false, pending: [] } : {};
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "hf", hl_sess: "hf", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  let hidden = false;
+  Object.defineProperty(doc, "visibilityState", { get: () => hidden ? "hidden" : "visible", configurable: true });
+  hidden = true;
+  doc.dispatchEvent(new win.Event("visibilitychange"));
+  await sleep(100);
+  const finalText = "Финальный ответ был готов пока приложение не было на экране: проверил все детали, сверил числа и всё получилось ровно так, как нужно.";
+  srv.addMsg("hf", { id: 3, role: "assistant", content: finalText, timestamp: Math.floor(Date.now() / 1000) + 5 });
+  hidden = false;
+  doc.dispatchEvent(new win.Event("visibilitychange"));
+  await sleep(900);
+  const out = JSON.parse(win.eval(`(() => {
+    const agents = [...document.querySelectorAll('#log .msg.agent[data-hist="1"]')];
+    const last = agents[agents.length - 1];
+    const parts = last ? [...last.children].filter(c => c.classList && !c.classList.contains('tools')) : [];
+    const target = parts[parts.length - 1];
+    const old = agents[0];
+    return JSON.stringify({
+      hasFinal: (document.getElementById('log').textContent || '').includes('Финальный ответ был готов'),
+      rw: target ? target.querySelectorAll('.rw').length : 0,
+      host: target ? target.classList.contains('revealHost') : false,
+      oldRw: old ? old.querySelectorAll('.rw').length : 0
+    });
+  })()`));
+  check(out.hasFinal === true, "новый финальный ответ появился в ленте");
+  check(out.rw >= 2, "текст финального ответа разбит на куски .rw (плавное появление)", out.rw);
+  check(out.oldRw === 0, "старый ответ не анимируется заново", out.oldRw);
+  dom.window.close();
+}
+
+async function s58_hidden_final_live_ctx_reveals_on_return() {
+  console.log("\n58. финал пришёл, пока вкладка была скрыта и часть текста уже была в живом пузыре: при возврате текст раскрывается кусками один раз");
+  const srv = makeServer();
+  srv.addSession("hl", "Фон-лайв", { source: "api_server" });
+  srv.addMsg("hl", { id: 1, role: "user", content: "запрос", timestamp: 1000 });
+  srv.resumeFor = (sid) => sid === "hl" ? { running: true,
+    pending: [{ admission_id: "admL", status: "started", text: "запрос", display_kind: null }], execution_generation: 6 } : {};
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "hl", hl_sess: "hl", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  const finalText = "Готовый финальный текст, который успел прийти пока вкладка была скрыта: проверил все пункты и собрал результат целиком, без пропусков.";
+  gw.emit({ session_id: "hl", admission_id: "admL", execution_generation: 6, seq: 1, type: "message.delta",
+    payload: { text: finalText } });
+  await sleep(180);
+  let hidden = false;
+  Object.defineProperty(doc, "visibilityState", { get: () => hidden ? "hidden" : "visible", configurable: true });
+  hidden = true;
+  doc.dispatchEvent(new win.Event("visibilitychange"));
+  await sleep(100);
+  srv.addMsg("hl", { id: 20, role: "assistant", content: finalText, timestamp: Math.floor(Date.now() / 1000) + 4 });
+  hidden = false;
+  doc.dispatchEvent(new win.Event("visibilitychange"));
+  await sleep(900);
+  const out = JSON.parse(win.eval(`(() => {
+    const c = S.runs.get('hl');
+    const bubble = c && c.agentEl;
+    return JSON.stringify({
+      live: !!bubble && bubble.isConnected,
+      texts: (document.getElementById('log').textContent.match(/Готовый финальный текст/g) || []).length,
+      rw: bubble ? bubble.querySelectorAll('.rw').length : 0,
+      revealing: !!(bubble && c.parts && c.parts.some(p => p && p.t === 'text' && p.el && p.el._revealing))
+    });
+  })()`));
+  check(out.live === true, "живой пузырь на месте");
+  check(out.texts === 1, "финальный текст не задвоился", out.texts);
+  check(out.rw >= 2 && out.revealing === true, "текст в живом пузыре раскрыт кусками .rw при возврате", out);
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -2488,6 +2572,8 @@ async function s30_rename_and_footer_version() {
   await s54_unread_shared_between_devices();
   await s55_returning_to_chat_does_not_replay_chip_animations();
   await s56_live_bubble_smooth_growth();
+  await s57_hidden_final_history_reveals_on_return();
+  await s58_hidden_final_live_ctx_reveals_on_return();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

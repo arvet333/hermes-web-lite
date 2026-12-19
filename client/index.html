@@ -363,7 +363,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "ver: 121";
+const BUILD = "ver: 122";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -1295,6 +1295,7 @@ function typingNode(){
 }
 
 let booting = true;         /* первый рендер без анимации: он портил шапку на iOS */
+let hiddenBase = null;      /* {sid,key} — последний ответ, который был на экране до ухода в фон */
 let renderTarget = null;   /* сюда собирается новая лента, чтобы подменить её одним движением */
 let logOwner = null;       /* чья история сейчас на экране — без этого можно показать чужую */
 function bubble(role){
@@ -1373,6 +1374,64 @@ function revealDoneText(el, baseDelayMs){
     }
     el._revealing = idx > 0;
   } catch {}
+}
+
+/* Готовый текст, закрывшийся/пришедший, пока чат был не на экране (вкладка скрыта,
+   открыт другой чат, прогон detached), не должен «выскакивать» при возврате без
+   анимации. Помечаем такую часть _pendingReveal и при возврате раскрываем кусками
+   (revealDoneText) один раз; для истории — revealLastHistoryFinal(). */
+function textPartInView(ctx){
+  try {
+    return !!(ctx && S.sessionId === ctx.sid && document.visibilityState === "visible"
+      && ctx.agentEl && ctx.agentEl.isConnected && !ctx.detached
+      && !(typeof $ === "function" && $("drawer") && $("drawer").classList.contains("open")));
+  } catch { return false; }
+}
+function noteTextDone(ctx, part){
+  if (!part || part.t !== "text" || !part.done || !part.text) return;
+  if (!textPartInView(ctx)) part._pendingReveal = true;
+}
+function revealLivePart(ctx, part, baseMs){
+  if (!part || !part.el || !part.el.isConnected || part._revealed) return;
+  part._pendingReveal = false;
+  try { part.el.classList.remove("fresh"); part.el.classList.add("revealHost"); } catch {}
+  revealDoneText(part.el, baseMs || 0);
+  part._revealed = true;
+}
+function flushPendingReveals(ctx){
+  if (!ctx || !ctx.parts || !textPartInView(ctx)) return;
+  for (const p of ctx.parts){
+    if (p && p.t === "text" && p._pendingReveal && p.done && p.el && p.el.isConnected)
+      revealLivePart(ctx, p, 0);
+  }
+}
+function revealLastHistoryFinal(){
+  try {
+    const agents = [...log.querySelectorAll('.msg.agent[data-hist="1"]')];
+    for (let i = agents.length - 1; i >= 0; i--){
+      const el = agents[i];
+      const parts = [...el.children].filter(c => c.classList && !c.classList.contains("tools")
+        && String(c.textContent || "").trim());
+      const target = parts[parts.length - 1];
+      if (!target) continue;
+      if (target._revealing) return false;
+      target.classList.add("revealHost");
+      revealDoneText(target, 0);
+      return true;
+    }
+  } catch {}
+  return false;
+}
+function assistantFinalKey(msgs){
+  for (let i = (msgs || []).length - 1; i >= 0; i--){
+    const m = msgs[i];
+    if (!m || machineryRow(m) || m.role !== "assistant") continue;
+    const raw = typeof m.content === "string" ? m.content
+      : (Array.isArray(m.content) ? m.content.map(p => p && p.text ? p.text : "").join("\n") : "");
+    const text = cleanText(raw);
+    if (text) return String(m.id != null ? m.id : msgKey(m));
+  }
+  return "";
 }
 
 /* Чипы берём из самой истории: API отдаёт у ассистентских сообщений tool_calls, а у
@@ -1573,7 +1632,10 @@ function wsSyncCtxChips(ctx, msgs){
       } else {
         /* закрытая персистентная версия важнее недостримленной живой; el сохраняем,
            чтобы при догрузке обновить существующий узел, а не пересоздавать */
-        merged.push(Object.assign({}, pp, { el: dup.el }));
+        const mp = Object.assign({}, pp, { el: dup.el });
+        if (pp.t === "text" && pp.done && dup.t === "text" && !dup.done && !textPartInView(ctx))
+          mp._pendingReveal = true;
+        merged.push(mp);
       }
     } else {
       merged.push(pp);
@@ -1681,9 +1743,15 @@ function wsSyncCtxChips(ctx, msgs){
           placeNew(el, idx);
           p.el = el;
           if (p.done && p.text){
-            /* готовый ответ, пришедший после сна: плавно «дописываем» кусками */
-            el.classList.add("revealHost");
-            revealDoneText(el, el.style.animationDelay);
+            /* готовый ответ, пришедший после сна: плавно «дописываем» кусками;
+               но если экран сейчас скрыт/чат не на экране — отложим до возврата */
+            if (textPartInView(ctx)){
+              el.classList.add("revealHost");
+              revealDoneText(el, el.style.animationDelay);
+              p._revealed = true;
+            } else {
+              p._pendingReveal = true;
+            }
           }
         } else {
           const key = (p.done ? "f:" : "s:") + String(p.text || "");
@@ -2234,6 +2302,7 @@ function liveCloseText(ctx){
   let part = ctx.curTextPart;
   if (part){
     if (!part.done){ part.done = true; if (part.text) paintText(part.el, part.text, true); }
+    noteTextDone(ctx, part);
     ctx.curTextPart = null;
     if (liveDedupeTextParts(ctx)){
       /* после схлопывания в пузыре осталась одна такая часть; если она открыта — закрываем */
@@ -2351,10 +2420,10 @@ function liveDedupeTextParts(ctx){
 function liveFinalPaint(ctx){
   if (!ctx) return;
   const p = liveLastTextPart(ctx);
-  if (p && ctx.text){ p.text = ctx.text; paintText(p.el, ctx.text, true); }
-  else if (p) paintText(p.el, p.text, true);
+  if (p && ctx.text){ p.text = ctx.text; p.done = true; paintText(p.el, ctx.text, true); noteTextDone(ctx, p); }
+  else if (p){ p.done = true; paintText(p.el, p.text, true); noteTextDone(ctx, p); }
   else if (ctx.text) {
-    const np = liveNewTextPart(ctx); np.text = ctx.text; np.done = true; paintText(np.el, ctx.text, true);
+    const np = liveNewTextPart(ctx); np.text = ctx.text; np.done = true; paintText(np.el, ctx.text, true); noteTextDone(ctx, np);
   }
 }
 
@@ -2476,7 +2545,7 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
           const part = liveNewTextPart(ctx);
           part.text = ev.content; part.done = true;
           ctx.text = ev.content; ctx.textBase = 0;
-          paintText(part.el, ctx.text, true); liveCloseText(ctx); scrollBottom();
+          paintText(part.el, ctx.text, true); noteTextDone(ctx, part); liveCloseText(ctx); scrollBottom();
         }
       } else if (event === "clarify.request"){
         approvalCard(ctx, runId, ev, "clarify");
@@ -2499,6 +2568,7 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
           open.text = out; open.done = true;
           ctx.text = out; ctx.textBase = 0;
           paintText(open.el, out, true);
+          noteTextDone(ctx, open);
           ctx.curTextPart = null; ctx.curToolsBox = null;
         } else {
           liveCloseText(ctx);
@@ -2510,11 +2580,13 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
               lastT.text = out; lastT.done = true;
               ctx.text = out; ctx.textBase = 0;
               paintText(lastT.el, out, true);
+              noteTextDone(ctx, lastT);
             } else {
               const part = liveCurOrNewTextPart(ctx);
               part.text = out; part.done = true;
               ctx.text = out; ctx.textBase = 0;
               paintText(part.el, out, true);
+              noteTextDone(ctx, part);
               ctx.curTextPart = null;
             }
           } else {
@@ -3600,6 +3672,7 @@ async function loadSessionNow(id, opts){
      полной перерисовки, если история не изменилась */
   const silent = !!(opts && opts.silent);
   const forceResume = !!(opts && opts.forceResume);   /* после сна: resume мог устареть, перечитываем */
+  const revealFinal = opts && opts.revealFinal ? opts.revealFinal : null;
   /* повторный loadSession того же (уже открытого) чата — например, клик совпал с фоновым
      silent-обновлением и loadSession-обёртка перезапустила загрузку (loadAgain): это НЕ
      переключение, ленту сметать/рисовать из кэша заново нельзя (иначе она моргает через
@@ -3858,8 +3931,26 @@ async function loadSessionNow(id, opts){
   if (liveNow && !liveNow.done){
     liveSetTurnAfter(liveNow, histMsgs);
     wsSyncCtxChips(liveNow, histMsgs);
+    flushPendingReveals(liveNow);
     liveSetTyping(liveNow, true);
     if (wasDetachedCtx) wsCatchUpRun(liveNow);
+  }
+  /* Вернулись из фона, а финальный ответ успел сгенерироваться без нас: если последний
+     ответ в истории изменился с момента ухода — плавно раскрываем его (живую часть
+     либо пузырь истории), иначе текст просто «выскакивал» без анимации. */
+  if (revealFinal && S.sessionId === id && document.visibilityState === "visible"){
+    const nk = assistantFinalKey(histMsgs);
+    if (nk && nk !== revealFinal.key){
+      const lc = S.runs.get(id);
+      const liveDonePart = lc && !lc.done
+        ? [...(lc.parts || [])].reverse().find(p => p && p.t === "text" && p.done && p.text && p.el && p.el.isConnected)
+        : null;
+      if (liveDonePart){
+        if (!liveDonePart.el._revealing) revealLivePart(lc, liveDonePart, 0);
+      } else {
+        revealLastHistoryFinal();
+      }
+    }
   }
   updateSendButton();
   flushCards();
@@ -4892,6 +4983,7 @@ async function boot(){
   /* вернулись из фона (блокировка экрана) — подхватываем прогоны, которых уже нет в памяти */
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible"){
+      const hb = hiddenBase; hiddenBase = null;
       restoreRuns();
       if (WS_API && S.sessionId){
         const c = S.runs.get(S.sessionId);
@@ -4908,11 +5000,14 @@ async function boot(){
          «печатает» до полной перезагрузки. forceResume — resume тоже перечитываем (кэш мог
          говорить running:false, пока мы спали). */
       if (S.sessionId){
-        loadSession(S.sessionId, { silent: true, forceResume: !!WS_API });
+        loadSession(S.sessionId, { silent: true, forceResume: !!WS_API,
+          revealFinal: (hb && hb.sid === S.sessionId) ? hb : null });
         setSessionUnread(S.sessionId, false, { force: true });
       }
       readStateSoon();
     } else {
+      /* запоминаем, какой финальный ответ был на экране до ухода в фон */
+      hiddenBase = { sid: S.sessionId || "", key: assistantFinalKey(histMsgs) };
       /* уходя в фон, отпускаем SSE: iOS всё равно его усыпит, а так цикл сразу начнёт переподключение */
       for (const ctx of S.runs.values()){ if (ctx.abort){ try { ctx.abort.abort(); } catch {} } }
     }
