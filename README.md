@@ -11,8 +11,8 @@ Everything is tuned for Apple devices (iPhone, iPad, Mac): if it looks or behave
 - Installable as an app on iOS/iPadOS/macOS: add an icon to the home screen (or Dock) and it opens like a native app.
 
 <p align="center">
-  <img src="docs/screenshots/desktop.png" width="720" alt="Desktop view">
-  <img src="docs/screenshots/mobile.png" width="230" alt="iPhone view">
+  <img src="docs/screenshots/desktop.png" width="600" alt="Desktop view">
+  <img src="docs/screenshots/mobile.png" width="180" alt="iPhone view">
 </p>
 
 <p align="center"><sub>Screenshots are rendered on the built-in demo stand (fake chats, English labels).</sub></p>
