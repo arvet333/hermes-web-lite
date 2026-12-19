@@ -2479,6 +2479,39 @@ async function s63_slow_resume_does_not_hold_blank_history() {
   dom.window.close();
 }
 
+async function s64_switch_keeps_old_chat_until_new_is_ready() {
+  console.log("\n64. переход в другой чат: старый экран остаётся до прихода новой истории, замена без пустого экрана и без общего fade");
+  const srv = makeServer();
+  srv.addSession("old1", "Старый", { source: "api_server" });
+  srv.addMsg("old1", { id: 1, role: "user", content: "старый вопрос", timestamp: 1000 });
+  srv.addMsg("old1", { id: 2, role: "assistant", content: "старый ответ на экране", timestamp: 1001 });
+  srv.addSession("new1", "Новый", { source: "api_server" });
+  srv.addMsg("new1", { id: 1, role: "user", content: "новый вопрос", timestamp: 2000 });
+  srv.addMsg("new1", { id: 2, role: "assistant", content: "новый ответ готов", timestamp: 2001 });
+  const gw = makeGateway(srv);
+  const origFetch = srv.fetch;
+  srv.fetch = async (url, opts) => {
+    if (String(url).includes("/api/sessions/new1/messages")) await sleep(420);
+    return origFetch(url, opts);
+  };
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "old1", hl_sess: "old1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  check(doc.getElementById("log").textContent.includes("старый ответ на экране"), "старый чат открыт");
+  win.eval("window.__an=0; log.animate=(...a)=>{window.__an++; return { finished: Promise.resolve(), cancel(){} };};");
+  win.eval("loadSession('new1')");
+  await sleep(150);
+  check(doc.getElementById("log").textContent.includes("старый ответ на экране"), "пока новый чат грузится — старый контент остаётся, экран не пустой");
+  check(win.eval("window.__an") === 0, "общий fade ленты не запущен");
+  await sleep(550);
+  const txt = doc.getElementById("log").textContent;
+  check(txt.includes("новый ответ готов") && !txt.includes("старый ответ на экране"), "после загрузки старый чат заменён новым", txt.slice(0, 120));
+  check(win.eval("window.__an") === 0, "замена без log.animate fade (нет белой вспышки)", win.eval("window.__an"));
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -2732,6 +2765,7 @@ async function s30_rename_and_footer_version() {
   await s61_server_request_clarify_without_live_run();
   await s62_foreign_run_does_not_yank_reader_to_bottom();
   await s63_slow_resume_does_not_hold_blank_history();
+  await s64_switch_keeps_old_chat_until_new_is_ready();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
