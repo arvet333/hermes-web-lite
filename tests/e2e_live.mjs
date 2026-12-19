@@ -1,13 +1,14 @@
 /* Живой прогон клиента против настоящего сервера (serve.py :8080 + гейтвей).
    Не входит в run.mjs: сеть и модель настоящие, создаёт временную сессию и удаляет её.
-   Запуск: cd /root/hermes-lite/tests && node e2e_live.mjs
+   Запуск: cd tests && node e2e_live.mjs
 */
 import { readFileSync } from "node:fs";
 import { JSDOM } from "jsdom";
 
 const BASE = "http://127.0.0.1:8080";
-const raw = readFileSync("/root/hermes-lite/client/index.html", "utf8");
-const marked = readFileSync("/root/hermes-lite/client/marked.min.js", "utf8");
+const ROOT = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
+const raw = readFileSync(`${ROOT}/client/index.html`, "utf8");
+const marked = readFileSync(`${ROOT}/client/marked.min.js`, "utf8");
 const html = raw.replace(/<script[^>]*src=["']marked\.min\.js["'][^>]*><\/script>/, () => `<script>${marked}</script>`);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 

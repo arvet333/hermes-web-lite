@@ -1,12 +1,14 @@
 """Иконки из присланной картинки (мраморная голова на сиреневом).
 Нужен только файл-источник: python3 make_icon_photo.py <путь>
 """
+import os
 import sys
 from PIL import Image, ImageEnhance
 
-SRC = sys.argv[1] if len(sys.argv) > 1 else \
-    "/root/.hermes/cache/documents/native-inputs/7bc0f4aaf3bb6c1ca1c6642a2247539fa6801d686fdc442ac09627fcbabc275a/img_9d2944055ed5.jpeg"
-OUT = "/root/hermes-lite/client"
+if len(sys.argv) < 2:
+    sys.exit("usage: python3 make_icon_photo.py <image>")
+SRC = sys.argv[1]
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "client")
 
 im = Image.open(SRC).convert("RGB")
 w, h = im.size

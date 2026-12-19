@@ -1,6 +1,7 @@
 """Пробник 2: список сессий, создание локальной сессии, prompt + поток событий."""
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import time
@@ -8,7 +9,7 @@ import uuid
 
 import websockets.asyncio.client as ws_client
 
-cwd_proc = "/root"
+cwd_proc = os.path.expanduser("~")
 
 
 def attach():

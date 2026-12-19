@@ -1,7 +1,8 @@
 #!/bin/bash
 # Два прогона одновременно в двух разных сессиях: проверяем, что api_server их не сериализует.
 set -u
-K="Authorization: Bearer $(grep -h '^API_SERVER_KEY=' /root/.hermes/.env | cut -d= -f2)"
+DIR="$(cd "$(dirname "$0")" && pwd)"
+K="Authorization: Bearer $(grep -h '^API_SERVER_KEY=' $HOME/.hermes/.env | cut -d= -f2)"
 B=http://127.0.0.1:8642
 start=$(date +%s)
 
@@ -19,13 +20,13 @@ run() {
   curl -sN -m 180 "$B/v1/runs/$rid/events" -H "$K" > "$out"
 }
 
-run par_a "Выполни bash: sleep 12; echo done-a" /root/hermes-lite/par_a.txt &
-run par_b "Выполни bash: sleep 12; echo done-b" /root/hermes-lite/par_b.txt &
+run par_a "Выполни bash: sleep 12; echo done-a" "$DIR/par_a.txt" &
+run par_b "Выполни bash: sleep 12; echo done-b" "$DIR/par_b.txt" &
 wait
 
 end=$(date +%s)
 echo "всего секунд: $((end-start))"
-for f in /root/hermes-lite/par_a.txt /root/hermes-lite/par_b.txt; do
+for f in "$DIR/par_a.txt" "$DIR/par_b.txt"; do
   echo "== $f"
   python3 - "$f" <<'EOF'
 import json,sys

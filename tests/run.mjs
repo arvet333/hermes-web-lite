@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { JSDOM } from "jsdom";
 
-const ROOT = "/root/hermes-lite";
+const ROOT = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
 const raw = readFileSync(`${ROOT}/client/index.html`, "utf8");
 const marked = readFileSync(`${ROOT}/client/marked.min.js`, "utf8");
 const html = raw.replace(/<script[^>]*src=["']marked\.min\.js["'][^>]*><\/script>/, () => `<script>${marked}</script>`);
@@ -125,7 +125,9 @@ function makeServer() {
         }
         if (body && "unread" in body) {
           S.readUnread = S.readUnread || {};
-          if (body.unread) S.readUnread[sid] = true; else delete S.readUnread[sid];
+          S.readAt = S.readAt || {};
+          if (body.unread){ S.readUnread[sid] = true; S.readAt[sid] = 0; }
+          else { delete S.readUnread[sid]; S.readAt[sid] = Date.now() / 1000; }
         }
         return S.json({ object: "hermes.session", session: { ...s, message_count: (S.messages[sid] || []).length } });
       }
@@ -2174,12 +2176,26 @@ async function s54_unread_shared_between_devices() {
   check(!!patch && patch.body.unread === false, "открытие чата → PATCH unread:false", patch && patch.body);
   check(win.eval("dotClass('u1')") === "dot", "после открытия зелёной точки нет", win.eval("dotClass('u1')"));
   check(!srv.readUnread.u1, "и на сервере u1 стал прочитанным");
-  /* финал пришёл в фоне (не смотрели) → PATCH unread:true; другое устройство увидит точку */
+  /* финал пришёл в фоне (не смотрели): сервер сам вывел unread по новому ответу,
+     клиент не должен принудительно обнулять last_read_at */
+  srv.readUnread.u1 = true;
   win.eval("finishMark('u1', false); 1");
-  await sleep(350);
-  check(srv.readUnread.u1 === true, "finishMark(false) → на сервере unread:true");
+  await sleep(700);
+  check(srv.readUnread.u1 === true, "finishMark(false) → ответ в фоне остаётся unread на сервере");
   check(win.eval("dotClass('u1')") === "dot done", "точка снова зелёная");
+  /* а если на другом устройстве ответ УЖЕ прочитан, запоздалый не-watched финиш
+     с этого устройства не должен перетереть «прочитано» */
+  delete srv.readUnread.u1;
+  srv.readAt.u1 = 6000;
+  const beforeP = srv.requests.filter(r => r.method === "PATCH" && r.path === "/api/sessions/u1" && r.body && "unread" in r.body).length;
+  win.eval("finishMark('u1', false); 1");
+  await sleep(2100);
+  const afterP = srv.requests.filter(r => r.method === "PATCH" && r.path === "/api/sessions/u1" && r.body && "unread" in r.body).length;
+  check(afterP === beforeP && !srv.readUnread.u1 && srv.readAt.u1 === 6000,
+    "запоздалый finishMark(false) не ставит unread:true поверх прочитанного на другом устройстве", {beforeP, afterP, unread: srv.readUnread.u1, at: srv.readAt.u1});
+  check(win.eval("dotClass('u1')") === "dot", "и зелёная точка не залипает после чужого прочтения");
   dom.window.close();
+  srv.readUnread.u1 = true; srv.readAt.u1 = 0;
   /* «другое устройство»: чистое localStorage, тот же сервер */
   const dom2 = await boot(srv, { prefillLocalStorage: { hl_session: "u2", hl_sess: "u2",
     hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
@@ -2585,6 +2601,52 @@ async function s65_rapid_tool_chips_growth_not_frozen() {
   dom.window.close();
 }
 
+async function s67_stale_runs_and_passive_unread_do_not_lie() {
+  console.log("\n67. планшет после сна: пассивный busy→idle не перетирает чужое «прочитано», пропущенный финиш не оставляет жёлтую точку");
+  const srv = makeServer();
+  srv.addSession("cur7", "Текущий", { source: "api_server" });
+  srv.addMsg("cur7", { id: 1, role: "user", content: "тут", timestamp: 1000 });
+  srv.addSession("oldu", "Давно прочитан", { source: "api_server" });
+  srv.addMsg("oldu", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
+  srv.addMsg("oldu", { id: 2, role: "assistant", content: "давний ответ", timestamp: 1001 });
+  srv.addSession("newu", "Новая", { source: "api_server" });
+  srv.addMsg("newu", { id: 1, role: "user", content: "новый вопрос", timestamp: 1002 });
+  srv.addMsg("newu", { id: 2, role: "assistant", content: "новый ответ", timestamp: 1003 });
+  srv.readAt = { oldu: 12345 };
+  srv.readUnread = {};
+  const gw = makeGateway(srv);
+  gw.receipt = { status: "terminal", outcome: "completed" };
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "cur7", hl_sess: "cur7", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom);
+  await sleep(900);
+  check(win.eval("WST.up") === true, "сокет поднялся");
+
+  /* пассивный переход busy → idle по сессии, которую уже прочитали на компьютере */
+  win.eval("applyBusySet(new Set(['oldu'])); applyBusySet(new Set()); 1");
+  await sleep(2100);
+  check(!srv.readUnread.oldu && srv.readAt.oldu === 12345,
+    "пассивный busy→idle не сбрасывает чужое «прочитано» (last_read_at не обнулён)",
+    { unread: srv.readUnread.oldu, at: srv.readAt.oldu });
+  check(win.eval("dotClass('oldu')") === "dot", "зелёная точка не залипла на давно прочитанной сессии", win.eval("dotClass('oldu')"));
+
+  /* новая, никогда не отмеченная сессия всё же получает unread после не-watched финиша */
+  win.eval("finishMark('newu', false); 1");
+  await sleep(2200);
+  check(srv.readUnread.newu === true, "новая нетрекнутая сессия после не-watched финиша стала unread", srv.readUnread.newu);
+
+  /* пропущенный финиш: в S.runs завис старый контекст, сервер уже terminal */
+  win.eval(`S.runs.set('oldu', { sid:'oldu', runId:'admGhost', done:false, wsAdmission:true,
+    agentEl: document.createElement('div'), tools: [], text: '' }); refreshDots(); 1`);
+  check(win.eval("dotClass('oldu')") === "dot run", "до сверки у сессии жёлтая точка «в работе»");
+  await win.eval("reconcileStaleRuns()");
+  await sleep(250);
+  check(win.eval("S.runs.has('oldu')") === false, "завершённый пропущенный run убран из S.runs");
+  check(win.eval("dotClass('oldu')") !== "dot run", "жёлтая точка пропала без перезапуска", win.eval("dotClass('oldu')"));
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -2929,6 +2991,7 @@ async function s66_search_spotlight() {
   await s64_switch_clears_and_fades_new_chat();
   await s65_rapid_tool_chips_growth_not_frozen();
   await s66_search_spotlight();
+  await s67_stale_runs_and_passive_unread_do_not_lie();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

@@ -3,7 +3,7 @@
 Прогоняет клиент (`../client/index.html`) в jsdom с поддельным api_server и проверяет
 поведение, которое ломалось руками на устройствах.
 
-    cd /root/hermes-lite/tests && node run.mjs
+    cd tests && npm install && node run.mjs
 
 Правило: перед каждой выдачей клиента владельцу — `node run.mjs` и все `ok`, без `fail`.
 Сьют идёт ~25 секунд, браузер и сеть не нужны.

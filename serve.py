@@ -35,17 +35,20 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-CLIENT = "/root/hermes-lite/client"
-ENV = "/root/.hermes/.env"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+HERMES_HOME_DIR = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+CLIENT = os.environ.get("CLIENT_DIR", os.path.join(BASE_DIR, "client"))
+ENV = os.path.join(HERMES_HOME_DIR, ".env")
 PORT = int(os.environ.get("PORT", "8080"))
 API_PORT = 8642
 API = f"http://127.0.0.1:{API_PORT}"
-STATE_DB = os.environ.get("HERMES_STATE_DB", "/root/.hermes/state.db")
-PROJECTS_DB = os.environ.get("HERMES_PROJECTS_DB", "/root/.hermes/projects.db")
+STATE_DB = os.environ.get("HERMES_STATE_DB", os.path.join(HERMES_HOME_DIR, "state.db"))
+PROJECTS_DB = os.environ.get("HERMES_PROJECTS_DB", os.path.join(HERMES_HOME_DIR, "projects.db"))
 # те же служебные источники, что клиент не показывает в списке (кроны, субагенты, вебхуки)
 HIDDEN_SOURCES = frozenset({"cron", "subagent", "webhook", "msgraph_webhook", "kanban", "relay", "scheduler"})
-LIVE_FILE = os.environ.get("LIVE_FILE", "/root/hermes-lite/live_runs.json")
-DEBUG_LOG = os.environ.get("DEBUG_LOG", "/root/hermes-lite/live_debug.log")
+LIVE_FILE = os.environ.get("LIVE_FILE", os.path.join(BASE_DIR, "live_runs.json"))
+DEBUG_LOG = os.environ.get("DEBUG_LOG", os.path.join(BASE_DIR, "live_debug.log"))
+UI_DIAG = os.environ.get("UI_DIAG", os.path.join(BASE_DIR, "ui-diag.log"))
 
 # прогон, о котором забыли все устройства, не должен жить в реестре вечно
 LIVE_TTL_S = 2 * 3600
@@ -752,8 +755,7 @@ def search_payload(q: str, limit: int = 20) -> dict:
 # гейтвея и пробрасываем кадры как есть — браузер видит обычный сокет на
 # своём же origin :8080, без CORS и без пароля.
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-HERMES_BIN = os.environ.get("HERMES_BIN") or shutil.which("hermes") or "/root/.local/bin/hermes"
-HERMES_HOME_DIR = os.environ.get("HERMES_HOME", "/root/.hermes")
+HERMES_BIN = os.environ.get("HERMES_BIN") or shutil.which("hermes") or os.path.expanduser("~/.local/bin/hermes")
 # Кеш метаданных гейтвея: URL, протоколы, profile_id/instance_id.
 # Тикет одноразовый, поэтому его всегда берём свежим — по control-сокету напрямую
 # (миллисекунды). `hermes gateway attach --json` на этой машине стартует ~12 с
@@ -876,7 +878,7 @@ def ws_grant() -> tuple[str, list[str]] | None:
 def gateway_attach() -> dict | None:
     """Одноразовый тикет + адрес /api/ws (локальный вызов CLI, ~1-2 с)."""
     try:
-        out = subprocess.run([HERMES_BIN, "gateway", "attach", "--json"], cwd="/root",
+        out = subprocess.run([HERMES_BIN, "gateway", "attach", "--json"], cwd=os.path.expanduser("~"),
                              capture_output=True, text=True, timeout=60)
         if out.returncode != 0:
             dbg(f"attach rc={out.returncode} {out.stderr.strip()[-120:]}")
@@ -1172,7 +1174,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/diag":
             # Приём клиентской диагностики (рендеры/прыжки скролла/тихие перечитки):
-            # пишем JSON-строки в /root/work/ui-diag.log, чтобы разбирать «моргания»
+            # пишем JSON-строки в UI_DIAG (по умолчанию ui-diag.log рядом), чтобы разбирать «моргания»
             # без консоли на устройстве пользователя.
             if not self._local_only():
                 return
@@ -1186,7 +1188,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 self._json({"error": "bad body"}, 400)
                 return
             try:
-                logp = "/root/work/ui-diag.log"
+                logp = UI_DIAG
                 try:
                     if os.path.getsize(logp) > 4 * 1024 * 1024:
                         os.replace(logp, logp + ".1")

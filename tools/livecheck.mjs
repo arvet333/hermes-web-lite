@@ -4,12 +4,12 @@
    проверяет: пустой экран/исчезновение сообщений, последнее сообщение пользователя,
    живой пузырь/«печатает», дубли, переключения. Запуск:
      node tools/livecheck.mjs [session_id] [--seconds=6]
-   Возвращает exit 1 при провале. Лог: /root/work/livecheck.log
+   Возвращает exit 1 при провале. Лог: $LIVECHECK_LOG или /tmp/livecheck.log
 */
 import { readFileSync, writeFileSync, appendFileSync } from "node:fs";
 import { JSDOM, VirtualConsole } from "../tests/node_modules/jsdom/lib/api.js";
 const ROOT = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
-const LOG = "/root/work/livecheck.log";
+const LOG = process.env.LIVECHECK_LOG || "/tmp/livecheck.log";
 writeFileSync(LOG, "");
 const say = (s) => { appendFileSync(LOG, s + "\n"); console.log(s); };
 const base = process.env.LITE_BASE || "http://127.0.0.1:8080";

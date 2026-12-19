@@ -4,6 +4,7 @@
 """
 import asyncio
 import json
+import os
 import subprocess
 import sys
 
@@ -13,7 +14,7 @@ import websockets.asyncio.client as ws_client
 async def main():
     raw = subprocess.run(
         ["hermes", "gateway", "attach", "--json"],
-        cwd="/root", capture_output=True, text=True, timeout=60,
+        cwd=os.path.expanduser("~"), capture_output=True, text=True, timeout=60,
     )
     if raw.returncode != 0:
         print("attach failed:", raw.returncode, raw.stderr[-500:], raw.stdout[-500:])

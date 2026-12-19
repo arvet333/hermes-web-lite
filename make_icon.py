@@ -1,8 +1,9 @@
 """Иконки клиента: тёмная плитка, геометрическая H со скруглёнными концами."""
+import os
 from PIL import Image, ImageDraw, ImageFilter
 
 S = 1024
-OUT = "/root/hermes-lite/client"
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "client")
 
 def base():
     img = Image.new("RGB", (S, S))

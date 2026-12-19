@@ -1,6 +1,7 @@
 """Пробник 3: клиентская метка при создании, видимость в списках, resume чужой сессии, history."""
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import uuid
@@ -12,7 +13,7 @@ FOREIGN_ID = "api_1796477716_9b86e37c"
 
 
 async def main():
-    raw = subprocess.run(["hermes", "gateway", "attach", "--json"], cwd="/root",
+    raw = subprocess.run(["hermes", "gateway", "attach", "--json"], cwd=os.path.expanduser("~"),
                          capture_output=True, text=True, timeout=60)
     a = json.loads(raw.stdout)
     async with ws_client.connect(a["url"], subprotocols=a["protocols"], open_timeout=15, max_size=None) as ws:

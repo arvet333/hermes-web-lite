@@ -416,7 +416,7 @@ button.act.bad{color:var(--bad)}
 "use strict";
 const LS = { key:"hl_key", srv:"hl_srv", sess:"hl_session" };
 /* Клиентская диагностика «морганий»: события уходят на свой же сервер POST /diag
-   (serve.py пишет в /root/work/ui-diag.log). Без консоли на устройстве можно потом
+   (serve.py пишет в ui-diag.log рядом). Без консоли на устройстве можно потом
    посмотреть, какой именно рендер/прыжок скролла/тихая перечитка случился. */
 let _diagLast = 0;
 function diagSend(ev){
@@ -433,7 +433,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 133";
+const BUILD = "v: 134";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -647,7 +647,7 @@ function applyBusySet(ids){
     if (busy.has(id) || S.runs.has(id)) continue;
     prefetchHistCache(id);              /* работа в чате закончилась — освежить его кэш в фоне */
     if (id === cur && chatOnScreen()){ markSeen(id); setSessionUnread(id, false, { force: true }); }
-    else { markDone(id); setSessionUnread(id, true, { force: true }); }
+    else { markDone(id); noteFinishedUnread(id); }
   }
   if (cur && prev.has(cur) && !busy.has(cur)){
     const c = S.runs.get(cur);
@@ -669,6 +669,10 @@ function applyBusySet(ids){
   S.busyPrev = busy;
   syncBusyMark(prev);
   updateSendButton();
+  if (prev.size) readStateSoon();
+  /* сверяем контексты, которых уже нет в active_list: пропущенный финиш не должен
+     оставлять жёлтую точку до перезапуска */
+  reconcileStaleRuns(busy);
   refreshDots();
 }
 function wsDown(){
@@ -826,7 +830,8 @@ function wsForeignRun(sid, admissionId, admissionText){
   agentEl.append(toolsEl, textEl, typingEl);
   const ctx = { sid, runId: admissionId, abort: null, tools: [], done: false, whenDone: null,
                 userEl: null, agentEl, attached: true, seq: -1, text: "", gen: undefined,
-                startedAt: Date.now(), lastEvent: Date.now(), admissionText: admissionText || "" };
+                startedAt: Date.now(), lastEvent: Date.now(), admissionText: admissionText || "",
+                wsAdmission: true };
   ctx.toolsEl = toolsEl; ctx.textEl = textEl; ctx.typingEl = typingEl;
   S.runs.set(sid, ctx);
   if (sid === S.sessionId){
@@ -905,6 +910,7 @@ async function wsCatchUpRun(ctx){
 async function wsForeignFinish(ctx, runId, textEl, toolsEl, typingEl){
   const sid = ctx.sid;
   try { await streamUntilDone(ctx, runId, textEl, toolsEl, typingEl); } catch {}
+  if (ctx._reaped) return;
   ctx.done = true; ctx.runEnded = true;
   markDoneAdm(runId);
   if (ctx.typingEl && ctx.typingEl.parentNode) ctx.typingEl.remove();
@@ -3177,6 +3183,7 @@ function markSeen(sid){
    GET /read-state (unread=true для активных после last_read_at), а клиент пишет
    PATCH /api/sessions/{id} {unread:false|true} (через serve.py-прокси). */
 const UNREAD_SET = new Set();
+const READ_LAST_AT = new Map();
 const UNREAD_DIRTY = new Map();
 let UNREAD_LOADED = false;
 function serverUnread(sid){
@@ -3213,6 +3220,8 @@ async function refreshReadState(){
     const now = Date.now();
     UNREAD_SET.clear();
     for (const [sid, v] of Object.entries((d && d.unread) || {})) if (v) UNREAD_SET.add(sid);
+    READ_LAST_AT.clear();
+    for (const [sid, ts] of Object.entries((d && d.last_read_at) || {})) READ_LAST_AT.set(sid, ts);
     for (const [sid, dv] of [...UNREAD_DIRTY]){
       if (now - dv.at > 5000) { UNREAD_DIRTY.delete(sid); continue; }
       if (dv.v) UNREAD_SET.add(sid); else UNREAD_SET.delete(sid);
@@ -3226,14 +3235,37 @@ function readStateSoon(){
   if (readStateSoonT) return;
   readStateSoonT = setTimeout(() => { readStateSoonT = 0; refreshReadState(); }, 250);
 }
+/* Не-watched финиш не должен вслепую писать unread:true (PATCH ставит last_read_at=0):
+   если ответ уже прочитали на другом устройстве (комп/планшет), запоздалый финиш
+   с другого клиента перетирал «прочитано» и оставлял зелёную точку навсегда.
+   Сервер сам выводит unread из last_read_at vs last_active; PATCH true нужен только
+   для никогда не открывавшихся сессий (last_read_at NULL). */
+function noteFinishedUnread(sid){
+  if (!sid || !S.key) return;
+  const check = async () => {
+    try { await refreshReadState(); } catch { return; }
+    if (!sid || UNREAD_SET.has(sid)) return;
+    const d = UNREAD_DIRTY.get(sid);
+    if (d && Date.now() - d.at < 5000) return;
+    if (READ_LAST_AT.has(sid)) return;   /* сессию уже трекали — решает сервер */
+    setSessionUnread(sid, true, { force: true });
+  };
+  setTimeout(check, 700);    /* переждать 0.6с кеш /read-state */
+  setTimeout(check, 1800);
+}
 /* финал прогона (свой/подхваченный): метка + сразу снять busy, иначе точка осталась бы
    жёлтой «в работе», пока session.active_list не догонит (официальный делает так же) */
 function finishMark(sid, watched){
   if (S.busy.has(sid)){ S.busy.delete(sid); if (S.busyPrev) S.busyPrev.delete(sid); }
-  if (watched) markSeen(sid); else markDone(sid);
-  /* Общий для всех устройств unread: если ход смотрели на экране — ставим last_read_at
-     на now (ответ прочитан), если нет — unread=true (last_read_at=0). */
-  setSessionUnread(sid, !watched, { force: true });
+  if (watched){
+    markSeen(sid);
+    /* смотрели на экране → водарк «прочитано» на now */
+    setSessionUnread(sid, false, { force: true });
+  } else {
+    markDone(sid);
+    noteFinishedUnread(sid);
+    readStateSoon();
+  }
   refreshDots();
 }
 async function runStatus(runId){
@@ -3380,6 +3412,57 @@ async function attachRun(sid, runId){
   else if (ctx.whenDone) ctx.whenDone();
 }
 
+/* После сна/возврата на планшет S.runs мог сохранить контексты ходов, финиш которых
+   мы пропустили: жёлтая точка «в работе» висит у сессий, где работы уже нет, до
+   перезапуска приложения. Сверяем такие контексты с сервером и закрываем завершённые. */
+function reapStaleRun(sid, ctx){
+  if (!ctx || ctx._reaped) return;
+  ctx._reaped = true; ctx.done = true;
+  if (S.runs.get(sid) === ctx) S.runs.delete(sid);
+  clearRun(sid);
+  try { dropCards(ctx); } catch {}
+  if (ctx.typingEl && ctx.typingEl.parentNode) ctx.typingEl.remove();
+  const watching = sid === S.sessionId && !$("drawer").classList.contains("open")
+    && document.visibilityState === "visible" && !ctx.detached;
+  finishMark(sid, watching);
+  if (sid === S.sessionId){
+    setRunning(false); clearBusyMark();
+    if (!String(ctx.text || "").trim()) loadSession(sid, { silent: true }).catch(() => {});
+  }
+  refreshDots();
+}
+let reconcilingRuns = false;
+async function reconcileStaleRuns(activeIds){
+  if (!WS_API || WST.off || reconcilingRuns) return;
+  reconcilingRuns = true;
+  try {
+    const active = activeIds instanceof Set ? activeIds : null;
+    for (const [sid, ctx] of [...S.runs]){
+      if (!ctx || ctx.done || ctx._reaped || !ctx.runId) continue;
+      if (active && active.has(sid)) continue;
+      let terminal = false, outcome = "";
+      if (ctx.wsAdmission){
+        let rec = null;
+        try { rec = await rpc("prompt.receipt", { session_id: sid, admission_id: ctx.runId }, 10000); } catch {}
+        if (rec && rec.status === "terminal"){ terminal = true; outcome = rec.outcome; }
+      } else {
+        try {
+          const r = await api(`/v1/runs/${encodeURIComponent(ctx.runId)}`, { headers: authHeaders() });
+          if (r.ok){
+            const d = await r.json();
+            const st = d.status || (d.run && d.run.status) || "";
+            if (RUN_TERMINAL.has(st)){ terminal = true; outcome = String(d.outcome || st); }
+          }
+        } catch {}
+      }
+      if (!terminal) continue;
+      if (S.runs.get(sid) !== ctx || ctx.done) continue;
+      const tr = WST.runs.get(ctx.runId);
+      if (tr && !tr.done) runFinish(tr, termOf(outcome), tr.text);
+      else reapStaleRun(sid, ctx);
+    }
+  } finally { reconcilingRuns = false; }
+}
 async function restoreRuns(){
   const all = savedRuns();
   const now = Date.now();
@@ -5251,7 +5334,7 @@ $("btn-close-drawer").addEventListener("click", closeDrawer);
 const SETUP_HTML = `
   <h1>Подключение</h1>
   <p>Адрес и ключ api_server. Хранятся только в этом браузере.</p>
-  <input id="srv" placeholder="http://192.168.31.206:8642" inputmode="url" autocapitalize="off" autocomplete="off">
+  <input id="srv" placeholder="http://192.168.1.10:8642" inputmode="url" autocapitalize="off" autocomplete="off">
   <input id="key" placeholder="API-ключ" autocomplete="off" autocapitalize="off">
   <button class="act primary" id="btn-connect">Подключиться</button>
   <div class="hint">Ключ — <b>API_SERVER_KEY</b> из <b>~/.hermes/.env</b> на сервере, порт 8642.</div>`;
@@ -5411,6 +5494,7 @@ async function boot(){
     if (document.visibilityState === "visible"){
       const hb = hiddenBase; hiddenBase = null;
       restoreRuns();
+      reconcileStaleRuns();
       if (WS_API && S.sessionId){
         const c = S.runs.get(S.sessionId);
         if (c && !c.done) wsCatchUpRun(c);   /* догоняем события, пропущенные пока вкладка спала */

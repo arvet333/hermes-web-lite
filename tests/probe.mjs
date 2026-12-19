@@ -2,7 +2,8 @@
 import { readFileSync } from "node:fs";
 import { JSDOM } from "jsdom";
 
-const html = readFileSync("/root/hermes-lite/client/index.html", "utf8");
+const ROOT = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
+const html = readFileSync(`${ROOT}/client/index.html`, "utf8");
 const dom = new JSDOM(html, {
   url: "http://127.0.0.1:8080/",
   runScripts: "dangerously",

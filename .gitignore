@@ -15,3 +15,10 @@ tests/out/
 .env
 venv/
 .DS_Store
+
+# рабочие выходы скриптов
+live2.txt
+par_a.txt
+par_b.txt
+ui-diag.log
+ui-diag.log.*
