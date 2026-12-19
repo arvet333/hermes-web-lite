@@ -2647,6 +2647,63 @@ async function s67_stale_runs_and_passive_unread_do_not_lie() {
   dom.window.close();
 }
 
+async function s68_switch_to_busy_chat_shows_typing_immediately() {
+  console.log("\n68. переключение в чат с идущей работой: «печатает» видно сразу, не ждём медленный session.resume");
+  const srv = makeServer();
+  srv.addSession("cur8", "Текущий", { source: "api_server" });
+  srv.addMsg("cur8", { id: 1, role: "user", content: "тут", timestamp: 1000 });
+  srv.addSession("busy8", "В работе", { source: "api_server" });
+  srv.addMsg("busy8", { id: 1, role: "user", content: "старый вопрос", timestamp: 1000 });
+  srv.addMsg("busy8", { id: 2, role: "assistant", content: "старый ответ", timestamp: 1001 });
+  srv.resumeFor = (sid) => sid === "busy8" ? { running: true,
+    pending: [{ admission_id: "admB8", status: "started", text: "новый вопрос", display_kind: null }],
+    execution_generation: 9 } : {};
+  const gw = makeGateway(srv);
+  gw.resumeDelay = 700;                 /* resume отвечает медленно */
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "cur8", hl_sess: "cur8", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(800);
+  win.eval("S.busy.add('busy8'); loadSession('busy8');");
+  await sleep(140);
+  check(doc.querySelectorAll("#log .pending-typing .typing i").length === 3,
+    "через 140 мс после переключения «печатает» уже на экране (resume ещё не ответил)", doc.getElementById("log").innerHTML.slice(0, 200));
+  await sleep(800);
+  check(doc.querySelectorAll("#log .pending-typing").length === 0, "после позднего resume временный плейсхолдер снят");
+  check(win.eval("S.runs.has('busy8')") === true, "живой пузырь подхвачен после resume");
+  check(doc.querySelectorAll("#log .msg.agent .typing").length === 1, "индикатор живёт уже в живом пузыре", doc.querySelectorAll("#log .msg.agent .typing").length);
+  dom.window.close();
+}
+
+async function s69_silent_history_update_deferred_while_typing() {
+  console.log("\n69. тихое обновление истории не подменяет пузыри, пока человек печатает; после отправки/очистки догоняет");
+  const srv = makeServer();
+  srv.addSession("t69", "Чат", { source: "api_server" });
+  srv.addMsg("t69", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
+  srv.addMsg("t69", { id: 2, role: "assistant", content: "первый ответ", timestamp: 1001 });
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "t69", hl_sess: "t69", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(800);
+  check(doc.getElementById("log").textContent.includes("первый ответ"), "исходная лента на месте");
+  const input = doc.getElementById("input");
+  input.textContent = "печатаю следующий вопрос";
+  input.dispatchEvent(new win.Event("input", { bubbles: true }));
+  srv.addMsg("t69", { id: 3, role: "assistant", content: "второй ответ дописался в базу", timestamp: 1002 });
+  await win.eval("loadSession('t69', { silent: true })");
+  await sleep(350);
+  check(!doc.getElementById("log").textContent.includes("второй ответ"),
+    "пока в поле есть текст, silent-обновление не трогает ленту (нет подмены пузыря под курсором)");
+  check(doc.getElementById("log").textContent.includes("первый ответ"), "старые пузыри остались как были");
+  input.textContent = "";
+  input.dispatchEvent(new win.Event("input", { bubbles: true }));
+  await sleep(1100);
+  check(doc.getElementById("log").textContent.includes("второй ответ"), "после очистки поля отложенное обновление доехало");
+  check((doc.getElementById("log").textContent.match(/второй ответ/g) || []).length === 1, "и появилось ровно один раз");
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -2992,6 +3049,8 @@ async function s66_search_spotlight() {
   await s65_rapid_tool_chips_growth_not_frozen();
   await s66_search_spotlight();
   await s67_stale_runs_and_passive_unread_do_not_lie();
+  await s68_switch_to_busy_chat_shows_typing_immediately();
+  await s69_silent_history_update_deferred_while_typing();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

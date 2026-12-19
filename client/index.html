@@ -427,13 +427,14 @@ function diagSend(ev){
     _diagLast = now;
     const body = Object.assign({ t: now, sid: (S && S.sessionId || "").slice(-8),
       vis: document.visibilityState, stick: !!(S && S.stick), booting: !!booting,
+      build: (typeof BUILD !== "undefined" ? BUILD : ""),
       ua: String(navigator.userAgent || "").slice(0, 80) }, ev || {});
     try { (window.__hlDiag = window.__hlDiag || []).push(body); if (window.__hlDiag.length > 100) window.__hlDiag.shift(); } catch {}
     fetch(location.origin + "/diag", { method: "POST", cache: "no-store",
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 134";
+const BUILD = "v: 135";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -667,6 +668,10 @@ function applyBusySet(ids){
     }
   }
   S.busyPrev = busy;
+  if (pendingTypingSid && !busy.has(pendingTypingSid) && !S.runs.has(pendingTypingSid)){
+    const kr = WST.resumeInfo && WST.resumeInfo.get(pendingTypingSid);
+    if (!(kr && kr.running)) clearPendingTyping();
+  }
   syncBusyMark(prev);
   updateSendButton();
   if (prev.size) readStateSoon();
@@ -835,6 +840,7 @@ function wsForeignRun(sid, admissionId, admissionText){
   ctx.toolsEl = toolsEl; ctx.textEl = textEl; ctx.typingEl = typingEl;
   S.runs.set(sid, ctx);
   if (sid === S.sessionId){
+    clearPendingTyping();
     clearBusyMark();   /* отдельный «чужой» пузырь из точек больше не нужен — есть живой */
     log.querySelectorAll(".msg.agent.busy, .typing.placeholder").forEach(n => n.remove());
     /* ход уже шёл, пока мы не смотрели: граница хода — последнее user-сообщение,
@@ -2190,7 +2196,7 @@ function histSigFor(id, msgs){
   return sigOf(vis);
 }
 
-function renderHistory(msgs, animate, more){
+function renderHistory(msgs, animate, more, why){
   /* Сверка с уже нарисованной историей: не подменяем всю ленту, если изменился
      только хвост (пришло новое сообщение) или начало (догрузили старые) — иначе
      после переключения в чат кэш рисовался сразу, а свежая история через ~1–2 с
@@ -2199,7 +2205,7 @@ function renderHistory(msgs, animate, more){
      DOM-узлы остаются на месте. */
   const oldHist = [...log.children].filter(c => c.dataset && c.dataset.hist === "1");
   const soft = oldHist.length > 0;
-  const hadAnyMsg = !!log.querySelector(".msg");
+  const hadAnyMsg = !!log.querySelector(".msg:not(.pending-typing)");
   const wasAtBottom = S.stick || (log.scrollHeight - log.scrollTop - log.clientHeight < 48);
   const lcBefore = S.runs.get(S.sessionId);
   const liveBefore = (lcBefore && !lcBefore.done && lcBefore.agentEl && lcBefore.agentEl.parentNode === log)
@@ -2309,7 +2315,7 @@ function renderHistory(msgs, animate, more){
       log.replaceChildren(frag);
     }
     try { (window.__hlRenderLog = window.__hlRenderLog || []).push({ t: Date.now(), sid: S.sessionId, full: true, old: 0, newer: newHist.length, keptLive: !!liveKept }); if (window.__hlRenderLog.length > 80) window.__hlRenderLog.shift(); } catch {}
-    if (!booting) diagSend({ kind: "render", full: true, old: 0, newer: newHist.length, keptLive: !!liveKept, anim: !!(animate), hadAnyMsg, stack: shortStack(3), force: true });
+    if (!booting) diagSend({ kind: "render", full: true, old: 0, newer: newHist.length, keptLive: !!liveKept, anim: !!(animate), hadAnyMsg, why: why || "", stack: shortStack(3), force: true });
   } else {
     /* Убираем устаревшие НЕисторические пузыри: старый живой пузырь уже
        завершившегося прогона (иначе после перечитки он остаётся рядом с ответом
@@ -2340,7 +2346,7 @@ function renderHistory(msgs, animate, more){
       for (const o of oldMid) o.remove();
     }
     try { (window.__hlRenderLog = window.__hlRenderLog || []).push({ t: Date.now(), sid: S.sessionId, full: false, changed: domChanged, old: O.length, newer: N.length, plus: newMid.length, minus: oldMid.length }); if (window.__hlRenderLog.length > 80) window.__hlRenderLog.shift(); } catch {}
-    if (domChanged) diagSend({ kind: "render", full: false, changed: true, old: O.length, newer: N.length, plus: newMid.length, minus: oldMid.length, wasAtBottom, stack: shortStack(3), force: true });
+    if (domChanged) diagSend({ kind: "render", full: false, changed: true, old: O.length, newer: N.length, plus: newMid.length, minus: oldMid.length, wasAtBottom, why: why || "", stack: shortStack(3), force: true });
   }
   logOwner = S.sessionId;
   if (!domChanged){ suppressScroll = false; return; }
@@ -3256,6 +3262,7 @@ function noteFinishedUnread(sid){
 /* финал прогона (свой/подхваченный): метка + сразу снять busy, иначе точка осталась бы
    жёлтой «в работе», пока session.active_list не догонит (официальный делает так же) */
 function finishMark(sid, watched){
+  if (sid === S.sessionId) clearPendingTyping();
   if (S.busy.has(sid)){ S.busy.delete(sid); if (S.busyPrev) S.busyPrev.delete(sid); }
   if (watched){
     markSeen(sid);
@@ -3384,6 +3391,7 @@ async function attachRun(sid, runId){
 
   const live = (sid === S.sessionId);
   if (live){
+    clearPendingTyping();
     log.querySelectorAll(".msg.agent.busy, .typing.placeholder").forEach(n => n.remove());
     log.appendChild(agentEl); if (S.stick) follow(); setRunning(true);
     flushCards();
@@ -3555,6 +3563,32 @@ function syncBusyMark(prev){
   scrollBottom();
 }
 
+/* «печатает» сразу при переключении в чат, где идёт работа (S.busy/knownRun известен),
+   не дожидаясь медленного session.resume: временный пузырь с точками, который снимает
+   живой пузырь/финиш. Раньше при resume >180 мс индикатор появлялся через ~0.5 с. */
+let pendingTypingEl = null, pendingTypingSid = "";
+function clearPendingTyping(){
+  if (pendingTypingEl){ try { pendingTypingEl.remove(); } catch {} }
+  pendingTypingEl = null; pendingTypingSid = "";
+}
+function showPendingTyping(sid){
+  if (!sid || S.sessionId !== sid) return;
+  const live = S.runs.get(sid);
+  if (live && !live.done){ clearPendingTyping(); return; }
+  const knownRun = !!(WST.resumeInfo && WST.resumeInfo.get(sid) && WST.resumeInfo.get(sid).running);
+  const wsRun = [...(WST.runs ? WST.runs.values() : [])].some(r => r && r.sid === sid && !r.done);
+  if (!((S.busy && S.busy.has(sid)) || knownRun || wsRun)){ clearPendingTyping(); return; }
+  /* после финиша resumeInfo/busy могут быть ещё «running» (аренда/кэш): не показывать
+     фальшивые точки готового ответа; реальный незакрытый WS-ход (wsRun) — исключение */
+  if (!wsRun && Date.now() - (S.finishedAt.get(sid) || 0) < BUSY_SUPPRESS_MS){ clearPendingTyping(); return; }
+  if (pendingTypingEl && pendingTypingEl.isConnected && pendingTypingSid === sid) return;
+  clearPendingTyping();
+  const wrap = bubbleDots();
+  wrap.classList.add("busy", "placeholder", "pending-typing");
+  log.appendChild(wrap);
+  pendingTypingEl = wrap; pendingTypingSid = sid;
+  if (S.stick) follow();
+}
 async function syncLive(){
   if (liveOff || !S.key || document.visibilityState !== "visible") return;
   let d;
@@ -3936,6 +3970,21 @@ const msgKey = (m) => {
   }
   return (m.role || "") + ":" + ts + ":" + (m.tool_call_id || "") + ":" + tc + ":" + c;
 };
+/* Молчаливые обновления открытого чата не перерисовывают ленту, пока человек печатает:
+   иначе законченный ответ/подтянувшиеся строки истории подменяют пузырь прямо под курсором
+   (баг «предыдущий бабл переморгал, пока печатаю»). Догоним после отправки/очистки. */
+let typingRenderT = 0;
+function deferSilentRenderWhileTyping(id){
+  if (typingRenderT) return;
+  const retry = () => {
+    typingRenderT = 0;
+    if (S.sessionId !== id) return;
+    if (S.runs.has(id)) return;          /* идёт живой ход — его ведёт живой пузырь */
+    if (getText()){ typingRenderT = setTimeout(retry, 600); return; }
+    loadSession(id, { silent: true });
+  };
+  typingRenderT = setTimeout(retry, 600);
+}
 let histMsgs = [];       /* загруженные сообщения текущей сессии, по возрастанию */
 let histMore = false;    /* выше есть ещё страницы */
 let histSid = "";        /* для какой сессии накоплено */
@@ -3961,7 +4010,7 @@ function mergeMsgs(oldList, page){
 const histSig = {};
 function loadSession(id, opts){
   diagSend({ kind: "loadSession", id: String(id || "").slice(-8), silent: !!(opts && opts.silent),
-    forceResume: !!(opts && opts.forceResume),
+    forceResume: !!(opts && opts.forceResume), force: true,
     stack: (() => { try { return (new Error()).stack.split("\n").slice(2, 5).map(x => x.trim().replace(/^at /, "")).join(" <- ").slice(0, 220); } catch { return ""; } })() });
   if (!id) return Promise.resolve();
   if (loadPending.has(id)){
@@ -4028,6 +4077,7 @@ async function loadSessionNow(id, opts){
   /* Осознанное переключение: старый чат убираем сразу, чтобы он не висел, пока грузится новый.
      Фоновые обновления (silent) ленту не трогают вообще. */
   if (hardOpen){
+    clearPendingTyping();
     log.replaceChildren();
     logOwner = null;
     /* (C) возврат в уже открывавшийся чат: рисуем сохранённую ленту сразу, не дожидаясь
@@ -4047,7 +4097,7 @@ async function loadSessionNow(id, opts){
     if (cached && cached.msgs && cached.msgs.length && (!waitLive || booting)){
       histMsgs = cached.msgs.slice();
       histSid = id; histMore = !!cached.more;
-      renderHistory(histMsgs, false, histMore);
+      renderHistory(histMsgs, false, histMore, "cache");
       histSig[id] = histSigFor(id, histMsgs);
       logOwner = id;
     }
@@ -4069,6 +4119,9 @@ async function loadSessionNow(id, opts){
       if (earlyDetached) wsCatchUpRun(liveEarly);
       setRunning(true);
     }
+    /* чат в работе, а живого ctx ещё нет (resume отвечает ~0.5 с): показываем «печатает»
+       сразу, не дожидаясь resume — иначе индикатор опаздывал на полсекунды */
+    showPendingTyping(id);
   }
   /* Переключение: если история не пришла за 150 мс — тонкая полоска сверху.
      Ленту не сметаем (иначе мигает пустотой), полоска живёт поверх содержимого.
@@ -4114,7 +4167,15 @@ async function loadSessionNow(id, opts){
       if (quick && !quick.timeout) resumeR = quick.v;
       else if (resumeP && typeof resumeP.then === "function"){
         resumeP.then(rr => {
-          if (!rr) return;
+          if (!rr || S.sessionId !== id) return;
+          /* не ждём ещё и REST истории: как только resume ответил running — сразу
+             заводим живой пузырь с «печатает» (снимает временный плейсхолдер) */
+          if (rr.running && !S.runs.has(id) && logOwner === id){
+            wsResumeAdopt(id, rr);
+            if (S.runs.has(id)) clearPendingTyping();
+          } else if (!rr.running && !S.runs.has(id)){
+            clearPendingTyping();
+          }
           const kick = (n) => {
             if (S.sessionId !== id) return;
             if (loadPending.has(id) && n < 40){ setTimeout(() => kick(n + 1), 100); return; }
@@ -4201,8 +4262,18 @@ async function loadSessionNow(id, opts){
       finished = true; clearTimeout(spinT); dropBar();
       /* история та же И лента уже показывает эту сессию — только тогда не трогаем */
       if (known !== sig || logOwner !== id){
-        histSig[id] = sig;
-        renderHistory(histMsgs, hardOpen && !booting, histMore);
+        const typingHere = silent && S.sessionId === id && logOwner === id && !!getText();
+        if (typingHere){
+          /* человек печатает — не подменяем пузыри под курсором; догоним после отправки */
+          deferSilentRenderWhileTyping(id);
+        } else {
+          histSig[id] = sig;
+          renderHistory(histMsgs, hardOpen && !booting, histMore, silent ? "silent" : "open");
+          if (S.sessionId === id){
+            if (resumeR && !resumeR.running && !S.runs.has(id)) clearPendingTyping();
+            else showPendingTyping(id);
+          }
+        }
       }
     }
   } catch (e){
@@ -4219,6 +4290,7 @@ async function loadSessionNow(id, opts){
   const ctx = S.runs.get(id);
   let wasDetachedCtx = false;
   if (ctx && !ctx.done){
+    clearPendingTyping();
     wasDetachedCtx = !!ctx.detached;
     ctx.detached = false;
     /* прогон стримился, пока сессия была не на экране: возвращаем в ленту то, что уже накопилось
@@ -4328,7 +4400,7 @@ async function loadOlder(){
     if (gotAny){
       histSig[sid] = histSigFor(sid, histMsgs);
       renderAnchor = Math.max(0, log.scrollHeight - log.scrollTop);   /* держим позицию чтения */
-      renderHistory(histMsgs, false, histMore);
+      renderHistory(histMsgs, false, histMore, "older");
     }
   } catch (e){
     toast("Раньше не загрузилось: " + e.message);
