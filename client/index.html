@@ -363,7 +363,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "ver: 125";
+const BUILD = "v: 127";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -820,6 +820,8 @@ async function wsCatchUpRun(ctx){
     const seen = run && typeof run.gwSeq === "number" ? run.gwSeq : 0;
     const since = await rpc("session.events.since", { session_id: ctx.sid, last_seen: seen }, 15000);
     if (since && Array.isArray(since.events)) for (const ev of since.events) wsOnEvent(ev);
+    if (since && Array.isArray(since.open_requests)) for (const req of since.open_requests)
+      if (req && req.method && req.id != null) wsOnServerRequest(req);
     if (since && since.truncated && !ctx.done){
       const rec = await rpc("prompt.receipt", { session_id: ctx.sid, admission_id: ctx.runId }, 15000).catch(() => null);
       if (rec && rec.status === "terminal"){
@@ -864,6 +866,13 @@ function wsOnEvent(ev){
   const t = ev.type;
   if (t === "sessions.changed"){ wsOnSessionsChanged(ev.payload || {}); return; }   /* state.db изменилась */
   if (t === "platforms.changed") return;
+  /* Локальные (source gui/local) ходы присылают approval/clarify НЕ JSON-RPC запросом,
+     а событием сессии (PendingControls: clarify.request / approval.request). Раньше
+     wsOnEvent искал живой run и молча терял событие — карточка не появлялась, ход
+     висел до таймаута. Обрабатываем до поиска run. */
+  if (t === "clarify.request" || t === "approval.request"){ wsOnPromptEvent(ev); return; }
+  if (t === "clarify.settled" || t === "approval.settled"){ wsOnPromptSettled(ev); return; }
+  if (t === "request.cancel"){ wsOnRequestCancel(ev.payload || {}); return; }
   const sid = ev.session_id || "";
   let rid = WST.bySid.get(sid);
   let run = rid ? WST.runs.get(rid) : null;
@@ -915,19 +924,87 @@ function wsOnServerRequest(m){
   const run = rid ? WST.runs.get(rid) : null;
   if (m.method === "approval"){
     WST.sreq.set(m.id, { id: m.id, kind: "approval", sid });
-    if (run) frame(run, "approval.request", { prompt_id: m.id, command: p.command || p.description || "",
-      description: p.description || "", choices: p.choices || ["once", "deny"], kind: "approval" });
+    /* карточка показывается сразу, даже если живого run в клиенте нет (подключились
+       позже / resume вернул open_requests / ход local): ответ уходит response-кадром
+       через REST-перехват (WST.sreq), runId для clarify/approval не нужен. */
+    approvalCard(run ? S.runs.get(sid) : null, run ? run.runId : "srv", {
+      prompt_id: m.id, session_id: sid, command: p.command || p.description || "",
+      description: p.description || "", choices: p.choices || ["once", "deny"],
+      kind: "approval", _sig: "approval:" + m.id, _mode: "srq"
+    }, "approval");
     return;
   }
   if (m.method === "clarify"){
-    const q = (p.questions || [])[0] || {};
-    WST.sreq.set(m.id, { id: m.id, kind: "clarify", sid, qid: q.qid, questions: p.questions || [] });
-    if (run) frame(run, "clarify.request", { prompt_id: m.id, question: q.question || "",
-      choices: Array.isArray(q.choices) ? q.choices : [], multi_select: !!q.multi_select, kind: "clarify" });
+    const qs = Array.isArray(p.questions) ? p.questions : [];
+    const q = qs[0] || {};
+    WST.sreq.set(m.id, { id: m.id, kind: "clarify", sid, qid: q.qid != null ? q.qid : "",
+      questions: qs.length ? qs : (p.question ? [{ qid: "q0", question: p.question,
+        choices: p.choices || [], multi_select: !!p.multi_select }] : []) });
+    approvalCard(run ? S.runs.get(sid) : null, run ? run.runId : "srv", {
+      prompt_id: m.id, session_id: sid, question: q.question || p.question || "",
+      choices: Array.isArray(q.choices) ? q.choices : (Array.isArray(p.choices) ? p.choices : []),
+      multi_select: !!(q.multi_select || p.multi_select), kind: "clarify",
+      _sig: "clarify:" + m.id, _mode: "srq"
+    }, "clarify");
     return;
   }
   /* прочие вопросы клиента (sudo/secret/device) этот клиент не умеет — вежливо отказываем */
   wsSend({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "not supported by hermes-lite" } });
+}
+
+/* Событийные карточки (PendingControls: local/gui ходы). Ответ — RPC clarify.respond /
+   approval.respond с session_id, execution_generation, prompt_id; не зависит от run. */
+function wsOnPromptEvent(ev){
+  const p = ev.payload || {};
+  const k = String(ev.type || "").startsWith("clarify") ? "clarify" : "approval";
+  const sid = ev.session_id || p.session_id || "";
+  if (!p.prompt_id) return;
+  const pev = Object.assign({}, p, { prompt_id: p.prompt_id, session_id: sid, kind: k, _mode: "event",
+    _sig: k + ":" + p.prompt_id });
+  if (k === "clarify"){
+    pev.question = p.question || "";
+    pev.choices = Array.isArray(p.choices) ? p.choices : [];
+    pev.multi_select = !!p.multi_select;
+  } else {
+    pev.command = p.command || p.description || "";
+    pev.choices = Array.isArray(p.choices) && p.choices.length ? p.choices : ["once", "deny"];
+  }
+  approvalCard(null, null, pev, k);
+}
+function wsOnPromptSettled(ev){
+  const p = ev.payload || {};
+  if (p.prompt_id != null) hidePromptById(String(p.prompt_id));
+  if (p.request_id != null) hidePromptById(String(p.request_id));
+}
+function wsOnRequestCancel(p){
+  if (p.id != null){
+    WST.sreq.delete(String(p.id));
+    hidePromptById(String(p.id));
+  }
+}
+function hidePromptById(id){
+  if (!id) return;
+  for (const [sid, q] of [...S.cards]){
+    const left = q.filter(it => !(it.ev && String(it.ev.prompt_id) === id));
+    if (left.length) S.cards.set(sid, left); else S.cards.delete(sid);
+  }
+  try {
+    for (const el of [...log.querySelectorAll(".card")]){
+      if (el.dataset && String(el.dataset.prompt || "") === id) el.remove();
+    }
+  } catch {}
+}
+function wsApplyResumePayload(sid, r){
+  if (!r || !sid) return;
+  if (Array.isArray(r.prompts)){
+    for (const pr of r.prompts) if (pr && pr.prompt_id){
+      wsOnPromptEvent({ session_id: sid,
+        type: pr.kind === "approval" ? "approval.request" : "clarify.request", payload: pr });
+    }
+  }
+  if (Array.isArray(r.open_requests)){
+    for (const req of r.open_requests) if (req && req.method && req.id != null) wsOnServerRequest(req);
+  }
 }
 
 /* ---- SSE-подделка: клиент читает поток как раньше, но кадры берутся из WS ---- */
@@ -2795,17 +2872,18 @@ async function send(){
 
 function approvalCard(ctx, runId, ev, kind){
   const k = kind || ev.kind || "approval";
-  const sig = k + ":" + (ev.prompt_id || ev.timestamp);
+  const sig = ev._sig || (k + ":" + (ev.prompt_id || ev.timestamp));
   if (S.approvals.has(sig)) return;
   S.approvals.add(sig);
-  /* Прогон идёт в другом чате (или мы из него ушли): карточку в открытую ленту не суём —
-     иначе вопрос висит поверх чужого контекста, а ответ уходит в другой прогон. */
-  const sid = ctx && ctx.sid;
+  /* Карточка принадлежит сессии: прогон в другом чате (или мы из него ушли) — в очередь,
+     покажем при открытии; событийные local/gui карточки (ctx=null) тоже сюда. */
+  const sid = (ctx && ctx.sid) || ev.session_id || S.sessionId || "";
   if (!ctx || ctx.detached || sid !== S.sessionId){
     if (sid){
       const q = S.cards.get(sid) || [];
       q.push({ ctx, runId, ev, sig, k });
       S.cards.set(sid, q);
+      if (!ctx && sid === S.sessionId && logOwner === sid) flushCards();
     }
     return;
   }
@@ -2826,7 +2904,7 @@ function flushCards(){
   if (!q || !q.length) return;
   S.cards.delete(S.sessionId);
   for (const it of q){
-    if (!it.ctx || it.ctx.done) continue;
+    if (it.ctx && it.ctx.done) continue;
     if (document.querySelector('[data-card="' + it.sig + '"]')) continue;
     drawCard(it.ctx, it.runId, it.ev, it.k || it.ev.kind || "approval", it.sig);
   }
@@ -2836,11 +2914,27 @@ function drawCard(ctx, runId, ev, k, sig){
   const card = document.createElement("div");
   card.className = "card";
   card.dataset.card = sig;
+  if (ev.prompt_id != null) card.dataset.prompt = String(ev.prompt_id);
   const gen = ev.execution_generation !== undefined ? ev.execution_generation : (ctx && ctx.gen);
+  const sid = ev.session_id || (ctx && ctx.sid) || S.sessionId || "";
+  const eventMode = ev._mode === "event";
 
   const post = async (path, payload, done) => {
     try {
-      const r = await api(`/v1/runs/${runId}/${path}`, {
+      if (eventMode){
+        /* local/gui событийная карточка: RPC-ответ по prompt_id (без runId) */
+        const method = k === "clarify" ? "clarify.respond" : "approval.respond";
+        const params = { session_id: sid, execution_generation: Number(gen),
+          prompt_id: String(ev.prompt_id) };
+        if (k === "clarify") params.answer = String(payload.answer != null ? payload.answer : "");
+        else params.choice = String(payload.choice != null ? payload.choice : "");
+        const res = await rpc(method, params, 20000);
+        if (!res || res.error){ toast("Ответ не принят"); return false; }
+        if (done) done();
+        return true;
+      }
+      const rid = runId != null ? runId : "srv";
+      const r = await api(`/v1/runs/${encodeURIComponent(String(rid))}/${path}`, {
         method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(Object.assign({ request_id: ev.prompt_id, execution_generation: gen }, payload))
       });
@@ -3702,7 +3796,7 @@ async function loadSessionNow(id, opts){
   if (draftFrom !== id) restoreDraft(id);
   /* поток сессии — и для «чужого» хода: подписываемся на открытый чат (идемпотентно;
      старые api_* гейтвей не резюмит — тихо игнорируем, у них остаётся список/откат) */
-  let resumeP = null;
+  let resumeP = null, resumePayload = null;
   if (WS_API && !WST.off && (!silent || WST.up || forceResume)){
     /* не ждём бесконечно: сокет/ответ завис — через 5 с рисуем историю без resume */
     resumeP = Promise.race([
@@ -3796,6 +3890,7 @@ async function loadSessionNow(id, opts){
       api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${pageSize}&order=latest&include_compacted=1`, { headers: authHeaders() }).catch(() => null),
       resumeP || Promise.resolve(null)
     ]);
+    resumePayload = resumeR || null;
     if (!r){
       finished = true; clearTimeout(spinT); dropBar();
       toast("История не загрузилась: нет связи");
@@ -3954,6 +4049,14 @@ async function loadSessionNow(id, opts){
     }
   }
   updateSendButton();
+  /* ответы/вопросы, ждущие ответа: resume отдаёт prompts (событийные local/gui) и
+     open_requests (JSON-RPC server requests) — восстанавливаем карточки после reattach. */
+  try {
+    if (S.sessionId === id){
+      const rp = resumePayload || (WST.resumeInfo && WST.resumeInfo.get(id)) || null;
+      if (rp) wsApplyResumePayload(id, rp);
+    }
+  } catch {}
   flushCards();
   /* ВАЖНО: раньше здесь был безусловный pinBottom() — каждая тихая перечитка
      (возврат из фона, реконнект сокета, обновление после прогона) швыряла
@@ -4783,7 +4886,11 @@ $("h-rename").addEventListener("blur", () => { if (renaming && !renameSaving) co
 /* «＋» под списком создаёт чат открытого проекта (вне проекта — обычный чат без проекта) */
 $("btn-new2").addEventListener("click", async () => {
   const pid = (listView === "project" && viewPid) ? viewPid : "";
-  closeDrawer(); await newSession(pid);
+  closeDrawer();
+  /* новый чат: поле ввода готово сразу, курсор уже в нём (newSession очищает его синхронно) */
+  const made = newSession(pid);
+  try { input.focus({ preventScroll: true }); } catch { input.focus(); }
+  await made;
 });
 $("btn-projects").addEventListener("click", openProjectsView);
 $("btn-back").addEventListener("click", async () => {

@@ -977,3 +977,34 @@ WS-события + jsdom-страницу, пока агент работал):
   `.chip.fresh` → `chipIn .38s`, `animateBubbleGrowth` → `LIVE_GROW_MS=380` (height transition .38s,
   сброс inline-стилей через 460 мс, follow низа 400 мс). Сдвиг чипа чуть больше (5px).
   Тест 56 проверяет .38s у transition и у CSS чипа. 339 ok / 0 fail.
+
+
+## v: 127: карточки clarify/approval в web-клиенте — событийные local/gui и восстановление из resume
+
+- Симптом: агент прислал clarify-карточку и ждёт, в web-клиенте карточки нет; ход висел до
+  таймаута (10 мин). В сессии source=gui (local-слой) clarify/approval публикуются как
+  СОБЫТИЯ сессии `clarify.request` / `approval.request` (gateway/session_pending_controls.py),
+  а не как JSON-RPC server request. `wsOnEvent` искал живой run и молча терял событие.
+- Плюс: server request мог прийти, когда в клиенте нет живого run (после reattach / resume), а
+  `open_requests` / `prompts` из `session.resume`/`session.events.since` не обрабатывались.
+- Фикс:
+  - `wsOnEvent` до поиска run ловит `clarify.request`/`approval.request`, `*.settled`,
+    `request.cancel`; `wsOnPromptEvent` -> `approvalCard(null, null, _mode:"event")`.
+  - Ответ событийной карточки: `rpc("clarify.respond"|"approval.respond",
+    {session_id, execution_generation, prompt_id, answer|choice})` (канонические методы
+    session_controls; не зависят от runId).
+  - `wsOnServerRequest` теперь сам сразу рисует карточку (ctx=null допустим), не только через
+    frame живого run; ответ server request по-прежнему response-кадром через REST-перехват
+    (`WST.sreq`, `clarify` → `{answers:{qid}, outcome:"submitted"}`, `approval` → `{choice}`).
+  - `loadSessionNow` сохраняет `resumeR` и после reattach применяет `wsApplyResumePayload`:
+    `r.prompts` (ждущие local/gui карточки) и `r.open_requests` (srq); `wsCatchUpRun` также
+    обрабатывает `since.open_requests`.
+  - `S.cards`-очередь умеет хранить карточки без ctx (событийные); `flushCards` рисует их при
+    открытии чата; `S.approvals`-дедуп по `_sig` (`clarify:<prompt_id>` / `clarify:<srq>`).
+  - `clarify.settled`/`approval.settled`/`request.cancel` удаляют карточку по data-prompt/id
+    и из очередей.
+- Тесты 59 (событийный clarify local/gui → карточка → clarify.respond → settled убирает),
+  60 (resume.prompts восстанавливает карточку), 61 (srq clarify без живого run рисуется и
+  отвечает response-кадром). 350 ok / 0 fail. Живой livecheck на local-сессии — OK.
+- В рабочем дереве также сохранён незакоммиченный фикс параллельного агента (v126: фокус в поле
+  ввода при «Новый чат», тест 30) — вошёл в этот коммит вместе с нашим v127.

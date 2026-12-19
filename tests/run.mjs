@@ -2341,6 +2341,96 @@ async function s58_hidden_final_live_ctx_reveals_on_return() {
   dom.window.close();
 }
 
+async function s59_event_clarify_card_from_local_session() {
+  console.log("\n59. local/gui ход: clarify.request приходит событием сессии — карточка рисуется, ответ уходит clarify.respond");
+  const srv = makeServer();
+  srv.addSession("ev1", "Событийный clarify", { source: "gui" });
+  const gw = makeGateway(srv);
+  gw.afterPrompt = (sub) => {
+    const emit = (ev) => gw.emit(Object.assign({ session_id: sub.sid }, ev));
+    emit({ type: "session.info", seq: 1, payload: { stored_session_id: sub.sid, pending: [{ admission_id: sub.aid }] } });
+    emit({ type: "message.start", seq: 2, payload: { turn_id: "t2" } });
+    setTimeout(() => emit({ type: "clarify.request", seq: 3, payload: {
+      kind: "clarify", prompt_id: "clr1", execution_generation: 7,
+      question: "Как делаем?", choices: ["Переписать", "Оставить"], multi_select: false } }), 50);
+  };
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_sess: "ev1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(300);
+  await ev(dom, "loadSession('ev1')");
+  await sleep(300);
+  doc.getElementById("input").textContent = "погнали";
+  doc.getElementById("input").dispatchEvent(new win.Event("input", { bubbles: true }));
+  ev(dom, "send()");
+  await sleep(450);
+  const card = doc.querySelector("#log .card");
+  check(!!card && card.textContent.includes("Как делаем?"), "карточка clarify.request (событие) нарисована", card && card.textContent.slice(0, 60));
+  const opt = card && card.querySelector(".opts button");
+  if (opt) opt.click();
+  await sleep(300);
+  const resp = gw.sent.find(m => m.method === "clarify.respond");
+  check(!!resp && resp.params && resp.params.prompt_id === "clr1"
+      && resp.params.execution_generation === 7 && String(resp.params.session_id) === "ev1"
+      && resp.params.answer === "Переписать", "ответ ушёл как RPC clarify.respond {prompt_id, execution_generation, answer}", resp && resp.params);
+  check(!!card && card.classList.contains("done"), "карточка отметила ответ");
+  gw.emit({ session_id: "ev1", type: "clarify.settled", seq: 4,
+    payload: { prompt_id: "clr1", execution_generation: 7 } });
+  await sleep(150);
+  check(!doc.querySelector("#log .card"), "после clarify.settled карточка убрана");
+  gw.emit({ session_id: "ev1", type: "message.complete", seq: 9, payload: { text: "готово", status: "complete" } });
+  await sleep(400);
+  dom.window.close();
+}
+
+async function s60_resume_prompts_restore_clarify_card() {
+  console.log("\n60. resume вернул prompts (ждущий clarify local/gui) — карточка восстанавливается после перезахода");
+  const srv = makeServer();
+  srv.addSession("rs1", "Ждёт в resume", { source: "gui" });
+  srv.resumeFor = (sid) => sid === "rs1" ? { running: false, pending: [], prompts: [
+    { kind: "clarify", prompt_id: "resq", execution_generation: 7,
+      question: "Из резюме?", choices: ["Да", "Нет"], multi_select: false }] } : {};
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "rs1", hl_sess: "rs1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(800);
+  const card = doc.querySelector("#log .card");
+  check(!!card && card.textContent.includes("Из резюме?"), "карточка из resume.prompts нарисована", card && card.textContent.slice(0, 50));
+  const btn = card && [...card.querySelectorAll(".opts button")].find(b => b.textContent === "Да");
+  if (btn) btn.click();
+  await sleep(300);
+  const resp = gw.sent.find(m => m.method === "clarify.respond" && m.params && m.params.prompt_id === "resq");
+  check(!!resp && resp.params.answer === "Да" && resp.params.execution_generation === 7,
+    "ответ на восстановленную карточку ушёл clarify.respond", resp && resp.params);
+  dom.window.close();
+}
+
+async function s61_server_request_clarify_without_live_run() {
+  console.log("\n61. JSON-RPC clarify пришёл, когда живого run в клиенте нет — карточка всё равно рисуется и отвечает");
+  const srv = makeServer();
+  srv.addSession("sr1", "SRQ без run", { source: "api_server" });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "sr1", hl_sess: "sr1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  gw.request("clarify", { session_id: "sr1", questions: [
+    { qid: "q1", question: "Без run?", choices: ["А", "Б"] }] });
+  await sleep(300);
+  const card = doc.querySelector("#log .card");
+  check(!!card && card.textContent.includes("Без run?"), "карточка srq clarify нарисована без run", card && card.textContent.slice(0, 50));
+  const opt = card && card.querySelector(".opts button");
+  if (opt) opt.click();
+  await sleep(300);
+  const resp = gw.resps.find(m => m.result && m.result.answers && m.result.answers.q1 === "А");
+  check(!!resp && resp.result.outcome === "submitted", "ответ ушёл response-кадром {answers.q1, outcome:submitted}", gw.resps);
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -2523,6 +2613,7 @@ async function s30_rename_and_footer_version() {
   doc.getElementById("btn-new2").click();
   await sleep(300);
   check(srv.requests.some(r => r.method === "POST" && r.path === "/api/sessions"), "кнопка под списком создаёт новый чат");
+  check(doc.activeElement === doc.getElementById("input"), "после «Новый чат» курсор сразу в поле ввода", doc.activeElement && doc.activeElement.id);
   /* клик по любой части строки (точка справа), а не только по названию */
   doc.querySelector('#sessions .srow[data-sid="n1"] .dot').click();
   await sleep(300);
@@ -2588,6 +2679,9 @@ async function s30_rename_and_footer_version() {
   await s56_live_bubble_smooth_growth();
   await s57_hidden_final_history_reveals_on_return();
   await s58_hidden_final_live_ctx_reveals_on_return();
+  await s59_event_clarify_card_from_local_session();
+  await s60_resume_prompts_restore_clarify_card();
+  await s61_server_request_clarify_without_live_run();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
