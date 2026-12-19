@@ -50,6 +50,7 @@ function makeServer() {
       return S.json({ object: "list", data: S.sessions.map(s => ({ ...s, message_count: (S.messages[s.id] || []).length })) });
     }
     if (p === "/user-times") return S.json({ times: S.userTimes || {} });
+    if (p === "/read-state") return S.json({ unread: S.readUnread || {}, last_read_at: S.readAt || {} });
     if (p === "/live") return S.json({ runs: S.liveRuns || [], busy: S.liveBusy || [] });
     /* проекты: listView /projects + /projects/sessions (serve.py читает свои sqlite) */
     if (p === "/projects") return S.json({ projects: S.projects || [], membership: S.membership || {} });
@@ -92,6 +93,10 @@ function makeServer() {
           if (S.sessions.some(x => x.id !== sid && x.title === t))
             return S.json({ error: { message: "duplicate title" } }, 400);
           s.title = t;
+        }
+        if (body && "unread" in body) {
+          S.readUnread = S.readUnread || {};
+          if (body.unread) S.readUnread[sid] = true; else delete S.readUnread[sid];
         }
         return S.json({ object: "hermes.session", session: { ...s, message_count: (S.messages[sid] || []).length } });
       }
@@ -2111,6 +2116,49 @@ async function s53_silent_refresh_does_not_jump_to_bottom_while_reading() {
   dom.window.close();
 }
 
+async function s54_unread_shared_between_devices() {
+  console.log("\n54. зелёная точка «ответ готов, не прочитан» общая для устройств: /read-state + PATCH unread, открыл чат — прочитано");
+  const srv = makeServer();
+  srv.addSession("u1", "Чат с ответом", { source: "api_server", last_active: 5000 });
+  srv.addMsg("u1", { id: 1, role: "user", content: "вопрос", timestamp: 4900 });
+  srv.addMsg("u1", { id: 2, role: "assistant", content: "ответ", timestamp: 5000 });
+  srv.addSession("u2", "Другой чат", { source: "api_server", last_active: 4000 });
+  srv.addMsg("u2", { id: 1, role: "user", content: "тут", timestamp: 3900 });
+  srv.readUnread = { u1: true };       /* сервер говорит: u1 не прочитан (как после ответа в фоне) */
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "u2", hl_sess: "u2",
+    hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(800);
+  check(srv.requests.some(r => r.path === "/read-state"), "клиент спросил /read-state");
+  check(win.eval("dotClass('u1')") === "dot done", "u1 не прочитан на сервере → зелёная точка видна (без локальных marks)", win.eval("dotClass('u1')"));
+  const u1row = doc.querySelector('#sessions .srow[data-sid="u1"] .dot');
+  check(!!u1row && u1row.className === "dot done", "в DOM строка u1 зелёная", u1row && u1row.className);
+  /* открываем u1 — уходит unread:false, точка гаснет и на сервере */
+  await win.eval("loadSession('u1')");
+  await sleep(500);
+  const patch = srv.requests.filter(r => r.method === "PATCH" && r.path === "/api/sessions/u1" && r.body && "unread" in r.body).pop();
+  check(!!patch && patch.body.unread === false, "открытие чата → PATCH unread:false", patch && patch.body);
+  check(win.eval("dotClass('u1')") === "dot", "после открытия зелёной точки нет", win.eval("dotClass('u1')"));
+  check(!srv.readUnread.u1, "и на сервере u1 стал прочитанным");
+  /* финал пришёл в фоне (не смотрели) → PATCH unread:true; другое устройство увидит точку */
+  win.eval("finishMark('u1', false); 1");
+  await sleep(350);
+  check(srv.readUnread.u1 === true, "finishMark(false) → на сервере unread:true");
+  check(win.eval("dotClass('u1')") === "dot done", "точка снова зелёная");
+  dom.window.close();
+  /* «другое устройство»: чистое localStorage, тот же сервер */
+  const dom2 = await boot(srv, { prefillLocalStorage: { hl_session: "u2", hl_sess: "u2",
+    hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win2 = W(dom2);
+  await sleep(800);
+  check(win2.eval("dotClass('u1')") === "dot done", "на другом устройстве u1 тоже зелёный (из /read-state)", win2.eval("dotClass('u1')"));
+  /* а просмотр (watched) финал не оставляет зелёной точки */
+  win2.eval("loadSession('u1')"); await sleep(400);
+  win2.eval("finishMark('u1', true); 1"); await sleep(300);
+  check(win2.eval("dotClass('u1')") === "dot", "watched-финал прочитан сразу — точки нет", win2.eval("dotClass('u1')"));
+  dom2.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -2264,7 +2312,7 @@ async function s30_rename_and_footer_version() {
   inp.value = "Новое имя";
   inp.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
   await sleep(300);
-  const patches = srv.requests.filter(r => r.method === "PATCH" && r.path === "/api/sessions/n1");
+  const patches = srv.requests.filter(r => r.method === "PATCH" && r.path === "/api/sessions/n1" && r.body && "title" in r.body);
   check(patches.length === 1 && patches[0].body && patches[0].body.title === "Новое имя", "PATCH ушёл с новым названием", patches.map(x => x.body));
   check(doc.getElementById("h-title").textContent === "Новое имя" && inp.hidden && !inp.classList.contains("on"), "заголовок обновился, поле закрылось", doc.getElementById("h-title").textContent);
   const row = doc.querySelector('#sessions .srow[data-sid="n1"] .t');
@@ -2275,13 +2323,13 @@ async function s30_rename_and_footer_version() {
   inp.value = "Не сохранять";
   inp.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   await sleep(200);
-  check(srv.requests.filter(r => r.method === "PATCH").length === 1 && doc.getElementById("h-title").textContent === "Новое имя", "Esc отменил правку без запроса");
+  check(srv.requests.filter(r => r.method === "PATCH" && r.body && "title" in r.body).length === 1 && doc.getElementById("h-title").textContent === "Новое имя", "Esc отменил правку без запроса");
   /* потеря фокуса сохраняет */
   rb.click(); await sleep(50);
   inp.value = "Потеря фокуса";
   inp.dispatchEvent(new win.Event("blur"));
   await sleep(300);
-  check(srv.requests.filter(r => r.method === "PATCH").length === 2 && doc.getElementById("h-title").textContent === "Потеря фокуса", "blur сохранил название", doc.getElementById("h-title").textContent);
+  check(srv.requests.filter(r => r.method === "PATCH" && r.body && "title" in r.body).length === 2 && doc.getElementById("h-title").textContent === "Потеря фокуса", "blur сохранил название", doc.getElementById("h-title").textContent);
   /* кнопка под списком по-прежнему создаёт чат */
   doc.getElementById("btn-new2").click();
   await sleep(300);
@@ -2342,6 +2390,7 @@ async function s30_rename_and_footer_version() {
   await s51_same_message_new_id_not_duplicated();
   await s52_answer_persisted_before_stream_end_no_duplicate();
   await s53_silent_refresh_does_not_jump_to_bottom_while_reading();
+  await s54_unread_shared_between_devices();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

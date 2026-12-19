@@ -359,7 +359,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "ver: 118";
+const BUILD = "ver: 119";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -459,6 +459,7 @@ function wsDeltaSoon(){
   wsDeltaT = setTimeout(() => { wsDeltaT = 0; wsApplyDelta(); }, 250);
 }
 function wsOnSessionsChanged(payload){
+  readStateSoon();
   let full = false, n = 0;
   const changes = payload && Array.isArray(payload.changes) ? payload.changes : null;
   if (!changes || payload.full_refresh) full = true;   /* пустой payload = старый гейтвей: полный refresh */
@@ -571,7 +572,8 @@ function applyBusySet(ids){
   for (const id of prev){
     if (busy.has(id) || S.runs.has(id)) continue;
     prefetchHistCache(id);              /* работа в чате закончилась — освежить его кэш в фоне */
-    if (id === cur && chatOnScreen()) markSeen(id); else markDone(id);
+    if (id === cur && chatOnScreen()){ markSeen(id); setSessionUnread(id, false, { force: true }); }
+    else { markDone(id); setSessionUnread(id, true, { force: true }); }
   }
   if (cur && prev.has(cur) && !busy.has(cur)){
     const c = S.runs.get(cur);
@@ -2525,6 +2527,9 @@ async function send(){
   const sid = S.sessionId;
   if (!sid) return;
   const live = S.runs.get(sid);
+  /* watermark "прочитано" на момент отправки: если ответ придёт после закрытия
+     приложения, серверный unread (last_active > last_read_at) сам покажет зелёную точку */
+  if (document.visibilityState === "visible") setSessionUnread(sid, false, { force: true });
   /* Прогон идёт и есть что сказать: это не новый ход, а уточнение на ходу —
      тот же /steer, что и в телеграме. Новый прогон поверх старого не запускаем. */
   if (live && !live.done && (text || img)){ await steer(text, img); return; }
@@ -2801,11 +2806,69 @@ function markSeen(sid){
   const m = loadMarks(); m[sid] = Object.assign({}, m[sid], { seen: Date.now() }); saveMarks(m);
   refreshDots();
 }
+/* ---------- общий (между устройствами) unread-статус через сервер ----------
+   В localStorage зелёная точка жила только на одном устройстве. Теперь источник правды —
+   last_read_at/unread в state.db (как в официальном десктопе): serve.py отдаёт
+   GET /read-state (unread=true для активных после last_read_at), а клиент пишет
+   PATCH /api/sessions/{id} {unread:false|true} (через serve.py-прокси). */
+const UNREAD_SET = new Set();
+const UNREAD_DIRTY = new Map();
+let UNREAD_LOADED = false;
+function serverUnread(sid){
+  const d = UNREAD_DIRTY.get(sid);
+  if (d && Date.now() - d.at < 5000) return !!d.v;
+  return UNREAD_SET.has(sid);
+}
+async function patchSessionJson(sid, body){
+  let sameOriginProxy = false;
+  try { sameOriginProxy = /^https?:$/.test(location.protocol) && location.origin !== new URL(S.srv).origin; } catch {}
+  const path = `/api/sessions/${encodeURIComponent(sid)}`;
+  const opts = { method: "PATCH", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(body) };
+  return sameOriginProxy ? await fetch(path, opts) : await api(path, opts);
+}
+async function setSessionUnread(sid, unread, opts){
+  if (!sid || !S.key) return;
+  const want = !!unread;
+  const d = UNREAD_DIRTY.get(sid);
+  if (!(opts && opts.force) && d && d.v === want && Date.now() - d.at < 1000) return;
+  if (want) UNREAD_SET.add(sid); else UNREAD_SET.delete(sid);
+  UNREAD_DIRTY.set(sid, { v: want, at: Date.now() });
+  refreshDots();
+  try {
+    const r = await patchSessionJson(sid, { unread: want });
+    if (!r || !r.ok) return;
+  } catch {}
+}
+async function refreshReadState(){
+  try {
+    if (!/^https?:$/.test(location.protocol)) return;
+    const r = await fetch(location.origin + "/read-state", { cache: "no-store" });
+    if (!r.ok) return;
+    const d = await r.json();
+    const now = Date.now();
+    UNREAD_SET.clear();
+    for (const [sid, v] of Object.entries((d && d.unread) || {})) if (v) UNREAD_SET.add(sid);
+    for (const [sid, dv] of [...UNREAD_DIRTY]){
+      if (now - dv.at > 5000) { UNREAD_DIRTY.delete(sid); continue; }
+      if (dv.v) UNREAD_SET.add(sid); else UNREAD_SET.delete(sid);
+    }
+    UNREAD_LOADED = true;
+    refreshDots();
+  } catch {}
+}
+let readStateSoonT = 0;
+function readStateSoon(){
+  if (readStateSoonT) return;
+  readStateSoonT = setTimeout(() => { readStateSoonT = 0; refreshReadState(); }, 250);
+}
 /* финал прогона (свой/подхваченный): метка + сразу снять busy, иначе точка осталась бы
    жёлтой «в работе», пока session.active_list не догонит (официальный делает так же) */
 function finishMark(sid, watched){
   if (S.busy.has(sid)){ S.busy.delete(sid); if (S.busyPrev) S.busyPrev.delete(sid); }
   if (watched) markSeen(sid); else markDone(sid);
+  /* Общий для всех устройств unread: если ход смотрели на экране — ставим last_read_at
+     на now (ответ прочитан), если нет — unread=true (last_read_at=0). */
+  setSessionUnread(sid, !watched, { force: true });
   refreshDots();
 }
 async function runStatus(runId){
@@ -3108,6 +3171,7 @@ function refreshListIfOpen(){
 }
 function dotClass(sid, marks){
   if (S.runs.has(sid) || S.busy.has(sid)) return "dot run";
+  if (UNREAD_LOADED || UNREAD_DIRTY.has(sid)) return serverUnread(sid) ? "dot done" : "dot";
   const m = (marks || loadMarks())[sid];
   if (m && m.done && (!m.seen || m.seen < m.done)) return "dot done";
   return "dot";
@@ -3508,6 +3572,7 @@ async function loadSessionNow(id, opts){
   if (hardOpen) clearAttach();
   markCurrent();
   clearBusyMark();
+  if (hardOpen && document.visibilityState === "visible") setSessionUnread(id, false, { force: true });
   /* Осознанное переключение: старый чат убираем сразу, чтобы он не висел, пока грузится новый.
      Фоновые обновления (silent) ленту не трогают вообще. */
   if (hardOpen){
@@ -4277,6 +4342,7 @@ async function drawListView(rows){
   }
 }
 async function loadSessionList(){
+  readStateSoon();
   /* запрос уже в работе — второй не нужен: два ответа подряд дают мигание списка */
   if (listBusy) return;
   if (!S.listAt && !lastRows && listView === "all"){
@@ -4744,6 +4810,8 @@ async function boot(){
   if (WS_API) setInterval(() => {
     if (document.visibilityState === "visible" && WST.up && !WST.off) wsActiveSync();
   }, 30000);
+  refreshReadState();
+  setInterval(() => { if (document.visibilityState === "visible") refreshReadState(); }, 6000);
   loadSessionList();
 
   /* вернулись из фона (блокировка экрана) — подхватываем прогоны, которых уже нет в памяти */
@@ -4764,7 +4832,11 @@ async function boot(){
          (напр. из Telegram), старый экран так и висел без нового сообщения, без пузыря и без
          «печатает» до полной перезагрузки. forceResume — resume тоже перечитываем (кэш мог
          говорить running:false, пока мы спали). */
-      if (S.sessionId) loadSession(S.sessionId, { silent: true, forceResume: !!WS_API });
+      if (S.sessionId){
+        loadSession(S.sessionId, { silent: true, forceResume: !!WS_API });
+        setSessionUnread(S.sessionId, false, { force: true });
+      }
+      readStateSoon();
     } else {
       /* уходя в фон, отпускаем SSE: iOS всё равно его усыпит, а так цикл сразу начнёт переподключение */
       for (const ctx of S.runs.values()){ if (ctx.abort){ try { ctx.abort.abort(); } catch {} } }

@@ -255,6 +255,52 @@ def _user_times(ids) -> dict:
     return out
 
 
+_read_cache = {"at": 0.0, "body": None}
+_read_lock = threading.Lock()
+READ_CACHE_S = 0.6
+
+
+def read_state_payload():
+    """Unread по last_read_at (та же логика, что session_unread в ядре):
+    unread = last_read_at не NULL и (last_read_at == 0 или последняя активность > last_read_at).
+    last_active берём как MAX(timestamp) сообщений, иначе last_activity_at/started_at."""
+    now = time.time()
+    with _read_lock:
+        if _read_cache["body"] is not None and now - _read_cache["at"] < READ_CACHE_S:
+            return _read_cache["body"]
+    body = {"unread": {}, "last_read_at": {}}
+    try:
+        conn = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True, timeout=1.5)
+    except sqlite3.Error:
+        return body
+    try:
+        rows = conn.execute(
+            "SELECT s.id, s.last_read_at, "
+            "COALESCE((SELECT MAX(timestamp) FROM messages WHERE session_id=s.id), "
+            "         s.last_activity_at, s.started_at, 0) AS la "
+            "FROM sessions s WHERE s.last_read_at IS NOT NULL").fetchall()
+        for sid, lr, la in rows:
+            sid = str(sid)
+            if lr is None:
+                continue
+            try:
+                lrf = float(lr)
+                laf = float(la or 0)
+            except (TypeError, ValueError):
+                continue
+            body["last_read_at"][sid] = lrf
+            if lrf == 0.0 or laf > lrf:
+                body["unread"][sid] = True
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+    with _read_lock:
+        _read_cache["at"] = time.time()
+        _read_cache["body"] = body
+    return body
+
+
 def _sessions_refresh_async() -> None:
     """Один фоновый запрос за раз: клиент не должен ждать медленную ручку."""
     if not read_key():
@@ -909,6 +955,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if path == "/read-state":
+            if not self._local_only():
+                return
+            self._json(read_state_payload())
+            return
         if path == "/projects":
             if not self._local_only():
                 return
@@ -1065,6 +1116,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             data = json.loads(raw or b"{}")
         except ValueError:
             data = {"error": {"message": "bad api response"}}
+        try:
+            if status < 400 and re.search(rb'"unread"', raw_body or b""):
+                with _read_lock:
+                    _read_cache["at"] = 0.0
+                    _read_cache["body"] = None
+        except Exception:
+            pass
         self._json(data, status)
 
     def end_headers(self):

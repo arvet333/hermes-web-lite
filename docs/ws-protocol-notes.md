@@ -876,3 +876,31 @@ WS-события + jsdom-страницу, пока агент работал):
   или тихая перечитка, и из какого места.
 - Тест 53: тихая перечитка при S.stick=false — pinBottom не вызван, S.stick остался false,
   те же DOM-узлы, нет full/changed рендера и прыжков скролла. 313 ok / 0 fail.
+
+
+## ver 119: зелёная точка «ответ готов, не прочитан» — общая между устройствами (как в официальном десктопе)
+
+- Как у официального (apps/desktop session-unread.ts, session-unread-remote.ts): зелёная точка =
+  «finished — unread». Два слоя: локальные persisted-маркеры/seen-counts (переживают рестарт
+  одного устройства) и backend-derived `unread` (`last_read_at` watermark vs активность;
+  `session_unread` в persistence). Открытие чата → PATCH unread:false (watermark=now);
+  ручной toggle/mark-unread → PATCH unread:true (last_read_at=0). В официальном браузерном
+  webui (web/src) такого индикатора нет — он есть в desktop; у нас раньше был только
+  localStorage `hl_marks` на одном устройстве, поэтому на другом устройстве точки не было.
+- Реализовано для нашего веб-клиента через уже существующий backend-механизм:
+  - serve.py: GET `/read-state` → `{unread:{sid:true}, last_read_at:{sid:ts}}` из state.db:
+    `unread = last_read_at не NULL и (last_read_at == 0 или MAX(message.timestamp)/last_activity_at > last_read_at)`
+    (та же формула, что `session_unread` ядра). Кеш 0.6 с, сбрасывается после успешного PATCH unread.
+  - клиент: `UNREAD_SET`/`UNREAD_DIRTY` + `serverUnread(sid)`; `dotClass` использует серверный
+    unread (локальные marks — только fallback пока `/read-state` ни разу не ответил).
+  - запись read-состояния через `PATCH /api/sessions/{id} {unread:false|true}` (same-origin
+    прокси serve.py, как rename): открытие чата/возврат из фона/отправка сообщения ставят
+    watermark прочитанным (`unread:false`), watched-финиш ставит read (watermark=now),
+    не-watched финиш (фон/другое устройство/закрытое приложение через watermark) → unread.
+  - `refreshReadState()` вызывается на boot, при `sessions.changed`, в `loadSessionList` и раз в
+    6 с, пока страница видима; `setSessionUnread` оптимистично красит точку и шлёт PATCH с
+    защитой от перетирания свежей записью старым GET (5 с).
+- Тест 54: сервер unread u1=true → на чистом localStorage (другое устройство) точка зелёная;
+  открытие u1 → PATCH unread:false, точка гаснет и на сервере; finishMark(false) → PATCH
+  unread:true, точка снова зелёная и видна на втором «устройстве»; watched-финиш — точки нет.
+  323 ok / 0 fail.
