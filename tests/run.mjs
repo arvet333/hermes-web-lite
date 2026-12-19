@@ -2830,6 +2830,51 @@ async function s71_read_dot_self_heals_on_open_chat() {
   dom.window.close();
 }
 
+async function s72_wake_without_new_messages_is_quiet() {
+  console.log("\n72. возврат из фона без новых сообщений: старая догрузка истории не анимируется и не двигает скролл; новое сообщение — с анимацией");
+  const srv = makeServer();
+  srv.addSession("w72", "Фон без нового", { source: "local" });
+  srv.addMsg("w72", { id: 1, role: "user", content: "старый вопрос", timestamp: 1000 });
+  srv.addMsg("w72", { id: 2, role: "assistant", content: "старый ответ", timestamp: 1001 });
+  srv.resumeFor = () => ({ running: false, pending: [] });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "w72", hl_sess: "w72", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(800);
+  win.eval(`window.__anims72 = 0; if (window.Element && Element.prototype) Element.prototype.animate = function(){ window.__anims72++; return { finished: Promise.resolve(), cancel(){} }; };
+    window.__scrollSets72 = 0; window.__st72 = 100;
+    const lg = document.getElementById('log');
+    try { Object.defineProperty(lg, 'scrollTop', { get(){ return window.__st72; }, set(v){ window.__st72 = v; window.__scrollSets72++; }, configurable: true }); } catch {}`);
+  let hidden = false;
+  Object.defineProperty(doc, "visibilityState", { get: () => hidden ? "hidden" : "visible", configurable: true });
+  hidden = true;
+  doc.dispatchEvent(new win.Event("visibilitychange"));
+  await sleep(120);
+  /* пока приложение скрыто, «догрузились» две старые строки истории (timestamp задолго до ухода) */
+  srv.addMsg("w72", { id: 3, role: "user", content: "старое догруженное сообщение", timestamp: 1002 });
+  srv.addMsg("w72", { id: 4, role: "assistant", content: "старой догруженный ответ", timestamp: 1003 });
+  hidden = false;
+  doc.dispatchEvent(new win.Event("visibilitychange"));
+  await sleep(900);
+  check(doc.getElementById("log").textContent.includes("старой догруженный ответ"), "старая история догрузилась в DOM");
+  check(win.eval("window.__anims72") === 0, "без новых сообщений после ухода в фон: ни одной анимации на возврате", win.eval("window.__anims72"));
+  check(win.eval("window.__scrollSets72") === 0, "и скролл не дёргали (лента осталась на месте)", win.eval("window.__scrollSets72"));
+
+  /* а настоящее новое сообщение, пришедшее пока скрыто, показывается с анимацией */
+  hidden = true;
+  doc.dispatchEvent(new win.Event("visibilitychange"));
+  await sleep(120);
+  srv.addMsg("w72", { id: 5, role: "user", content: "новое сообщение пока скрыто", timestamp: Math.floor(Date.now() / 1000) + 3 });
+  hidden = false;
+  doc.dispatchEvent(new win.Event("visibilitychange"));
+  await sleep(900);
+  check(doc.getElementById("log").textContent.includes("новое сообщение пока скрыто"), "новое сообщение после фона появилось");
+  check(win.eval("window.__anims72") >= 1, "новое сообщение появляется плавно (анимация), а не мгновенно", win.eval("window.__anims72"));
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -3188,6 +3233,7 @@ async function s66_search_spotlight() {
   await s69_silent_history_update_while_typing_is_smooth();
   await s70_history_update_reuses_live_bubble_and_animates_new();
   await s71_read_dot_self_heals_on_open_chat();
+  await s72_wake_without_new_messages_is_quiet();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
