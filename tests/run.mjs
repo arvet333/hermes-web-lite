@@ -2876,6 +2876,61 @@ async function s72_old_history_insert_is_silent_and_window_fixed() {
   dom.window.close();
 }
 
+async function s73_hidden_answer_arrived_after_wake_reveals_live() {
+  console.log("\n73. ответ сгенерирован пока приложение скрыто: при возврате текст раскрыт кусками .rw, а поздний поток/повторный paint не затирает анимацию");
+  const srv = makeServer();
+  srv.addSession("r73", "Фон-ответ", { source: "api_server" });
+  srv.addMsg("r73", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
+  srv.resumeFor = (sid) => sid === "r73" ? { running: true,
+    pending: [{ admission_id: "admR73", status: "started", text: "вопрос", display_kind: null }],
+    execution_generation: 6 } : {};
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "r73", hl_sess: "r73", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(750);
+  check(win.eval("S.runs.has('r73')") === true, "ход в работе, живой пузырь есть");
+  const finalText = "Готовый финальный ответ, который модель сгенерировала пока приложение было скрыто: проверил все шаги, сверил результат и собрал всё целиком без пропусков.";
+  let hidden = false;
+  Object.defineProperty(doc, "visibilityState", { get: () => hidden ? "hidden" : "visible", configurable: true });
+  hidden = true;
+  doc.dispatchEvent(new win.Event("visibilitychange"));
+  await sleep(120);
+  /* пока скрыто: ответ дописался в базу; события потока до приложения не дошли */
+  srv.addMsg("r73", { id: 20, role: "assistant", content: finalText, timestamp: Math.floor(Date.now() / 1000) + 4 });
+  hidden = false;
+  doc.dispatchEvent(new win.Event("visibilitychange"));
+  await sleep(420);
+  const first = JSON.parse(win.eval(`(() => {
+    const logEl = document.getElementById('log');
+    const bubble = [...logEl.querySelectorAll('.msg.agent')].pop();
+    return JSON.stringify({ text: logEl.textContent,
+      count: (logEl.textContent.match(/Готовый финальный ответ/g) || []).length,
+      rw: bubble ? bubble.querySelectorAll('.rw').length : 0,
+      host: !!(bubble && bubble.querySelector('.revealHost')) });
+  })()`));
+  check(first.count === 1 && first.text.includes("Готовый финальный ответ"), "финальный ответ виден один раз", first.count);
+  check(first.rw >= 2 && first.host, "при возврате из фона текст раскрыт кусками .rw (плавное построчное появление)", { rw: first.rw, host: first.host });
+  /* теперь приходят запоздалые события потока (replay дельт/финиш) и перечитка */
+  gw.emit({ session_id: "r73", admission_id: "admR73", execution_generation: 6, seq: 1,
+    type: "message.delta", payload: { text: finalText } });
+  await sleep(80);
+  gw.emit({ session_id: "r73", admission_id: "admR73", execution_generation: 6, seq: 2,
+    type: "message.complete", payload: { text: finalText, status: "complete" } });
+  await sleep(1500);
+  const after = JSON.parse(win.eval(`(() => {
+    const logEl = document.getElementById('log');
+    const bubble = [...logEl.querySelectorAll('.msg.agent')].pop();
+    return JSON.stringify({ rw: bubble ? bubble.querySelectorAll('.rw').length : 0,
+      host: !!(bubble && bubble.querySelector('.revealHost')),
+      count: (logEl.textContent.match(/Готовый финальный ответ/g) || []).length });
+  })()`));
+  check(after.count === 1, "текст не задвоился после replay-событий", after.count);
+  check(after.rw >= 2 && after.host, "поздний поток/finish и фоновая перечитка не затёрли .rw-раскрытие", after);
+  dom.window.close();
+}
+
 async function s18_projects_view_and_tags() {
   console.log("\n18. проекты: метка в общем списке, экран проектов, сессии проекта, чат в проекте");
   const srv = makeServer();
@@ -3235,6 +3290,7 @@ async function s66_search_spotlight() {
   await s70_history_update_reuses_live_bubble_and_animates_new();
   await s71_read_dot_self_heals_on_open_chat();
   await s72_old_history_insert_is_silent_and_window_fixed();
+  await s73_hidden_answer_arrived_after_wake_reveals_live();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

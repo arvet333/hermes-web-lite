@@ -1326,3 +1326,35 @@ WS-события + jsdom-страницу, пока агент работал):
 - Тест 72 переписан под корень: старое сообщение с меньшим id/timestamp подгружается выше —
   старые узлы те же, анимаций 0, scrollTop не меняется, повторные silent-перечитки шлют
   только limit=100 и не плодят пузыри; новое сообщение в хвост — с анимацией. 440 ok / 0 fail.
+
+
+## v: 142–143: ответ, сгенерированный пока приложение скрыто, снова раскрывается кусками (и анимация не затирается)
+
+- Лог 22:51:31 hidden → ответ 104402 записан 22:54:48 → 22:55:17 visible (iPhone, v141):
+  loadSession silent forceResume, wsReady; 22:55:18 soft render почему-то `old 4 → newer 4,
+  plus 0 minus 0, changed:true` (это sync/морф живого пузыря, не история), затем ещё
+  loadSession. Диагностики reveal тогда не было.
+- Причина (воспроизведена тестом 73 на точной последовательности): финальный текст
+  подтягивается в живой пузырь из истории/wsSync, `revealFinal`/`revealLivePart` успевает
+  разбить его на `.rw`; но затем приходят запоздалые replay-события потока
+  (`message.delta`/`message.complete`) и/или `liveFinalPaint` — `paintText(..., final)`
+  безусловно делает `el.innerHTML = md(text)` и **затирает .rw/revealHost**. Пользователь
+  видит обычную анимацию пузыря/текста, а не построчное раскрытие. Плюс при активном ctx
+  (без liveDonePart) старый `revealLastHistoryFinal` мог раскрывать предыдущий пузырь истории,
+  пока финальный ещё спрятан в живом.
+- Фикс:
+  1) `revealFinal`: если live ctx активен, а liveDonePart ещё нет — не трогаем старую
+     историю, вооружаем `lc._revealFinalOnDone=true` (+diag reveal armed); когда финал
+     приходит, `maybeRevealFinalOnFinish(ctx)` (в wsForeignFinish и send finally) раскрывает
+     последнюю done-текстовую часть живого пузыря.
+  2) `noteTextDone`: при `ctx._revealFinalOnDone` помечает `_pendingReveal` даже если видно.
+  3) `revealLivePart`: если `_revealed`, но `.rw` реально нет (затёрли) — раскрывает заново;
+     diag `reveal` part/live/history (chars, rw).
+  4) `paintText(final)`: если тот же финальный текст (`el._finalKey`, trim) уже в
+     `.revealHost` с `.rw` — повторный paint (replay/complete/liveFinalPaint) НЕ перезаписывает
+     innerHTML, анимация сохраняется.
+  5) В wsForeignFinish после показанного `.rw` отложенная (1.2с) перечитка истории не
+     запускается (`ctx._revealFinalShown`), чтобы adoption/sync не снёс spans.
+- Тест 73: активный ход на момент ухода в фон; финал записан в БД пока скрыто; на возврате
+  .rw>=2 и revealHost; затем приходят replay delta/complete + фоновая перечитка — .rw и
+  revealHost сохраняются, текст один раз. 445 ok / 0 fail.

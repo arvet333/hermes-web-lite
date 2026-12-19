@@ -434,7 +434,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 141";
+const BUILD = "v: 143";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -924,6 +924,7 @@ async function wsForeignFinish(ctx, runId, textEl, toolsEl, typingEl){
   if (S.runs.get(sid) === ctx) S.runs.delete(sid);
   const tr = WST.runs.get(runId);
   if (tr && tr.done){ if (WST.bySid.get(sid) === runId) WST.bySid.delete(sid); WST.runs.delete(runId); }
+  maybeRevealFinalOnFinish(ctx);
   const watching = sid === S.sessionId && !$("drawer").classList.contains("open")
     && document.visibilityState === "visible" && !ctx.detached;
   S.finishedAt.set(sid, Date.now());
@@ -937,6 +938,9 @@ async function wsForeignFinish(ctx, runId, textEl, toolsEl, typingEl){
        ход подтянем из истории чуть позже (база пишется в том же шаге, что и событие) */
     setTimeout(() => {
       if (S.sessionId !== sid || S.runs.has(sid) || pending || getText()) return;
+      /* только что раскрыли финал кусками .rw в живом пузыре — не перечитываем сейчас
+         историю, иначе sync/adoption затрёт .rw и анимация сорвётся */
+      if (ctx._revealFinalShown) return;
       /* без принудительного histSig=null: если в истории реально добавился финальный
          ответ — подпись изменится и лента перечитается; если то же самое — не мигаем
          (раньше здесь гарантированный рендер через 1.2 с после конца хода) */
@@ -1554,14 +1558,35 @@ function textPartInView(ctx){
 }
 function noteTextDone(ctx, part){
   if (!part || part.t !== "text" || !part.done || !part.text) return;
-  if (!textPartInView(ctx)) part._pendingReveal = true;
+  if (!textPartInView(ctx) || (ctx && ctx._revealFinalOnDone)) part._pendingReveal = true;
+}
+/* Вернулись из фона, а ход ещё числился идущим (его финал придёт после возврата):
+   раскрыть последнюю готовую текстовую часть живого пузыря кусками .rw один раз. */
+function maybeRevealFinalOnFinish(ctx){
+  try {
+    if (!ctx || !ctx._revealFinalOnDone) return false;
+    if (ctx.sid !== S.sessionId || document.visibilityState !== "visible"
+        || $("drawer").classList.contains("open")) return false;
+    const part = [...(ctx.parts || [])].reverse()
+      .find(p => p && p.t === "text" && p.done && p.text && p.el && p.el.isConnected);
+    if (!part) return false;
+    revealLivePart(ctx, part, 0);
+    const rw = part.el.querySelectorAll(".rw").length;
+    if (rw){ ctx._revealFinalOnDone = false; ctx._revealFinalShown = true; }
+    return rw > 0;
+  } catch { return false; }
 }
 function revealLivePart(ctx, part, baseMs){
-  if (!part || !part.el || !part.el.isConnected || part._revealed) return;
+  if (!part || !part.el || !part.el.isConnected) return;
+  /* уже раскрыт и .rw на месте — не перезапускаем; если spans затёрли (sync/repaint) — раскрываем заново */
+  if (part._revealed && part.el.querySelectorAll(".rw").length) return;
   part._pendingReveal = false;
   try { part.el.classList.remove("fresh"); part.el.classList.add("revealHost"); } catch {}
   revealDoneText(part.el, baseMs || 0);
-  part._revealed = true;
+  part._revealed = part.el.querySelectorAll(".rw").length > 0;
+  if (!part._revealed) part._pendingReveal = true;
+  diagSend({ kind: "reveal", action: "part", sid: String((ctx && ctx.sid) || "").slice(-8),
+    chars: String(part.text || "").length, rw: part.el.querySelectorAll(".rw").length, force: true });
 }
 function flushPendingReveals(ctx){
   if (!ctx || !ctx.parts || !textPartInView(ctx)) return;
@@ -1582,6 +1607,8 @@ function revealLastHistoryFinal(){
       if (target._revealing) return false;
       target.classList.add("revealHost");
       revealDoneText(target, 0);
+      diagSend({ kind: "reveal", action: "history", chars: String(target.textContent || "").length,
+        rw: target.querySelectorAll(".rw").length, force: true });
       return true;
     }
   } catch {}
@@ -2518,6 +2545,13 @@ function paintText(el, text, final){
     if (el._mdTimer){ clearTimeout(el._mdTimer); el._mdTimer = 0; }
     el._pendingMd = null;
     el.classList.remove("streaming");
+    const fk = String(text || "").replace(/^\s+|\s+$/g, "");
+    /* тот же финальный текст уже раскрыт кусками .rw: повторный paint (replay
+       message.complete/дельт или liveFinalPaint) не должен затирать анимацию */
+    if (el._finalKey === fk && el.classList.contains("revealHost") && el.querySelector(".rw")){
+      return;
+    }
+    el._finalKey = fk;
     el.innerHTML = md(text || "");
     el._mdAt = 0;
     return;
@@ -3089,6 +3123,7 @@ async function launchRun(ctx, sid, text, img){
       }
       /* историю могли перерисовать, пока шёл прогон: пишем в живые узлы */
       liveFinalPaint(ctx);
+      maybeRevealFinalOnFinish(ctx);
       const aEl = ctx.agentEl || agentEl;
       if (aEl && !aEl.textContent.trim() && aEl.parentNode) aEl.remove();
       scrollBottom();
@@ -4511,7 +4546,16 @@ async function loadSessionNow(id, opts){
         ? [...(lc.parts || [])].reverse().find(p => p && p.t === "text" && p.done && p.text && p.el && p.el.isConnected)
         : null;
       if (liveDonePart){
-        if (!liveDonePart.el._revealing) revealLivePart(lc, liveDonePart, 0);
+        lc._revealFinalOnDone = true; lc._revealFinalKey = nk;
+        if (!liveDonePart.el._revealing || !liveDonePart.el.querySelectorAll(".rw").length)
+          revealLivePart(lc, liveDonePart, 0);
+        if (liveDonePart.el.querySelectorAll(".rw").length) lc._revealFinalShown = true;
+      } else if (lc && !lc.done){
+        /* ход ещё числится у нас (события финиша придут после возврата/реконнекта):
+           не раскрываем старую историю — вооружаем финал живого пузыря */
+        lc._revealFinalOnDone = true;
+        diagSend({ kind: "reveal", action: "armed", sid: String(id || "").slice(-8),
+          oldKey: String(revealFinal.key || ""), newKey: String(nk || ""), force: true });
       } else {
         revealLastHistoryFinal();
       }
