@@ -59,6 +59,35 @@ function makeServer() {
       return S.json({ project: (S.projects || []).find(x => x.id === pid) || null,
         sessions: (S.projectSessions && S.projectSessions[pid]) || [] });
     }
+    if (p === "/sessions/search") {
+      /* как serve.py: от 3 символов, FTS/название/id; сниппет с маркерами \x01..\x02 */
+      const q = (u.searchParams.get("q") || "").trim();
+      const limit = Number(u.searchParams.get("limit") || 20);
+      const ql = q.toLowerCase();
+      const results = [];
+      if (ql.length >= 3) {
+        for (const s of S.sessions) {
+          let snippet = null, role = "";
+          if (String(s.title || "").toLowerCase().includes(ql)) {
+            snippet = "";
+          } else {
+            for (const m of (S.messages[s.id] || [])) {
+              const c = String(m.content || "");
+              const i = c.toLowerCase().indexOf(ql);
+              if (i >= 0) {
+                snippet = "…" + c.slice(Math.max(0, i - 16), i) + "\u0001" + c.slice(i, i + ql.length)
+                  + "\u0002" + c.slice(i + ql.length, i + ql.length + 28) + "…";
+                role = m.role || "";
+                break;
+              }
+            }
+          }
+          if (snippet !== null) results.push({ id: s.id, title: s.title || "", snippet, role,
+            started_at: s.started_at || 0, last_active: s.last_active || 0 });
+        }
+      }
+      return S.json({ q, results: results.slice(0, limit) });
+    }
     if (p === "/live/claim") return S.json({ ok: true });
     if (p === "/api/sessions" && method === "POST") {
       const id = "api_test_" + (S.sessions.length + 1);
@@ -2746,6 +2775,94 @@ async function s30_rename_and_footer_version() {
   dom.window.close();
 }
 
+async function s66_search_spotlight() {
+  console.log("\n66. поиск по чатам: иконка в шапке списка, спотлайт, 3+ символа, клик открывает чат");
+  const srv = makeServer();
+  srv.addSession("s1", "Курсы валют", { started_at: 1000, last_active: 2000 });
+  srv.addMsg("s1", { id: 1, role: "user", content: "привет", timestamp: 1000 });
+  srv.addMsg("s1", { id: 2, role: "assistant", content: "Да, моргание клавиатуры лечится отключением лишнего рендера", timestamp: 1100 });
+  srv.addSession("s2", "Погода на неделю", { started_at: 1500, last_active: 1600 });
+  srv.addMsg("s2", { id: 3, role: "user", content: "что там с погодой", timestamp: 1500 });
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "s2", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(500);
+  const btn = doc.getElementById("btn-search");
+  check(!!btn && !!btn.querySelector("svg") && !btn.textContent.trim(), "в шапке списка иконка поиска без текста");
+  check(doc.querySelector("#drawer .dhead #btn-search") && !doc.querySelector(".dfoot #btn-search"),
+    "иконка поиска в .dhead, подвал не тронут");
+  check(doc.getElementById("search").hidden, "спотлайт изначально скрыт");
+  btn.click();
+  await sleep(60);
+  const box = doc.getElementById("search"), inp = doc.getElementById("s-input");
+  check(!box.hidden, "клик по иконке открывает спотлайт");
+  check(doc.activeElement === inp, "курсор сразу в поле поиска", doc.activeElement && doc.activeElement.id);
+  check(doc.querySelector("#s-results .sr-empty").textContent.includes("Начните печатать"), "подсказка на пустом поле");
+  /* меньше 3 символов — запроса нет */
+  inp.value = "мо";
+  inp.dispatchEvent(new win.Event("input", { bubbles: true }));
+  await sleep(400);
+  check(srv.requests.filter(r => r.path === "/sessions/search").length === 0, "от 3 символов: короткий запрос не уходит");
+  check(doc.querySelector("#s-results .sr-empty").textContent.includes("3"), "подсказка «минимум 3 символа»");
+  /* от 3 символов: debounce → запрос → результаты со сниппетом и <mark> */
+  inp.value = "морг";
+  inp.dispatchEvent(new win.Event("input", { bubbles: true }));
+  await sleep(120);
+  check(srv.requests.filter(r => r.path === "/sessions/search").length === 0, "запрос ждёт паузу после ввода (debounce)");
+  check(!doc.getElementById("s-spin").hidden, "пока идёт поиск — спиннер");
+  await sleep(450);
+  const reqs = srv.requests.filter(r => r.path === "/sessions/search");
+  check(reqs.length === 1 && decodeURIComponent(reqs[0].search).includes("q=морг"), "ушёл GET /sessions/search?q=морг", reqs.map(r => r.search));
+  const items = doc.querySelectorAll("#s-results .sr-item");
+  check(items.length === 1 && items[0].dataset.sid === "s1", "найдена одна сессия", items.length);
+  check(items[0].querySelector(".sr-t").textContent === "Курсы валют", "в строке заголовок сессии");
+  const mark = items[0].querySelector(".sr-s mark");
+  check(!!mark && mark.textContent === "морг", "совпадение подсвечено <mark>", items[0].querySelector(".sr-s").innerHTML);
+  check(doc.getElementById("s-spin").hidden, "спиннер скрыт после ответа");
+  /* клик по результату: спотлайт и drawer закрылись, чат открылся */
+  items[0].click();
+  await sleep(400);
+  check(box.hidden, "клик по результату закрывает спотлайт");
+  check(!doc.getElementById("drawer").classList.contains("open"), "drawer закрыт после выбора");
+  check(win.eval("S.sessionId") === "s1", "выбранный чат открылся", win.eval("S.sessionId"));
+  /* Esc закрывает; совпадение по названию без сниппета */
+  btn.click();
+  await sleep(60);
+  check(inp.value === "", "новое открытие — поле снова пустое");
+  inp.value = "Погода";
+  inp.dispatchEvent(new win.Event("input", { bubbles: true }));
+  await sleep(500);
+  const items2 = doc.querySelectorAll("#s-results .sr-item");
+  check(items2.length === 1 && items2[0].querySelector(".sr-t").textContent === "Погода на неделю", "находит по названию");
+  check(items2[0].querySelector(".sr-s").innerHTML === "", "для совпадения в названии сниппет пустой");
+  inp.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await sleep(60);
+  check(box.hidden, "Esc закрывает спотлайт");
+  /* Enter открывает выбранный результат с клавиатуры */
+  btn.click(); await sleep(60);
+  inp.value = "морг";
+  inp.dispatchEvent(new win.Event("input", { bubbles: true }));
+  await sleep(450);
+  inp.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await sleep(300);
+  check(box.hidden && win.eval("S.sessionId") === "s1", "Enter открывает первый результат");
+  /* «ничего не нашлось» и крестик */
+  btn.click(); await sleep(60);
+  inp.value = "абвгд";
+  inp.dispatchEvent(new win.Event("input", { bubbles: true }));
+  await sleep(500);
+  check(doc.querySelector("#s-results .sr-empty").textContent.includes("Ничего не нашлось"), "пустой результат — сообщение");
+  inp.value = "погода";
+  inp.dispatchEvent(new win.Event("input", { bubbles: true }));
+  await sleep(50);
+  doc.getElementById("s-x").click();
+  await sleep(400);
+  check(inp.value === "" && doc.getElementById("s-x").hidden, "крестик очищает поле");
+  check(doc.querySelector("#s-results .sr-empty").textContent.includes("Начните печатать"), "после очистки — снова подсказка");
+  /* подвал: версия на месте, поиск не отгрыз ему место */
+  check(doc.getElementById("dfoot-info").textContent === win.eval("BUILD"), "подвал списка по-прежнему только версия");
+  dom.window.close();
+}
+
 (async () => {
   await s1_boot_and_chips();
   await s2_run_and_steer();
@@ -2811,6 +2928,7 @@ async function s30_rename_and_footer_version() {
   await s63_slow_resume_does_not_hold_blank_history();
   await s64_switch_clears_and_fades_new_chat();
   await s65_rapid_tool_chips_growth_not_frozen();
+  await s66_search_spotlight();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

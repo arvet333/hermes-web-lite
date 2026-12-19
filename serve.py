@@ -61,6 +61,13 @@ SESSIONS_WAIT_S = 3.0
 # время последнего сообщения ПОЛЬЗОВАТЕЛЯ по каждой сессии: по нему клиент сортирует
 # список (иначе он прыгает, пока агент работает в нескольких сессиях)
 USER_TS_TTL_S = 30.0
+# поиск по чатам (спотлайт в клиенте): FTS5-индексы messages_fts/messages_fts_trigram
+# ядро уже ведёт само; здесь только читаем state.db. Минимум 3 символа — короткие
+# запросы («по», «а») совпадают с тысячами сообщений и грузят диск впустую.
+SEARCH_MIN_CHARS = 3
+# без ORDER BY rank: на коротких/частых запросах rank-сортировка идёт до 0.8 с,
+# а обычный скан hits с отсечкой в Python — ~0.03-0.1 с (замер на 91k сообщений)
+SEARCH_HIT_SCAN = 240
 
 _RUN_ID_RE = re.compile(r"^run_[0-9a-fA-F]{8,64}$")
 _SESSION_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,200}$")
@@ -596,6 +603,147 @@ def user_times_payload(extra_ids=None) -> dict:
             conn.close()
 
 
+def _search_snippet(content, tokens, ql) -> str:
+    """Кусок текста вокруг совпадения с маркерами \\x01..\\x02 (без переводов строк).
+
+    Считаем сами, а не через FTS snippet(): snippet() для сотни строк стоит
+    сотни миллисекунд, а на 20 найденных сообщениях — доли миллисекунды.
+    """
+    text = " ".join(str(content or "").split())
+    if not text:
+        return ""
+    low = text.lower()
+    pos, mlen = -1, 0
+    for t in tokens:
+        i = low.find(t.lower())
+        if i >= 0 and (pos < 0 or i < pos):
+            pos, mlen = i, len(t)
+    if pos < 0:
+        i = low.find(ql)
+        if i >= 0:
+            pos, mlen = i, len(ql)
+    if pos < 0:
+        return text[:180] + ("…" if len(text) > 180 else "")
+    start = pos
+    while start > 0 and text[start - 1].isalnum():
+        start -= 1
+    a = max(0, start - 70)
+    b = min(len(text), pos + mlen + 90)
+    return (("…" if a > 0 else "") + text[a:pos] + "\x01" + text[pos:pos + mlen] + "\x02"
+            + text[pos + mlen:b] + ("…" if b < len(text) else ""))
+
+
+def search_payload(q: str, limit: int = 20) -> dict:
+    """Поиск по видимым чатам: сообщения (FTS5) + название + id.
+
+    Возвращает {'q':..., 'results':[{id,title,snippet,role,started_at,last_active}]}.
+    Одна строка на сессию: совпадения по названию/id идут первыми, остальные — по
+    свежести. Маркеры совпадения в сниппете — \x01 (начало) и \x02 (конец):
+    клиент экранирует строку и только потом превращает их в <mark>.
+    """
+    q = " ".join(str(q or "").split())[:200]
+    try:
+        limit = max(1, min(int(limit or 20), 50))
+    except (TypeError, ValueError):
+        limit = 20
+    out = {"q": q, "results": []}
+    if len(q) < SEARCH_MIN_CHARS:
+        return out
+    if not os.path.exists(STATE_DB):
+        return out
+    ql = q.lower()
+    tokens = re.findall(r"\w+", q, re.UNICODE)[:8]
+    hidden = tuple(sorted(HIDDEN_SOURCES))
+    marks = ",".join("?" * len(hidden))
+    conn = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True, timeout=2.0)
+    try:
+        # видимых сессий ~490 — забираем все и фильтруем по названию в Python:
+        # SQLite LIKE/lower() не понимает регистр кириллицы.
+        vis = {}
+        for sid, title, started_at, last_act in conn.execute(
+                f"SELECT id, title, started_at, last_activity_at FROM sessions "
+                f"WHERE source NOT IN ({marks}) AND COALESCE(archived,0)=0 "
+                f"AND COALESCE(hidden,0)=0 AND COALESCE(message_count,0)>0", hidden):
+            sid = str(sid or "")
+            if not sid:
+                continue
+            title = str(title or "")
+            ts = max(float(last_act or 0), float(started_at or 0))
+            vis[sid] = {"title": title, "started_at": float(started_at or 0), "ts": ts}
+        if not vis:
+            return out
+
+        # 1) совпадения по названию и id
+        head = {}
+        for sid, row in vis.items():
+            title = str(row["title"])
+            if ql in title.lower() or ql in sid.lower():
+                # название и так в строке результата — сниппет не дублируем;
+                # для совпадения по id показываем сам id
+                sn = "" if ql in title.lower() else f"ID: {sid}"
+                head[sid] = {"id": sid, "title": title, "snippet": sn,
+                             "role": "", "started_at": row["started_at"],
+                             "last_active": row["ts"], "_hit": "title"}
+
+        # 2) совпадения по тексту сообщений (слова/префиксы, как в ядре).
+        # Сначала дёшево находим id сообщений (без snippet()), потом текст — только
+        # для тех сессий, что попадут в выдачу.
+        body = {}
+        hit_msg = {}
+        if tokens:
+            fts_q = " ".join(t + "*" for t in tokens)
+            try:
+                rows = conn.execute(
+                    "SELECT m.session_id, m.id, m.timestamp "
+                    "FROM messages_fts "
+                    "JOIN messages m ON m.id = messages_fts.rowid "
+                    "JOIN sessions s ON s.id = m.session_id "
+                    f"WHERE messages_fts MATCH ? AND m.role <> 'tool' "
+                    f"  AND s.source NOT IN ({marks}) AND COALESCE(s.archived,0)=0 "
+                    f"  AND COALESCE(s.hidden,0)=0 AND COALESCE(s.message_count,0)>0 "
+                    f"LIMIT {SEARCH_HIT_SCAN}", (fts_q, *hidden)).fetchall()
+            except sqlite3.Error:
+                rows = []
+            for sid, mid, ts in rows:
+                sid = str(sid or "")
+                row = vis.get(sid)
+                if not row:
+                    continue
+                ts = float(ts or 0)
+                prev = hit_msg.get(sid)
+                if prev is None or ts >= prev[1]:
+                    hit_msg[sid] = (int(mid), ts)
+                body[sid] = {"id": sid, "title": str(row["title"]), "snippet": "",
+                             "role": "", "started_at": row["started_at"],
+                             "last_active": row["ts"], "_hit": "message"}
+
+        def sort_key(it):
+            return (0 if it.get("_hit") == "title" else 1,
+                    -float(it.get("last_active") or 0))
+
+        merged = list(head.values()) + [b for sid, b in body.items() if sid not in head]
+        merged.sort(key=sort_key)
+        chosen = merged[:limit]
+        need = [hit_msg[it["id"]][0] for it in chosen
+                if it["id"] in hit_msg and hit_msg[it["id"]][0]]
+        if need:
+            qm = ",".join("?" * len(need))
+            texts = {}
+            for mid, content in conn.execute(
+                    f"SELECT id, content FROM messages WHERE id IN ({qm})", need):
+                texts[int(mid)] = content
+            for it in chosen:
+                hm = hit_msg.get(it["id"])
+                if hm:
+                    it["snippet"] = _search_snippet(texts.get(hm[0]), tokens, ql)
+        for it in chosen:
+            it.pop("_hit", None)
+        out["results"] = chosen
+        return out
+    finally:
+        conn.close()
+
+
 # ── WebSocket-прокси к гейтвею (/ws на нашем же порту) ────────────────────────
 # Зачем прокси, а не прямое подключение браузера к 9120: у гейтвея тикет
 # одноразовый и живёт 30 с (его выдаёт `hermes gateway attach --json` —
@@ -980,6 +1128,19 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 self._json({"error": "unknown project"}, 404)
             else:
                 self._json(body)
+            return
+        if path == "/sessions/search":
+            if not self._local_only():
+                return
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            q = (qs.get("q") or [""])[0]
+            lim = (qs.get("limit") or ["20"])[0]
+            try:
+                body = search_payload(q, int(lim))
+            except sqlite3.Error:
+                self._json({"error": "search unavailable"}, 503)
+                return
+            self._json(body)
             return
         if path == "/live":
             if not self._local_only():
