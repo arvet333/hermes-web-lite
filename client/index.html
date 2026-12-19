@@ -434,7 +434,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 143";
+const BUILD = "v: 144";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -2534,16 +2534,16 @@ function streamToast(msg){
 }
 const RUN_TERMINAL_EVENTS = new Set(["run.completed", "run.failed", "run.cancelled", "run.interrupted"]);
 
-/* Во время стрима markdown рисуем не каждый кадр, а не чаще раза в 400 мс:
-   разбор 40 КБ стоит ~270 мс, а дельта-кадры идут каждые 55 мс — если рендерить
-   на каждый кадр, телефон не успевает. Промежуточные дельты копятся в тексте,
-   на финише markdown рисуется всегда. */
-const STREAM_MD_MS = 400;
+/* Во время стрима — обычный текст (textContent/один текстовый узел, ~1 мс): каждое
+   новое слово/кусок дописывается сразу, без рывков. markdown разбираем ОДИН раз на
+   финише: перерисовка innerHTML каждые 400 мс (v131) заставляла текст появляться
+   прыжками и «кривенько» перестраивать вёрстку. На больших ответах повторный разбор
+   markdown на каждый кадр слишком тяжёлый для телефона, поэтому до финала — plain. */
 function paintText(el, text, final){
   if (!el) return;
+  if (el._mdTimer){ clearTimeout(el._mdTimer); el._mdTimer = 0; }
+  el._pendingMd = null;
   if (final){
-    if (el._mdTimer){ clearTimeout(el._mdTimer); el._mdTimer = 0; }
-    el._pendingMd = null;
     el.classList.remove("streaming");
     const fk = String(text || "").replace(/^\s+|\s+$/g, "");
     /* тот же финальный текст уже раскрыт кусками .rw: повторный paint (replay
@@ -2552,33 +2552,24 @@ function paintText(el, text, final){
       return;
     }
     el._finalKey = fk;
+    el._streamText = undefined;
     el.innerHTML = md(text || "");
     el._mdAt = 0;
     return;
   }
   const clean = String(text || "").replace(/^\s+/, "").replace(/\s+$/, "");
-  const now = Date.now();
-  if (!el._mdAt || now - el._mdAt >= STREAM_MD_MS){
-    el._mdAt = now;
-    el._pendingMd = null;
-    if (el._mdTimer){ clearTimeout(el._mdTimer); el._mdTimer = 0; }
-    el.classList.remove("streaming");
-    el.innerHTML = md(clean);
+  el.classList.add("streaming");
+  /* чаще всего новый текст — это прежний + хвост: обновляем value уже существующего
+     текстового узла (без пересоздания DOM и без скачка каретки/скролла) */
+  const prev = el._streamText;
+  if (prev !== undefined && clean.startsWith(prev)
+      && el.firstChild && el.firstChild.nodeType === 3 && el.childNodes.length === 1){
+    el.firstChild.nodeValue = clean;
   } else {
-    /* между кадрами markdown держим последний текст — дорисуем его по таймеру,
-       даже если новых дельт после этого не пришло */
-    el._pendingMd = clean;
-    if (!el._mdTimer){
-      el._mdTimer = setTimeout(() => {
-        el._mdTimer = 0;
-        if (el._pendingMd == null) return;
-        const t = el._pendingMd; el._pendingMd = null;
-        el._mdAt = Date.now();
-        el.classList.remove("streaming");
-        el.innerHTML = md(t);
-      }, Math.max(0, STREAM_MD_MS - (now - el._mdAt)));
-    }
+    el.textContent = clean;
   }
+  el._streamText = clean;
+  el._finalKey = "";
 }
 
 /* Элементы берём из ctx на каждом шаге: историю могли перерисовать посреди прогона,

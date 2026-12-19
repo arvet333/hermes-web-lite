@@ -1459,11 +1459,18 @@ async function s33_streaming_trim_and_wheel_unstick() {
   await sleep(500);
   const res = win.eval(`(() => {
     const el = document.createElement("div"); document.body.appendChild(el);
-    paintText(el, "\\n\\n  **привет**\\nмир\\n\\n", false);
+    paintText(el, "\\n\\n  **привет**\\nмир", false);
     const streamed = el.textContent;
     const streamHtml = el.innerHTML;
-    paintText(el, "\\n\\n  **привет**\\nмир\\n\\n", true);
+    const streamClass = el.classList.contains("streaming");
+    const node1 = el.firstChild;
+    /* следующая дельта сразу, без ожидания 400 мс: тот же текстовый узел дописан */
+    paintText(el, "\\n\\n  **привет**\\nмир!", false);
+    const streamed2 = el.textContent;
+    const sameNode = el.firstChild === node1 && el.childNodes.length === 1;
+    paintText(el, "\\n\\n  **привет**\\nмир!", true);
     const finalHtml = el.innerHTML;
+    const finalClass = el.classList.contains("streaming");
     el.remove();
     /* wheel вверх во время стрима: прилипание снимается, автопрокрутка молчит */
     S.stick = true;
@@ -1471,13 +1478,19 @@ async function s33_streaming_trim_and_wheel_unstick() {
     log.dispatchEvent(w);
     const stickAfterWheel = S.stick;
     const touchingAfterWheel = touching;
-    return JSON.stringify({ streamed, streamHasStrong: streamHtml.includes("<strong>"), finalHasPrivet: finalHtml.includes("привет"), stickAfterWheel, touchingAfterWheel });
+    return JSON.stringify({ streamed, streamed2, streamHasStrong: streamHtml.includes("<strong>"), streamClass,
+      sameNode, finalHasPrivet: finalHtml.includes("привет"), finalHasStrong: finalHtml.includes("<strong>"),
+      finalClass, stickAfterWheel, touchingAfterWheel });
   })()`);
   const o = JSON.parse(res);
-  check(o.streamed.startsWith("привет") && o.streamed.includes("мир"),
-    "в стриме markdown без ведущих пустых строк", o.streamed);
-  check(o.streamHasStrong === true, "в стриме markdown уже отрисован");
-  check(o.finalHasPrivet === true, "финальный markdown рисуется");
+  check(o.streamed.startsWith("**привет**") && o.streamed.includes("\nмир"),
+    "в стриме обычный текст без ведущих пустых строк", o.streamed);
+  check(o.streamHasStrong === false && o.streamClass === true,
+    "во время стрима — гладкий plain-текст, markdown не перерисовывается на каждом кадре", o);
+  check(o.streamed2.includes("мир!"), "следующая дельта видна сразу (без задержки/рывка в 400 мс)", o.streamed2);
+  check(o.sameNode === true, "дописывание идёт в тот же текстовый узел — без пересоздания и моргания");
+  check(o.finalHasPrivet === true && o.finalHasStrong === true && o.finalClass === false,
+    "финальный markdown рисуется один раз в конце", o);
   check(o.stickAfterWheel === false, "wheel вверх снимает прилипание к низу (Mac-скролл не прибивает)", o.stickAfterWheel);
   check(o.touchingAfterWheel === true, "пока крутится колесо, follow() молчит", o.touchingAfterWheel);
   dom.window.close();
