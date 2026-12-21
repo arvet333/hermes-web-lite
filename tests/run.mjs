@@ -4055,7 +4055,138 @@ async function s90_stale_resume_no_false_typing_placeholder() {
   dom.window.close();
 }
 
+
+async function s91_bg_finished_new_chat_history_prefetched() {
+  console.log("\n91. чат, созданный отправкой и закончившийся в фоне: история префетчится в кэш — возврат без пустого экрана");
+  const srv = makeServer();
+  srv.addSession("cur91", "Текущий");
+  srv.addMsg("cur91", { id: 1, role: "user", content: "тут", timestamp: 900 });
+  srv.addSession("bg91", "Фон-новый");
+  srv.addMsg("bg91", { id: 1, role: "user", content: "вопрос фоновый", timestamp: 1000 });
+  srv.addMsg("bg91", { id: 2, role: "assistant", content: "ответ bg91 из базы: длинный финальный текст для проверки плавного раскрытия при первом открытии.", timestamp: 1001 });
+  srv.resumeFor = () => ({ running: false, pending: [] });
+  let slowMsgs = false;
+  const orig = srv.fetch;
+  srv.fetch = async (u, o) => {
+    if (slowMsgs && String(u).includes("/api/sessions/bg91/messages")) await sleep(450);
+    return orig(u, o);
+  };
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "cur91", hl_sess: "cur91",
+    hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  check(win.eval("histCache.has('cur91')") === true, "исходный чат в кэше");
+  check(win.eval("histCache.has('bg91')") === false, "новый чат (не открывался) в кэше отсутствует");
+  win.eval("prefetchHistCache('bg91', true); 1");
+  await sleep(450);
+  check(win.eval("histCache.has('bg91')") === true, "force-префетч положил историю нового чата в кэш");
+  /* теперь сеть медленная: открытие должно показать кэш сразу, не пустой экран */
+  slowMsgs = true;
+  win.eval("loadSession('bg91'); 1");
+  await sleep(120);
+  const early = JSON.parse(win.eval(`JSON.stringify({
+    text: document.getElementById('log').textContent,
+    msgs: document.querySelectorAll('#log .msg').length,
+    pbar: document.querySelectorAll('#log .pbar').length,
+    rw: document.querySelectorAll('#log .msg.agent .rw').length,
+    fresh: document.querySelectorAll('#log .msg.agent .chip.fresh').length,
+    why: (window.__hlRenderLog && window.__hlRenderLog.length) ? window.__hlRenderLog[window.__hlRenderLog.length-1].full : null
+  })`));
+  check(early.msgs >= 2 && early.text.includes("ответ bg91 из базы"),
+    "через 120 мс (REST ещё грузится) лента уже показывает кэш, а не пустоту", early);
+  check(early.rw > 0,
+    "невиденный финал из кэша раскрыт сразу (.rw), а не мигнёт после REST", early);
+  await sleep(700);
+  check(doc.getElementById("log").textContent.includes("ответ bg91 из базы"), "после REST текст тот же, без дублей");
+  check((doc.getElementById("log").textContent.match(/ответ bg91 из базы/g) || []).length === 1, "ответ ровно один раз");
+  dom.window.close();
+}
+
+
+async function s92_silent_reload_keeps_live_bubble_attached() {
+  console.log("\n92. тихая перечитка текущего чата не отцепляет живой пузырь: тулколы и финал анимируются сразу, не .pend");
+  const srv = makeServer();
+  srv.addSession("r92", "Текущий");
+  srv.addMsg("r92", { id: 1, role: "user", content: "старт", timestamp: 1000 });
+  srv.resumeFor = (sid) => sid === "r92" ? { running: true,
+    pending: [{ admission_id: "adm92", status: "started", text: "старт", display_kind: null }], execution_generation: 2 } : {};
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "r92", hl_sess: "r92", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  let slow = false;
+  const orig = srv.fetch;
+  srv.fetch = async (u, o) => { if (slow && String(u).includes("/api/sessions/r92/messages")) await sleep(400); return orig(u, o); };
+  slow = true;
+  win.eval("window.__lp = loadSession('r92', { silent: true }); 1");
+  await sleep(60);
+  check(win.eval("!!(S.runs.get('r92') && !S.runs.get('r92').detached)") === true,
+    "во время silent-перечитки живой ctx текущего чата не помечен detached");
+  gw.emit({ session_id: "r92", admission_id: "adm92", execution_generation: 2, seq: 1, type: "tool.start",
+    payload: { name: "terminal", tool_id: "t92", context: "echo 92", args: { command: "echo 92" } } });
+  await sleep(180);
+  const o = JSON.parse(win.eval(`JSON.stringify((() => {
+    const c = S.runs.get('r92');
+    const chip = c && c.agentEl ? c.agentEl.querySelector('.chip') : null;
+    const p = c && c.parts ? c.parts.find(x => x.t === 'tool') : null;
+    return { chip: !!chip, fresh: !!(chip && chip.classList.contains('fresh')),
+      pend: !!(chip && chip.classList.contains('pend')), pendingFlag: !!(p && p._pendingChipReveal),
+      delay: chip ? chip.style.animationDelay : '' };
+  })())`));
+  check(o.chip && o.fresh && !o.pend && !o.pendingFlag,
+    "тулкол, пришедший во время silent-перечитки, сразу fresh (не .pend и не ждёт конца REST)", o);
+  await sleep(400);
+  dom.window.close();
+}
+
+
+async function s93_history_sync_does_not_cut_live_final_reveal() {
+  console.log("\n93. тихая перечитка истории во время раскрытия финала не затирает .rw (анимация не обрывается)");
+  const srv = makeServer();
+  srv.addSession("h93", "Финал в лайве", { source: "telegram" });
+  srv.addMsg("h93", { id: 1, role: "user", content: "расскажи", timestamp: 1000 });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "h93", hl_sess: "h93", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  const emit = (ev) => gw.emit(Object.assign({ session_id: "h93", admission_id: "adm93", execution_generation: 5 }, ev));
+  const finalMd = "## Итог\n\n**Готово**: проверил все шаги, данные совпали, можно пользоваться дальше спокойно.";
+  emit({ type: "message.start", seq: 1, payload: {} });
+  emit({ type: "message.delta", seq: 2, payload: { text: finalMd } });
+  emit({ type: "message.complete", seq: 3, payload: { text: finalMd, status: "complete" } });
+  await sleep(500);
+  const live = JSON.parse(win.eval(`JSON.stringify((() => {
+    const a = document.querySelector('#log .msg.agent');
+    window.__a93 = a;
+    return { node: !!a, rw: a ? a.querySelectorAll('.rw').length : 0, hist: !!(a && a.dataset && a.dataset.hist === '1') };
+  })())`));
+  check(live.node && live.rw >= 3 && live.hist === false, "живой пузырь закончил ход с раскрытым финалом (.rw)", live);
+  /* тот же ответ записан в базу; тихая перечитка рисует историю и пытается усыновить пузырь */
+  srv.addMsg("h93", { id: 2, role: "assistant", content: finalMd, timestamp: 1001 });
+  await win.eval("loadSession('h93', { silent: true, forceResume: true })");
+  await sleep(350);
+  const after = JSON.parse(win.eval(`JSON.stringify((() => {
+    const a = document.querySelector('#log .msg.agent');
+    return { same: a === window.__a93, agents: document.querySelectorAll('#log .msg.agent').length,
+      rw: a ? a.querySelectorAll('.rw').length : 0,
+      revealHost: !!(a && a.querySelector('.revealHost')),
+      hist: !!(a && a.dataset && a.dataset.hist === '1'),
+      text: document.getElementById('log').textContent };
+  })())`));
+  check(after.same === true && after.agents === 1, "тот же живой пузырь усыновлён как исторический, без дубля", after);
+  check(after.rw >= 3 && after.revealHost === true, "идущее раскрытие .rw не затёрто перечиткой", after);
+  check((after.text.match(/Готово/g) || []).length === 1, "ответ в ленте ровно один раз");
+  dom.window.close();
+}
+
 (async () => {
+  await s91_bg_finished_new_chat_history_prefetched();
+  await s93_history_sync_does_not_cut_live_final_reveal();
+  await s92_silent_reload_keeps_live_bubble_attached();
   await s89_history_turn_chips_stagger_on_first_open();
   await s90_stale_resume_no_false_typing_placeholder();
   await s80_open_chat_first_time_after_final_reveals();

@@ -450,7 +450,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 160";
+const BUILD = "v: 161";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -979,7 +979,10 @@ async function wsForeignFinish(ctx, runId, textEl, toolsEl, typingEl){
          (раньше здесь гарантированный рендер через 1.2 с после конца хода) */
       loadSession(sid, { silent: true });
     }, 1200);
-  } else if (ctx.whenDone) ctx.whenDone();
+  } else {
+    if (sid !== S.sessionId) prefetchHistCache(sid, true);
+    if (ctx.whenDone) ctx.whenDone();
+  }
   updateSendButton();
 }
 function wsOnEvent(ev){
@@ -2493,14 +2496,18 @@ const histCache = new Map();
    сначала показывалось старое из кэша, а через секунду лента перерисовывалась на новое
    («моргает»). Теперь кэш обновляется в фоне, и клик сразу показывает свежее. */
 const cachePrefetchT = new Map();
-function prefetchHistCache(id){
-  if (!id || id === S.sessionId || !histCache.has(id)) return;
+function prefetchHistCache(id, force){
+  /* force: сессию ещё не открывали через loadSession (новый чат, созданный отправкой),
+     но её ход только что закончился в фоне — кэш нужен, иначе возврат даст пустой экран
+     на ~0.4 с, пока не придёт REST */
+  if (!id || id === S.sessionId) return;
+  if (!force && !histCache.has(id)) return;
   if (cachePrefetchT.has(id)) return;
   cachePrefetchT.set(id, setTimeout(async () => {
     cachePrefetchT.delete(id);
     if (id === S.sessionId) return;
     const cur = histCache.get(id);
-    if (!cur) return;
+    if (!cur && !force) return;
     try {
       const lim = HIST_OPEN;   /* фиксированное окно — не растёт от длины кэша */
       const r = await api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${lim}&order=latest&include_compacted=1`,
@@ -2510,7 +2517,12 @@ function prefetchHistCache(id){
       const page = d.data || [];
       if (!page.length) return;
       const now = histCache.get(id) || cur;
-      rememberHist(id, mergeMsgs(now.msgs || [], page), now.more);
+      if (now) rememberHist(id, mergeMsgs(now.msgs || [], page), now.more);
+      else {
+        const pg = d.pagination || {};
+        const more = (typeof pg.has_more === "boolean") ? pg.has_more : (page.length >= lim);
+        rememberHist(id, page, more);
+      }
     } catch {}
   }, 120));
 }
@@ -2737,6 +2749,21 @@ function histBubbleKey(el){
 function histKeyOf(el){ return (el && el._hk) || histBubbleKey(el); }
 function syncBubbleNode(oldN, newN){
   try {
+    /* в живом пузыре идёт раскрытие финала (.revealHost/.rw), а из истории пришла та же
+       версия без анимации: не затираем innerHTML, иначе .rw-спаны исчезают на середине
+       и текст резко становится видимым (обрыв красивого появления) */
+    const hasReveal = oldN.querySelector && oldN.querySelector(".revealHost,.rw");
+    const sig = (el) => [...el.children]
+      .filter(c => !(c.classList && c.classList.contains("typing")))
+      .map(c => (c.classList && c.classList.contains("tools")
+        ? "T:" + [...c.children].map(x => String(x.textContent || "")).join("|")
+        : "X:" + String(c.textContent || "").replace(/\s+/g, " ").trim()))
+      .join("\u0001");
+    if (hasReveal && sig(oldN) === sig(newN)){
+      oldN.className = newN.className;
+      oldN._hk = newN._hk;
+      return true;
+    }
     oldN.className = newN.className;
     for (const a of [...oldN.attributes]) if (a.name !== "class") oldN.removeAttribute(a.name);
     for (const a of [...newN.attributes]) if (a.name !== "class") oldN.setAttribute(a.name, a.value);
@@ -3845,8 +3872,12 @@ async function launchRun(ctx, sid, text, att){
       setTimeout(refreshTitle, 4000);
     } else {
 
+      S.finishedAt.set(sid, Date.now());
       finishMark(sid, false);
       refreshListIfOpen();
+      /* чат создан этой отправкой и ни разу не грузился loadSession — без префетча
+         возврат в него показывал пустой экран до REST; кладём готовую историю в кэш */
+      prefetchHistCache(sid, true);
       if (ctx.whenDone) ctx.whenDone();
     }
   }
@@ -5016,7 +5047,10 @@ async function loadSessionNow(id, opts){
     if (prev.agentEl) prev.agentEl.remove();
   }
   const same = S.runs.get(id);
-  if (same && !same.done){ same.detached = true; }
+  /* silent-перечитка текущего чата не отцепляет его пузырь: иначе на время REST
+     (0.3–0.5 с) пришедшие чипы/финал считались «не на экране» (.pend/_pendingReveal)
+     и проявлялись только в конце, а видимый текст успевал мелькнуть до .rw */
+  if (same && !same.done && !silent){ same.detached = true; }
   S.sessionId = id; localStorage.setItem(LS.sess, id);
   /* шапка меняется сразу на известный заголовок из списка/кэша, не ждём сеть */
   if (draftFrom !== id || !$("h-title").textContent.trim()){
@@ -5074,6 +5108,10 @@ async function loadSessionNow(id, opts){
       cachePaintAt.set(id, Date.now());
       histSig[id] = histSigFor(id, histMsgs);
       logOwner = id;
+      /* в кэше уже есть новый, ещё не виденный финал: раскрываем его СРАЗУ на кэше
+         (до первого кадра), иначе видимый текст через ~0.3 с после REST завернулся бы
+         в .rw с opacity:0 — «мигнул» и заанимировался заново */
+      if (!booting) maybeRevealUnseenFinal(id);
     }
     /* (C/A) идущий ход: живой пузырь возвращаем в ленту немедленно, не дожидаясь REST */
     const liveEarly = S.runs.get(id);
