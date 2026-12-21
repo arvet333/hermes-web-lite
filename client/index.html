@@ -447,7 +447,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 155";
+const BUILD = "v: 156";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -2513,12 +2513,30 @@ function histTextKey(el){
   } else txt = el.textContent || "";
   return role + ":" + String(txt || "").replace(/\s+/g, " ").trim();
 }
+/* Канонический ключ пузыря истории для soft-diff: роль/класс + ИСХОДНЫЙ текст частей +
+   разметка чипов. Сравнивать по outerHTML было нельзя: любое изменение, которое браузер
+   или наши анимации внесли в DOM (раскрытые спаны .rw, открытый пользователем <details>,
+   атрибуты), делало пузырь «изменённым» — и следующий тихий рендер затирал/пересоздавал
+   его (мигание, обрыв анимации). Ключ не зависит от текущего вида DOM. */
+function histBubbleKey(el){
+  if (!el || !el.classList) return "";
+  const role = el.classList.contains("agent") ? "a" : (el.classList.contains("user") ? "u" : "");
+  if (!role) return "";
+  let k = role + (el.classList.contains("steer") ? "s" : "");
+  for (const c of el.children){
+    if (c.classList && c.classList.contains("tools")) k += "\u0001T:" + c.innerHTML;
+    else k += "\u0001X:" + (c._srcText != null ? c._srcText : String(c.textContent || ""));
+  }
+  return k;
+}
+function histKeyOf(el){ return (el && el._hk) || histBubbleKey(el); }
 function syncBubbleNode(oldN, newN){
   try {
     oldN.className = newN.className;
     for (const a of [...oldN.attributes]) if (a.name !== "class") oldN.removeAttribute(a.name);
     for (const a of [...newN.attributes]) if (a.name !== "class") oldN.setAttribute(a.name, a.value);
     oldN.innerHTML = newN.innerHTML;
+    oldN._hk = newN._hk;          /* новый канонический ключ — иначе следующий diff снова сочтёт изменённым */
     return true;
   } catch { return false; }
 }
@@ -2609,6 +2627,7 @@ function renderHistory(msgs, animate, more, why){
   };
   const addTextPart = (el, text) => {
     const tEl = document.createElement("div");
+    tEl._srcText = text;          /* исходный текст для канонического ключа soft-diff */
     tEl.innerHTML = mdCached(text);
     el.appendChild(tEl);
   };
@@ -2673,7 +2692,10 @@ function renderHistory(msgs, animate, more, why){
   renderTarget = null;
   const anchor = renderAnchor; renderAnchor = 0;
   const newHist = [...frag.children];
-  for (const el of newHist){ if (el && el.dataset) el.dataset.hist = "1"; }
+  for (const el of newHist){
+    if (el && el.dataset) el.dataset.hist = "1";
+    if (el) el._hk = histBubbleKey(el);
+  }
   let domChanged = true, preserveView = false, prevScrollH = 0, prevScrollTop = 0;
   if (!soft){
     if (liveKept){
@@ -2727,7 +2749,11 @@ function renderHistory(msgs, animate, more, why){
       if (c.classList.contains("busy") || c.classList.contains("placeholder")) continue;
       c.remove();
     }
-    const same = (a, b) => !!(a && b && a.outerHTML === b.outerHTML);
+    const same = (a, b) => {
+      if (!a || !b) return false;
+      const ka = histKeyOf(a), kb = histKeyOf(b);
+      return !!ka && ka === kb;
+    };
     const O = oldHist, N = newHist;
     let p = 0; while (p < O.length && p < N.length && same(O[p], N[p])) p++;
     let sfx = 0; while (sfx < O.length - p && sfx < N.length - p && same(O[O.length - 1 - sfx], N[N.length - 1 - sfx])) sfx++;
@@ -2747,11 +2773,18 @@ function renderHistory(msgs, animate, more, why){
                  return !!r(o) && r(o) === r(newMid[i]);
                })){
       /* тот же набор пузырей, но содержимое чуть изменилось (например, чипы/статусы):
-         обновляем узлы на месте и мягко проявляем, а не удаляем/вставляем */
-      const morphH = oldMid.map(o => { try { return o.getBoundingClientRect().height || 0; } catch { return 0; } });
-      for (let i = 0; i < oldMid.length; i++) syncBubbleNode(oldMid[i], newMid[i]);
-      domChanged = true;
+         обновляем узлы на месте и мягко проявляем, а не удаляем/вставляем.
+         Совпавшие по каноническому ключу узлы (в т.ч. с раскрытым .rw/details)
+         не трогаем вообще. */
+      const morphH = new Array(oldMid.length), morphIdx = [];
       for (let i = 0; i < oldMid.length; i++){
+        if (histKeyOf(oldMid[i]) === histKeyOf(newMid[i])) continue;
+        try { morphH[i] = oldMid[i].getBoundingClientRect().height || 0; } catch { morphH[i] = 0; }
+        morphIdx.push(i);
+      }
+      for (const i of morphIdx) syncBubbleNode(oldMid[i], newMid[i]);
+      domChanged = morphIdx.length > 0;
+      for (const i of morphIdx){
         let nh = 0; try { nh = oldMid[i].getBoundingClientRect().height || 0; } catch {}
         histAnimSettle(oldMid[i], morphH[i], nh, preserveView || quietAfterCache);
       }

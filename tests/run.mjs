@@ -3701,9 +3701,81 @@ async function s81_markdown_cache_no_reparse() {
   dom.window.close();
 }
 
+async function s82_rw_spans_survive_soft_history_update() {
+  console.log("\n82. раскрытый .rw финал не считается «изменённым» при следующем обновлении истории (soft-diff по каноническому ключу)");
+  const srv = makeServer();
+  srv.addSession("cur82", "Текущий");
+  srv.addMsg("cur82", { id: 1, role: "user", content: "привет", timestamp: 1000 });
+  srv.addMsg("cur82", { id: 2, role: "assistant", content: "текущий ответ", timestamp: 1001 });
+  srv.addSession("rw82", "Чат с финалом");
+  srv.addMsg("rw82", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
+  srv.addMsg("rw82", { id: 2, role: "assistant",
+    content: "Это длинный финальный ответ, который должен раскрыться кусками после открытия чата, чтобы проверить сохранение анимации при следующем обновлении истории.",
+    timestamp: 1001 });
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "cur82", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(600);
+  await win.eval("loadSession('rw82')"); await sleep(500);
+  win.eval("window.__rwNode = document.querySelector('#log .msg.agent'); window.__rwBefore = window.__rwNode ? window.__rwNode.querySelectorAll('.rw').length : 0;");
+  const before = win.eval("window.__rwBefore");
+  check(before > 0, "финал раскрыт спанами .rw при открытии чата", before);
+  /* в чате появились новые сообщения — история меняется, идёт мягкое обновление */
+  srv.addMsg("rw82", { id: 3, role: "user", content: "ещё вопрос", timestamp: 1010 });
+  srv.addMsg("rw82", { id: 4, role: "assistant", content: "ещё ответ", timestamp: 1011 });
+  await win.eval("loadSession('rw82')"); await sleep(500);
+  const res = JSON.parse(win.eval(`JSON.stringify({
+    sameNode: document.querySelector('#log .msg.agent') === window.__rwNode,
+    connected: !!(window.__rwNode && window.__rwNode.isConnected),
+    rwAfter: window.__rwNode ? window.__rwNode.querySelectorAll('.rw').length : 0,
+    text: document.getElementById('log').textContent,
+    last: (window.__hlRenderLog || []).filter(e => !e.full).slice(-1)[0] || null
+  })`));
+  check(res.sameNode && res.connected, "старый пузырь остался тем же DOM-узлом", res);
+  check(res.rwAfter === before, "спаны .rw не затёрты (анимация не оборвана)", res.rwAfter + "/" + before);
+  check(res.text.includes("ещё вопрос") && res.text.includes("ещё ответ"), "новые сообщения добавлены в ленту");
+  check(!!res.last && res.last.changed && res.last.minus === 0 && res.last.plus === 2,
+    "обновление добавило 2 пузыря без удаления старых", res.last);
+  dom.window.close();
+}
+
+async function s83_details_open_survives_soft_history_update() {
+  console.log("\n83. открытый пользователем <details> не пересоздаётся при мягком обновлении истории");
+  const srv = makeServer();
+  srv.addSession("cur83", "Текущий");
+  srv.addMsg("cur83", { id: 1, role: "user", content: "привет", timestamp: 1000 });
+  srv.addMsg("cur83", { id: 2, role: "assistant", content: "текущий ответ", timestamp: 1001 });
+  srv.addSession("dt83", "Чат со спойлером");
+  srv.addMsg("dt83", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
+  srv.addMsg("dt83", { id: 2, role: "assistant",
+    content: "Вступление.\n\n<details><summary>Спойлер</summary>\n\nСкрытый текст внутри спойлера.\n\n</details>\n\nКонец.",
+    timestamp: 1001 });
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "cur83", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(600);
+  await win.eval("loadSession('dt83')"); await sleep(500);
+  const has = win.eval("(() => { const d = document.querySelector('#log details'); if (!d) return false; d.open = true; window.__det = d; return true; })()");
+  check(has === true, "в истории есть <details> и он открыт пользователем");
+  srv.addMsg("dt83", { id: 3, role: "user", content: "дальше", timestamp: 1010 });
+  srv.addMsg("dt83", { id: 4, role: "assistant", content: "ответ после", timestamp: 1011 });
+  await win.eval("loadSession('dt83')"); await sleep(500);
+  const res = JSON.parse(win.eval(`JSON.stringify({
+    same: document.querySelector('#log details') === window.__det,
+    open: !!(window.__det && window.__det.open),
+    text: document.getElementById('log').textContent,
+    last: (window.__hlRenderLog || []).filter(e => !e.full).slice(-1)[0] || null
+  })`));
+  check(res.same, "тот же DOM-узел <details>", res);
+  check(res.open === true, "<details> остался открытым", res.open);
+  check(res.text.includes("Скрытый текст") && res.text.includes("ответ после"), "текст и новое сообщение на месте");
+  check(!!res.last && res.last.minus === 0 && res.last.plus === 2, "добавление без пересоздания старого пузыря", res.last);
+  dom.window.close();
+}
+
 (async () => {
   await s80_open_chat_first_time_after_final_reveals();
   await s81_markdown_cache_no_reparse();
+  await s82_rw_spans_survive_soft_history_update();
+  await s83_details_open_survives_soft_history_update();
   await s79_final_while_hidden_keeps_unread_dot();
   await s78_cache_duplicate_user_and_steer_oob();
   await s75_ws_images_and_files();
