@@ -3554,7 +3554,53 @@ async function s78_cache_duplicate_user_and_steer_oob() {
   dom.window.close();
 }
 
+async function s79_final_while_hidden_keeps_unread_dot() {
+  console.log("\n79. финальный ответ пришёл, пока приложение закрыто: на возврате зелёная точка остаётся в списке, пока чат не откроют заново");
+  const srv = makeServer();
+  srv.addSession("ur1", "Сон", { source: "local" });
+  srv.addMsg("ur1", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
+  srv.addMsg("ur1", { id: 2, role: "assistant", content: "старый ответ", timestamp: 1005 });
+  srv.addSession("oth", "Другой", { source: "local" });
+  srv.addMsg("oth", { id: 1, role: "user", content: "другой", timestamp: 1000 });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "ur1", hl_sess: "ur1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  const countUnreadPatch = () => srv.requests.filter(r => r.method === "PATCH" && r.path === "/api/sessions/ur1"
+    && r.body && r.body.unread === false).length;
+  const beforePatches = countUnreadPatch();
+  let hidden = false;
+  Object.defineProperty(doc, "visibilityState", { get: () => hidden ? "hidden" : "visible", configurable: true });
+  hidden = true;
+  doc.dispatchEvent(new win.Event("visibilitychange"));
+  await sleep(100);
+  /* пока приложение скрыто, приходит новый финальный ответ */
+  srv.addMsg("ur1", { id: 3, role: "assistant", content: "новый финальный ответ", timestamp: Date.now() / 1000 });
+  srv.readUnread = srv.readUnread || {};
+  srv.readAt = srv.readAt || {};
+  srv.readUnread.ur1 = true;
+  srv.readAt.ur1 = 0;
+  win.eval("UNREAD_DIRTY.delete('ur1'); 1");   /* в жизни к этому моменту 5с-окно PATCH уже истекло */
+  hidden = false;
+  doc.dispatchEvent(new win.Event("visibilitychange"));
+  await sleep(1000);
+  check(countUnreadPatch() === beforePatches,
+    "возврат из фона НЕ отправил unread:false для чата с новым финалом", countUnreadPatch() - beforePatches);
+  check(srv.readUnread.ur1 === true, "на сервере unread остался", srv.readUnread.ur1);
+  check(win.eval("dotClass('ur1')") === "dot done", "зелёная точка в списке видна после возврата", win.eval("dotClass('ur1')"));
+  await win.eval("loadSession('oth')"); await sleep(350);
+  check(win.eval("dotClass('ur1')") === "dot done" && srv.readUnread.ur1 === true,
+    "на соседнем чате точка ur1 всё ещё горит (пока не откроют сам чат)");
+  await win.eval("loadSession('ur1')"); await sleep(500);
+  check(srv.readUnread.ur1 !== true && win.eval("dotClass('ur1')") === "dot",
+    "явное открытие чата снимает зелёную точку");
+  dom.window.close();
+}
+
 (async () => {
+  await s79_final_while_hidden_keeps_unread_dot();
   await s78_cache_duplicate_user_and_steer_oob();
   await s75_ws_images_and_files();
   await s74_hidden_tool_chips_reveal_on_wake();

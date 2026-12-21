@@ -1456,3 +1456,24 @@ WS-события + jsdom-страницу, пока агент работал):
     soft-diff применяет отличия без `histAnimSettle`/`histAnimEnter` (не мигает fade).
 - Тест 78; полный прогон 488 ok, fail 0 (вместе с параллельными правками v148–151:
   стоп-кнопка/generation, чипы tool_call/skill_manage/др.).
+
+
+## v: 152: ответ пришёл, пока приложение закрыто — зелёная точка не гаснет на возврате
+
+- Лог: чат `f1514b3a` (BMW, «Совместимость рестовой панели…»), отправка 17:55:07, приложение скрыто
+  17:55:34, финальный ответ записан 17:56:55, возврат 18:01:31. В момент возврата старый
+  `visibilitychange` сразу делал `setSessionUnread(S.sessionId,false,{force:true})`
+  (diag `unread want:false`) и `ensureCurrentRead`/`applyBusySet` тоже могли погасить unread —
+  PATCH unread:false стирал серверную точку до того, как её успевали увидеть в списке.
+- Фикс:
+  * в `visibilitychange` запоминаем `hiddenBase` (старый `assistantFinalKey`); перед возвратом
+    ставим sid в `RESUME_UNREAD_HOLD`; после `loadSession` сравниваем новый
+    `assistantFinalKey(histMsgs)` со старым: если финал изменился — sid попадает в
+    `RESUME_UNREAD_KEEP`, unread не гасим, вызываем `refreshReadState()` (точка в списке);
+    если финал не менялся — как раньше `setSessionUnread(false)`;
+  * `ensureCurrentRead`, `applyBusySet` (busy→idle на текущем чате), `finishMark(watched)`
+    пропускают auto-read для `RESUME_UNREAD_HOLD/KEEP`;
+  * явное действие снимает keep и гасит unread как раньше: hardOpen (`loadSession` не silent),
+    клик по строке уже открытого чата, отправка сообщения (`clearResumeUnreadKeep`).
+- Тест 79: финал пришёл в фоне → возврат не шлёт unread:false, `dotClass` = `dot done`,
+  при переходе в другой чат точка ещё горит, при явном открытии чата гаснет. 493 ok.

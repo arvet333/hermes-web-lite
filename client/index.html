@@ -447,7 +447,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 151";
+const BUILD = "v: 152";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -660,7 +660,7 @@ function applyBusySet(ids){
   for (const id of prev){
     if (busy.has(id) || S.runs.has(id)) continue;
     prefetchHistCache(id);              /* работа в чате закончилась — освежить его кэш в фоне */
-    if (id === cur && chatOnScreen()){ markSeen(id); setSessionUnread(id, false, { force: true }); }
+    if (id === cur && chatOnScreen() && !resumeUnreadProtected(id)){ markSeen(id); setSessionUnread(id, false, { force: true }); }
     else { markDone(id); noteFinishedUnread(id); }
   }
   if (cur && prev.has(cur) && !busy.has(cur)){
@@ -3576,7 +3576,7 @@ async function send(){
   const live = S.runs.get(sid);
   /* watermark "прочитано" на момент отправки: если ответ придёт после закрытия
      приложения, серверный unread (last_active > last_read_at) сам покажет зелёную точку */
-  if (document.visibilityState === "visible") setSessionUnread(sid, false, { force: true });
+  if (document.visibilityState === "visible"){ clearResumeUnreadKeep(sid); setSessionUnread(sid, false, { force: true }); }
   /* Прогон идёт и есть что сказать: это не новый ход, а уточнение на ходу —
      тот же /steer, что и в телеграме. Новый прогон поверх старого не запускаем. */
   if (live && !live.done && (text || att)){ await steer(text, att); return; }
@@ -3799,6 +3799,12 @@ const UNREAD_SET = new Set();
 const READ_LAST_AT = new Map();
 const UNREAD_DIRTY = new Map();
 let UNREAD_LOADED = false;
+/* ответ пришёл, пока вкладка спала: на возврате не гасим зелёную точку текущего чата
+   автоматически — она должна быть видна в списке, пока человек сам не откроет чат */
+const RESUME_UNREAD_HOLD = new Set();   /* ждём, чем закончится загрузка после возврата */
+const RESUME_UNREAD_KEEP = new Set();   /* новый финал, пришедший в фоне, — точка остаётся */
+function resumeUnreadProtected(sid){ return !!sid && (RESUME_UNREAD_HOLD.has(sid) || RESUME_UNREAD_KEEP.has(sid)); }
+function clearResumeUnreadKeep(sid){ if (!sid) return; RESUME_UNREAD_HOLD.delete(sid); RESUME_UNREAD_KEEP.delete(sid); }
 function serverUnread(sid){
   const d = UNREAD_DIRTY.get(sid);
   if (d && Date.now() - d.at < 5000) return !!d.v;
@@ -3869,6 +3875,7 @@ function chatReadableNow(){
 function ensureCurrentRead(){
   if (!chatReadableNow()) return;
   const sid = S.sessionId;
+  if (resumeUnreadProtected(sid)) return;
   if (serverUnread(sid)) setSessionUnread(sid, false);
 }
 let readStateSoonT = 0;
@@ -3899,7 +3906,7 @@ function noteFinishedUnread(sid){
 function finishMark(sid, watched){
   if (sid === S.sessionId) clearPendingTyping();
   if (S.busy.has(sid)){ S.busy.delete(sid); if (S.busyPrev) S.busyPrev.delete(sid); }
-  if (watched){
+  if (watched && !resumeUnreadProtected(sid)){
     markSeen(sid);
     /* смотрели на экране → водарк «прочитано» на now */
     setSessionUnread(sid, false, { force: true });
@@ -4647,7 +4654,7 @@ async function loadSessionNow(id, opts){
   if (hardOpen) clearAttach();
   markCurrent();
   clearBusyMark();
-  if (hardOpen && document.visibilityState === "visible") setSessionUnread(id, false, { force: true });
+  if (hardOpen && document.visibilityState === "visible"){ clearResumeUnreadKeep(id); setSessionUnread(id, false, { force: true }); }
   /* Осознанное переключение: старый чат убираем сразу, чтобы он не висел, пока грузится новый.
      Фоновые обновления (silent) ленту не трогают вообще. */
   if (hardOpen){
@@ -5364,7 +5371,7 @@ function srowEl(s, marks, withTag){
     if (s.id === S.sessionId){      /* уже открытый чат: не перерисовываем ленту зря */
       /* клик по строке открытого чата = открыли его (шторка уже закрыта) — снять
          зелёную точку; раньше silent-перечитка её не трогала, индикатор залипал */
-      if (document.visibilityState === "visible") setSessionUnread(s.id, false, { force: true });
+      if (document.visibilityState === "visible"){ clearResumeUnreadKeep(s.id); setSessionUnread(s.id, false, { force: true }); }
       if (!S.runs.has(s.id)) loadSession(s.id, { silent: true });
       return;
     }
@@ -6242,9 +6249,32 @@ async function boot(){
          «печатает» до полной перезагрузки. forceResume — resume тоже перечитываем (кэш мог
          говорить running:false, пока мы спали). */
       if (S.sessionId){
-        loadSession(S.sessionId, { silent: true, forceResume: !!WS_API,
-          revealFinal: (hb && hb.sid === S.sessionId) ? hb : null });
-        setSessionUnread(S.sessionId, false, { force: true });
+        const visSid = S.sessionId;
+        const visHb = (hb && hb.sid === visSid) ? hb : null;
+        if (visHb) RESUME_UNREAD_HOLD.add(visSid);
+        const loadP = loadSession(visSid, { silent: true, forceResume: !!WS_API,
+          revealFinal: visHb ? visHb : null });
+        if (visHb){
+          Promise.resolve(loadP).then(() => {
+            RESUME_UNREAD_HOLD.delete(visSid);
+            if (S.sessionId !== visSid) return;
+            const nowKey = assistantFinalKey(histMsgs);
+            if (nowKey && nowKey !== visHb.key){
+              /* финал пришёл, пока приложение было закрыто: зелёная точка должна
+                 остаться в списке, пока чат явно не откроют/не нажмут на него снова */
+              RESUME_UNREAD_KEEP.add(visSid);
+              refreshReadState();
+            } else {
+              RESUME_UNREAD_KEEP.delete(visSid);
+              setSessionUnread(visSid, false, { force: true });
+            }
+          }).catch(() => {
+            RESUME_UNREAD_HOLD.delete(visSid);
+            setSessionUnread(visSid, false, { force: true });
+          });
+        } else {
+          setSessionUnread(visSid, false, { force: true });
+        }
       }
       readStateSoon();
     } else {
