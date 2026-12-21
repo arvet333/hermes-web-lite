@@ -447,7 +447,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 156";
+const BUILD = "v: 157";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -1680,7 +1680,11 @@ function revealLivePart(ctx, part, baseMs){
   try { part.el.classList.remove("fresh"); part.el.classList.add("revealHost"); } catch {}
   revealDoneText(part.el, baseMs || 0);
   part._revealed = part.el.querySelectorAll(".rw").length > 0;
-  if (!part._revealed) part._pendingReveal = true;
+  if (!part._revealed){
+    /* короткий текст не режется на куски .rw — показываем мягким появлением части */
+    try { part.el.classList.remove("revealHost"); void part.el.offsetWidth; part.el.classList.add("fresh"); } catch {}
+    part._pendingReveal = false;
+  }
   diagSend({ kind: "reveal", action: "part", sid: String((ctx && ctx.sid) || "").slice(-8),
     chars: String(part.text || "").length, rw: part.el.querySelectorAll(".rw").length, force: true });
 }
@@ -1774,6 +1778,8 @@ function maybeRevealUnseenFinal(sid){
   if ($("drawer") && $("drawer").classList.contains("open")) return false;
   const k = assistantFinalKey(histMsgs);
   if (!k || finalSeenKey(sid) === k) return false;
+  /* этот финал уже показан в лайве на экране (с раскрытием при финише) — не раскрываем заново */
+  if (liveFinalAlreadyShown(sid, histMsgs)){ markFinalSeen(sid, k); return false; }
   const lc = S.runs.get(sid);
   if (lc && !lc.done) return false;   /* идёт живой поток — историю не трогаем */
   const ok = revealLastHistoryFinal();
@@ -1790,6 +1796,30 @@ function assistantFinalKey(msgs){
     if (text) return String(m.id != null ? m.id : msgKey(m));
   }
   return "";
+}
+/* Финальный ответ, уже показанный в лайве на этом экране: если потом тот же текст приезжает
+   из истории при переоткрытии/возврате, не раскрываем его .rw второй раз. */
+const liveFinalSeenText = new Map();   /* sid -> нормализованный текст показанного финала */
+function markLiveFinalShown(sid, text){
+  const t = String(text || "").replace(/\s+/g, " ").trim();
+  if (!sid || !t) return;
+  liveFinalSeenText.set(sid, t);
+  while (liveFinalSeenText.size > 100) liveFinalSeenText.delete(liveFinalSeenText.keys().next().value);
+}
+function assistantFinalNorm(msgs){
+  for (let i = (msgs || []).length - 1; i >= 0; i--){
+    const m = msgs[i];
+    if (!m || machineryRow(m) || m.role !== "assistant") continue;
+    const raw = typeof m.content === "string" ? m.content
+      : (Array.isArray(m.content) ? m.content.map(p => p && p.text ? p.text : "").join("\n") : "");
+    const text = cleanText(raw);
+    if (text) return String(text).replace(/\s+/g, " ").trim();
+  }
+  return "";
+}
+function liveFinalAlreadyShown(sid, msgs){
+  const t = assistantFinalNorm(msgs);
+  return !!(t && liveFinalSeenText.get(sid) === t);
 }
 
 /* Чипы берём из самой истории: API отдаёт у ассистентских сообщений tool_calls, а у
@@ -3256,14 +3286,69 @@ function liveDedupeTextParts(ctx){
   return changed;
 }
 
+/* Живой текст больше НЕ перерисовывается на каждую дельту (markdown-морф всего
+   документа на каждом кадре давал рывки, особенно на больших ответах). Пока модель
+   пишет, в пузыре видны только чипы и «печатает»; накопленный текст лежит в
+   ctx.pendText. Закрытый сегмент (граница/пауза/tool) рисуется markdown один раз;
+   финальный ответ рисуется целиком в конце и красиво раскрывается кусками (.rw). */
+function liveShowTextPart(ctx, text, opts){
+  if (!ctx) return null;
+  const raw = String(text || "");
+  if (!raw.trim()) return null;
+  const o = opts || {};
+  liveDropPlaceholders(ctx);
+  ctx.parts = ctx.parts || [];
+  const _n = (x) => String(x || "").replace(/\s+/g, " ").trim();
+  const norm = _n(raw);
+  /* последняя часть — тот же/недописанный текст (replay, assistant.completed затем
+     run.completed): обновляем её на месте, второй пузырь/часть не создаём */
+  let part = ctx.parts.length ? ctx.parts[ctx.parts.length - 1] : null;
+  if (!part || part.t !== "text" || !part.el) part = null;
+  let reused = false;
+  if (part){
+    const pn = _n(part.text);
+    if (pn && (pn === norm || (norm.length >= 16 && (norm.startsWith(pn) || pn.startsWith(norm))))) reused = true;
+  }
+  if (!reused){
+    const el = document.createElement("div");
+    liveInsertBeforeTyping(ctx, el);
+    part = { t: "text", text: raw, el, done: true, ts: Date.now() / 1000 };
+    ctx.parts.push(part);
+    ctx.curToolsBox = null;
+  } else {
+    part.text = raw; part.done = true;
+  }
+  ctx.text = raw;
+  ctx.textEl = part.el;
+  const inView = textPartInView(ctx);
+  paintText(part.el, raw, true);          /* финальный рендер markdown, из кэша mdCached */
+  const reveal = o.reveal != null ? o.reveal : !!o.final;
+  if (reveal){
+    if (inView){ revealLivePart(ctx, part, 0); if (o.final) markLiveFinalShown(ctx.sid, raw); }
+    else noteTextDone(ctx, part);
+  } else if (inView){
+    try { part.el.classList.remove("fresh"); void part.el.offsetWidth; part.el.classList.add("fresh"); } catch {}
+  }
+  return part;
+}
+function liveFlushPendingText(ctx){
+  if (!ctx) return;
+  const t = String(ctx.pendText || "");
+  ctx.pendText = "";
+  if (!t.trim()) return;
+  liveShowTextPart(ctx, t, { final: false });
+  if (textPartInView(ctx)) scrollBottom();
+}
 function liveFinalPaint(ctx){
   if (!ctx) return;
-  const p = liveLastTextPart(ctx);
-  if (p && ctx.text){ p.text = ctx.text; p.done = true; paintText(p.el, ctx.text, true); noteTextDone(ctx, p); }
-  else if (p){ p.done = true; paintText(p.el, p.text, true); noteTextDone(ctx, p); }
-  else if (ctx.text) {
-    const np = liveNewTextPart(ctx); np.text = ctx.text; np.done = true; paintText(np.el, ctx.text, true); noteTextDone(ctx, np);
+  const pend = String(ctx.pendText || "");
+  if (pend.trim()){
+    ctx.pendText = "";
+    liveShowTextPart(ctx, pend, { final: true });
+    return;
   }
+  const p = liveLastTextPart(ctx);
+  if (p && p.text && p.el) paintText(p.el, p.text, true);
 }
 
 async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
@@ -3290,13 +3375,10 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
   textEl = ctx.textEl || textEl; toolsEl = ctx.toolsEl || toolsEl; typingEl = ctx.typingEl || typingEl;
 
   const reader = res.body.getReader(); const dec = new TextDecoder();
-  let buf = "", painted = 0, gotDelta = !!ctx.text;
+  let buf = "";
 
-  /* переподключение: уже нарисованное остаётся; точки — если сейчас не идёт текст */
-  if (ctx.text || (ctx.parts && ctx.parts.length)){
-    const lp = liveLastTextPart(ctx);
-    if (lp && !lp.done) paintText(lp.el, lp.text, false);
-  }
+  /* переподключение: недописанный текст лежит в ctx.pendText и на экран не выводится
+     (показываем готовые сегменты и финал), точки «печатает» остаются */
   liveSetTyping(ctx, true);
 
   while (true){
@@ -3322,33 +3404,19 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
       if (ev.execution_generation !== undefined) ctx.gen = ev.execution_generation;
 
       if (event === "message.delta"){
-        if (ev.delta == null){ liveCloseText(ctx); continue; }   /* граница сегмента (null text) */
-        if (!gotDelta) gotDelta = true;
-        let part = liveNewTextPart(ctx);
-        liveSetTyping(ctx, false);      /* пошёл текст — точки убираем */
-        part.text += ev.delta || "";
-        ctx.text = part.text;
-        const now = Date.now();
-        if (now - painted > 55){
-          painted = now;
-          if (liveDedupeTextParts(ctx) && part.el && !part.el.isConnected){
-            /* после схлопывания живём в оставшейся части */
-            part = ctx.curTextPart || part;
-            ctx.text = part.text;
-          }
-          paintText(part.el, part.text, false); scrollBottom();
-        }
+        if (ev.delta == null){ liveFlushPendingText(ctx); continue; }   /* граница сегмента (null text) */
+        const d = ev.delta || "";
+        if (!d) continue;
+        /* текст копим, на экран — только когда сегмент/ответ готов */
+        ctx.pendText = (ctx.pendText || "") + d;
+        ctx.text = ctx.pendText;
       } else if (event === "message.interim"){
-        /* промежуточный комментарий модели: если стримился — просто закрываем текстовую часть,
-           если нет — дописываем его текст в часть и закрываем */
+        /* промежуточный комментарий модели: граница сегмента; готовый текст показываем */
         const t = String(ev.text || "");
-        if (!ev.streamed && t){
-          const part = liveNewTextPart(ctx);
-          part.text += t; ctx.text = part.text;
-        }
-        liveCloseText(ctx);
+        if (!ev.streamed && t){ ctx.pendText = (ctx.pendText || "") + t; ctx.text = ctx.pendText; }
+        liveFlushPendingText(ctx);
       } else if (event === "tool.started"){
-        liveCloseText(ctx);   /* текст до вызова — отдельная часть, чипы идут ПОСЛЕ неё */
+        liveFlushPendingText(ctx);   /* текст до вызова — отдельная часть, чипы идут ПОСЛЕ неё */
         const tid = String(ev.toolId || "");
         if (tid){ ctx.toolIds = ctx.toolIds || new Set(); if (ctx.toolIds.has(tid)) continue; ctx.toolIds.add(tid); }
         const box = liveToolsBox(ctx);
@@ -3388,10 +3456,10 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
         liveSetTyping(ctx, true);   /* инструмент отработал — модель думает дальше */
       } else if (event === "assistant.completed"){
         if (ev.content){
-          const part = liveNewTextPart(ctx);
-          part.text = ev.content; part.done = true;
+          ctx.pendText = "";
+          liveShowTextPart(ctx, ev.content, { final: true });
           ctx.text = ev.content; ctx.textBase = 0;
-          paintText(part.el, ctx.text, true); noteTextDone(ctx, part); liveCloseText(ctx); scrollBottom();
+          scrollBottom();
         }
       } else if (event === "clarify.request"){
         approvalCard(ctx, runId, ev, "clarify");
@@ -3399,47 +3467,22 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
         approvalCard(ctx, runId, ev, "approval");
       } else if (RUN_TERMINAL_EVENTS.has(event)){
         /* run.completed несёт output — готовый финальный текст, последний источник правды.
-           Кладём его в ПОСЛЕДНЮЮ текстовую часть (или новую), не трогая комментарии выше. */
+           Рисуем его ОДИН раз в конце (markdown), с красивым раскрытием кусками; недописанные
+           дельты, которые копились в pendText, заменяет output. */
         const out = typeof ev.output === "string" ? ev.output : "";
+        const pend = String(ctx.pendText || "");
         ctx.runEnded = true;
         ctx.terminalEvent = event;
-        liveDedupeTextParts(ctx);
-        /* если поток стримил этот же текст в открытую часть — заменяем его ТАМ; иначе
-           закрываем комментарий и добавляем ответ новой частью (иначе был дубль ответа:
-           старая часть с тем же текстом + новая — до перечитки истории) */
-        const open = ctx.curTextPart;
-        const _n = (x) => String(x || "").replace(/\s+/g, " ").trim();
-        const same = !!(out && open && _n(open.text)
-          && (_n(open.text) === _n(out) || _n(out).startsWith(_n(open.text)) || _n(open.text).startsWith(_n(out))));
-        if (same){
-          open.text = out; open.done = true;
-          ctx.text = out; ctx.textBase = 0;
-          paintText(open.el, out, true);
-          noteTextDone(ctx, open);
-          ctx.curTextPart = null; ctx.curToolsBox = null;
+        ctx.pendText = "";
+        if (out || pend.trim()){
+          const finalText = out || pend;
+          /* финальный ответ рисуем markdown один раз и красиво раскрываем кусками .rw */
+          liveShowTextPart(ctx, finalText, { final: true });
+          ctx.text = finalText; ctx.textBase = 0;
         } else {
-          liveCloseText(ctx);
-          if (out){
-            /* финальный текст уже мог прийти в пузырь из истории (wsSync слил
-               записанный шаг) — не добавляем второй такой же текстовой части */
-            const lastT = liveLastTextPart(ctx);
-            if (lastT && _n(lastT.text) && _n(lastT.text) === _n(out)){
-              lastT.text = out; lastT.done = true;
-              ctx.text = out; ctx.textBase = 0;
-              paintText(lastT.el, out, true);
-              noteTextDone(ctx, lastT);
-            } else {
-              const part = liveCurOrNewTextPart(ctx);
-              part.text = out; part.done = true;
-              ctx.text = out; ctx.textBase = 0;
-              paintText(part.el, out, true);
-              noteTextDone(ctx, part);
-              ctx.curTextPart = null;
-            }
-          } else {
-            const p = liveLastTextPart(ctx);
-            if (p){ ctx.text = p.text; paintText(p.el, p.text, true); }
-          }
+          /* отмена/пустой финал: просто доводим уже показанный текст, не анимируя его заново */
+          const lp = liveLastTextPart(ctx);
+          if (lp && lp.text && lp.el) paintText(lp.el, lp.text, true);
         }
         if (typingEl) typingEl.remove(); else if (ctx.typingEl && ctx.typingEl.parentNode) ctx.typingEl.remove();
         scrollBottom();
@@ -3447,9 +3490,9 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
       }
     }
   }
-  /* Тишина в потоке — это нормально (холодный старт ~50 с, долгий инструмент). Текст
-     остаётся простым до терминального события; markdown рисует вызывающая сторона. */
-  if (typingEl && ctx.text) typingEl.remove();
+  /* Поток закрылся без терминального события (обрыв/сон): недописанный текст на экран не
+     торопимся выводить — его либо заменит финал, либо launchRun/attachRun покажет в конце.
+     Точки «печатает» остаются до финала. */
 }
 const ICON_STOP = '<svg viewBox="0 0 24 24"><rect x="6.5" y="6.5" width="11" height="11" rx="2.6"/></svg>';
 const ICON_SEND = '<svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>';
@@ -5062,6 +5105,10 @@ async function loadSessionNow(id, opts){
   if (revealFinal && S.sessionId === id && document.visibilityState === "visible"){
     const nk = assistantFinalKey(histMsgs);
     if (nk && nk !== revealFinal.key){
+      if (liveFinalAlreadyShown(id, histMsgs)){
+        /* финал уже был показан в лайве до ухода в фон — второй раз не анимируем */
+        markFinalSeen(id, nk);
+      } else {
       const lc = S.runs.get(id);
       const liveDonePart = lc && !lc.done
         ? [...(lc.parts || [])].reverse().find(p => p && p.t === "text" && p.done && p.text && p.el && p.el.isConnected)
@@ -5079,6 +5126,7 @@ async function loadSessionNow(id, opts){
           oldKey: String(revealFinal.key || ""), newKey: String(nk || ""), force: true });
       } else {
         if (revealLastHistoryFinal()) markFinalSeen(id, nk);
+      }
       }
     }
   }

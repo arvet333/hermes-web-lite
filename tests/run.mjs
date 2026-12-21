@@ -487,9 +487,9 @@ async function s6_midrun_rerender() {
   await sleep(600);
   const agents = [...win.document.querySelectorAll("#log .msg.agent")];
   const texts = agents.map(a => a.textContent.replace(/\s+/g, " ").trim());
-  check(texts.filter(t => t.includes("новый ответ")).length <= 1, "живой текст не задвоился", texts);
-  check(win.eval("!!(S.runs.get(S.sessionId) && S.runs.get(S.sessionId).textEl && S.runs.get(S.sessionId).textEl.isConnected)"),
-    "поток пишет в подключённый элемент");
+  check(texts.filter(t => t.includes("новый ответ")).length === 0, "недописанный текст в ленту не выводится (ждём финал)", texts);
+  check(win.eval("!!(S.runs.get(S.sessionId) && String(S.runs.get(S.sessionId).pendText || '').includes('новый ответ'))"),
+    "текст копится в буфере живого пузыря до терминального события");
   dom.window.close();
 }
 
@@ -957,7 +957,8 @@ async function s20_foreign_turn_streams() {
   const chip = doc.querySelector("#log .chip");
   check(!!chip && chip.textContent.includes("terminal") && chip.querySelector(".pv").textContent.includes("ls -la"),
     "чип инструмента виден на лету (не после конца хода)", chip && chip.textContent);
-  check(doc.getElementById("log").textContent.includes("смотрю файлы"), "текст ответа стримится в ленту");
+  check(!doc.getElementById("log").textContent.includes("смотрю файлы"), "недописанный текст не стримится в ленту (ждём финал)");
+  check(win.eval("String((S.runs.get('f1')||{}).pendText || '')").includes("смотрю файлы"), "накопленный текст лежит в буфере хода");
   /* тихая перечитка подтянула сообщение с телефона в ленту (как у официального: новый
      user-месседж виден сразу), при этом живой пузырь и его текст на месте */
   check((doc.getElementById("log").textContent.match(/вопрос с телефона/g) || []).length === 1,
@@ -1140,12 +1141,16 @@ async function s23_live_parts_and_segment_sync() {
   await sleep(120);
   emit({ type: "message.delta", seq: 7, payload: { text: "ответ" } });
   await sleep(450);
-  const bubble = () => [...doc.querySelectorAll("#log .msg.agent")].find(a => (a.textContent || "").includes("теперь"));
-  const kids = () => bubble() ? [...bubble().children].map(c => c.className === "tools" ? "tools" : "txt") : [];
-  check(JSON.stringify(kids()) === JSON.stringify(["txt","tools","txt"]), "части в хронологическом порядке: текст → чипы → текст", kids());
-  check(bubble().querySelectorAll(".chip").length === 1 && !!bubble().querySelector(".chip .tick"), "чип с ✓ между текстами");
-  check(bubble().children[0].textContent.includes("сначала подумаю") && bubble().children[2].textContent.includes("теперь ответ"),
-    "тексты до и после чипов на месте", [...bubble().children].map(c => c.textContent.slice(0, 20)));
+  const bubble = () => [...doc.querySelectorAll("#log .msg.agent")].find(a => (a.textContent || "").includes("сначала подумаю"));
+  const kids = () => bubble() ? [...bubble().children].map(c => c.className === "tools" ? "tools" : (c.className || "").includes("typing") ? "typing" : "txt") : [];
+  /* новый режим: пока модель пишет, текст не выводится; закрытый сегмент (до tool.start) — показан */
+  check(JSON.stringify(kids()) === JSON.stringify(["txt","tools","typing"]), "комментарий до чипа → чипы → «печатает» (недописанный второй текст скрыт)", kids());
+  check(bubble().querySelectorAll(".chip").length === 1 && !!bubble().querySelector(".chip .tick"), "чип с ✓ между комментариями");
+  check(bubble().children[0].textContent.includes("сначала подумаю"), "закрытый комментарий показан markdown");
+  check(!doc.getElementById("log").textContent.includes("теперь ответ"), "недописанный текст после инструмента на экран не выведен");
+  check(win.eval("String((S.runs.get('p2')||{}).pendText || '')") === "теперь ответ", "он копится в буфере хода",
+    win.eval("String((S.runs.get('p2')||{}).pendText || '')"));
+  check(!!bubble().querySelector(".typing"), "пока модель пишет — «печатает» виден");
 
   /* перечитка истории, пока ход идёт: первый шаг уже в базе (текст + k1) — сливается без дублей */
   const nowS = Date.now() / 1000;
@@ -1154,26 +1159,27 @@ async function s23_live_parts_and_segment_sync() {
   srv.addMsg("p2", { id: 11, role: "tool", tool_call_id: "k1", tool_name: "terminal", content: '{"output":"ok"}', timestamp: nowS - 1.5 });
   await ev(dom, "loadSession('p2', {silent: true})");
   await sleep(400);
-  check(JSON.stringify(kids()) === JSON.stringify(["txt","tools","txt"]), "после слияния дубля нет (те же три части)", kids());
+  check(JSON.stringify(kids()) === JSON.stringify(["txt","tools","typing"]), "после слияния дубля нет (те же части)", kids());
   check((doc.getElementById("log").textContent.match(/сначала подумаю/g) || []).length === 1, "«сначала подумаю» один раз");
   check(bubble().querySelectorAll(".chip").length === 1, "чип k1 не задублировался", bubble().querySelectorAll(".chip").length);
-  check(bubble().children[0].textContent.includes("сначала подумаю") && bubble().children[2].textContent.includes("теперь ответ"),
-    "порядок сохранён после слияния", [...bubble().children].map(c => c.textContent.slice(0, 20)));
+  check(bubble().children[0].textContent.includes("сначала подумаю"), "порядок сохранён после слияния");
+  check(win.eval("String((S.runs.get('p2')||{}).pendText || '')") === "теперь ответ", "буфер с недописанным текстом не сброшен перечиткой");
 
-  /* финал приходит в последнюю (открытую) текстовую часть */
-  /* «печатает»: виден пока идёт работа без потока текста (инструмент/пауза), скрыт во время текста */
-  check(!!bubble().querySelector(".typing") === false, "во время потока текста точек «печатает» нет");
+  /* новый tool.start — граница сегмента: накопленный «теперь ответ» показывается и закрывается */
   emit({ type: "tool.start", seq: 9, payload: { tool_id: "k2", name: "terminal", context: "pwd", args: {} } });
   emit({ type: "tool.complete", seq: 10, payload: { tool_id: "k2", name: "terminal", is_error: false } });
   await sleep(120);
+  check(JSON.stringify(kids()) === JSON.stringify(["txt","tools","txt","tools","typing"]), "закрытый текст «теперь ответ» появился перед вторым чипом, «печатает» в конце", kids());
   check(!!bubble().querySelector(".typing"), "между шагами (инструмент отработал, модель думает) — точки «печатает» есть");
   emit({ type: "message.delta", seq: 11, payload: { text: "ещё текст" } });
   await sleep(100);
-  check(!bubble().querySelector(".typing"), "пошёл текст — точки снова убраны");
+  check(!!bubble().querySelector(".typing") && !doc.getElementById("log").textContent.includes("ещё текст"),
+    "недописанный текст не выводится, «печатает» остаётся");
 
   emit({ type: "message.complete", seq: 12, payload: { text: "Финальный ответ", status: "complete" } });
   await sleep(350);
   check(doc.getElementById("log").textContent.includes("Финальный ответ"), "финальный текст в пузыре");
+  check(!doc.getElementById("log").textContent.includes("ещё текст"), "недописанные дельты заменены финальным output");
   check(!bubble() || !bubble().querySelector(".typing"), "после финала точек нет");
   dom.window.close();
 }
@@ -1258,7 +1264,9 @@ async function s25_resume_adopt_single_turn_bubble() {
   gw.emit({ session_id: "r1", admission_id: "admR", execution_generation: 5, seq: 1, type: "message.start", payload: {} });
   gw.emit({ session_id: "r1", admission_id: "admR", execution_generation: 5, seq: 2, type: "message.delta", payload: { text: "продолжаю" } });
   await sleep(200);
-  check(liveB.textContent.includes("продолжаю") && !liveB.querySelector(".typing"), "дельта дописалась в тот же пузырь, «печатает» скрыт");
+  check(!liveB.textContent.includes("продолжаю") && !!liveB.querySelector(".typing")
+    && win.eval("String((S.runs.get('r1')||{}).pendText || '')") === "продолжаю",
+    "недописанная дельта скрыта и копится в буфере, «печатает» остаётся");
   dom.window.close();
 }
 
@@ -1363,10 +1371,14 @@ async function s28_typing_in_tool_only_chain() {
   check(!!live() && !!live().querySelector(".typing"), "второй инструмент подряд — «печатает» не пропал");
   emit({ type: "message.delta", seq: 5, payload: { text: "думаю" } });
   await sleep(150);
-  check(!!live() && !live().querySelector(".typing") && live().textContent.includes("думаю"), "пошёл текст — точки скрыты");
+  check(!!live() && !!live().querySelector(".typing") && !live().textContent.includes("думаю"),
+    "недописанный текст скрыт, «печатает» остаётся");
+  check(win.eval("String((S.runs.get('t1')||{}).pendText || '')") === "думаю", "текст копится в буфере хода");
   emit({ type: "message.complete", seq: 6, payload: { text: "готово", status: "complete" } });
   await sleep(200);
   check(!doc.querySelector("#log .typing"), "финал — точек нет");
+  check(doc.getElementById("log").textContent.includes("готово") && !doc.getElementById("log").textContent.includes("думаю"),
+    "финал показан, недописанный буфер заменён output");
   dom.window.close();
 }
 
@@ -1623,7 +1635,8 @@ async function s37_catchup_missed_events_and_typing() {
   check(!!doc.querySelector("#log .msg.agent .typing"), "в идущем чате «печатает» есть сразу");
   gw.emit({ session_id: "rb", admission_id: "admR", execution_generation: 5, seq: 1, type: "message.delta", payload: { text: "част" } });
   await sleep(200);
-  check(doc.getElementById("log").textContent.includes("част") && !doc.querySelector("#log .msg.agent .typing"), "пошёл текст — точки скрыты");
+  check(!doc.getElementById("log").textContent.includes("част") && !!doc.querySelector("#log .msg.agent .typing"),
+    "недописанный текст скрыт, «печатает» виден");
   await win.eval("loadSession('ra')"); await sleep(400);
   gw.sinceFor = (params) => {
     if (params.session_id !== "rb" || params.last_seen >= 2) return { events: [] };
@@ -1913,10 +1926,11 @@ async function s44_typing_after_missed_tool_event_with_open_text() {
     prefillLocalStorage: { hl_session: "wake2", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" }, beforeParse: gw.install });
   const win = W(dom), doc = win.document;
   await sleep(700);
-  /* началось текстовое пояснение (часть открыта, точки скрыты) */
+  /* началось текстовое пояснение: в лайве оно не выводится, пока не закрыто границей/финалом */
   gw.emit({ session_id: "wake2", admission_id: "admW2", execution_generation: 5, seq: 1, type: "message.delta", payload: { text: "сейчас проверю" } });
   await sleep(150);
-  check(doc.getElementById("log").textContent.includes("сейчас проверю") && !doc.querySelector("#log .msg.agent .typing"), "текст стримится, точек нет (как надо)");
+  check(!doc.getElementById("log").textContent.includes("сейчас проверю") && !!doc.querySelector("#log .msg.agent .typing"),
+    "недописанный текст скрыт, «печатает» виден");
   /* пока спали, модель уже вызвала инструмент (в базе строка assistant с tool_calls без текста) */
   const ts = Math.floor(Date.now() / 1000) + 5;
   srv.addMsg("wake2", { id: 10, role: "assistant", content: "", timestamp: ts,
@@ -1927,7 +1941,9 @@ async function s44_typing_after_missed_tool_event_with_open_text() {
   const live = [...doc.querySelectorAll("#log .msg.agent")].pop();
   check(!!live.querySelectorAll(".chip").length && live.querySelectorAll(".chip").length === 1, "тулкол догружен в живой пузырь");
   check(!!live.querySelector(".typing"), "«печатает» вернулся (устаревшая открытая текстовая часть закрыта)");
-  check((live.textContent.match(/сейчас проверю/g) || []).length === 1, "текст не размножился");
+  check(!live.textContent.includes("сейчас проверю")
+    && win.eval("String((S.runs.get('wake2')||{}).pendText || '')").includes("сейчас проверю"),
+    "недописанный текст остался в буфере, а не задвоился в DOM");
   dom.window.close();
 }
 
@@ -3771,8 +3787,108 @@ async function s83_details_open_survives_soft_history_update() {
   dom.window.close();
 }
 
+async function s84_live_answer_deferred_and_revealed_on_finish() {
+  console.log("\n84. живой ответ не выводится по дельтам: markdown рисуется один раз в конце и красиво раскрывается (.rw)");
+  const srv = makeServer();
+  srv.addSession("st84", "Чат стрима", { source: "telegram" });
+  srv.addMsg("st84", { id: 1, role: "user", content: "расскажи", timestamp: 1000 });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "st84", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" }, beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  const emit = (ev) => gw.emit(Object.assign({ session_id: "st84", admission_id: "adm84", execution_generation: 5 }, ev));
+  win.eval("window.__pc = 0; const __mp84 = marked.parse; marked.parse = function(){ window.__pc++; return __mp84.apply(this, arguments); };");
+  const finalMd = "## Итог\n\n**Готово**: проверил все шаги, данные совпали, можно пользоваться дальше спокойно.";
+  emit({ type: "message.start", seq: 1, payload: {} });
+  const chunks = ["## Итог\n\n", "**Готово**: проверил ", "все шаги, данные совпали, ", "можно пользоваться дальше спокойно."];
+  let sq = 2;
+  for (const c of chunks){ emit({ type: "message.delta", seq: sq++, payload: { text: c } }); await sleep(70); }
+  await sleep(250);
+  const mid = JSON.parse(win.eval(`JSON.stringify({
+    text: document.getElementById("log").textContent,
+    typing: document.querySelectorAll("#log .msg.agent .typing").length,
+    parse: window.__pc,
+    agents: document.querySelectorAll("#log .msg.agent").length,
+    pend: String((S.runs.get("st84") || {}).pendText || "")
+  })`));
+  check(!mid.text.includes("Готово") && !mid.text.includes("Итог"), "во время генерации текст в ленту не выводится", mid.text.slice(-40));
+  check(mid.typing === 1, "«печатает» виден всё время генерации", mid.typing);
+  check(mid.parse === 0, "markdown на дельтах не парсится вообще", mid.parse);
+  check(mid.pend === chunks.join(""), "текст целиком копится в буфере хода");
+  check(mid.agents === 1, "один живой пузырь");
+  emit({ type: "message.complete", seq: sq++, payload: { text: finalMd, status: "complete" } });
+  await sleep(400);
+  const fin = JSON.parse(win.eval(`JSON.stringify({
+    text: document.getElementById("log").textContent,
+    strong: !!document.querySelector("#log .msg.agent strong"),
+    h2: !!document.querySelector("#log .msg.agent h2"),
+    rw: document.querySelectorAll("#log .msg.agent .rw").length,
+    delays: [...document.querySelectorAll("#log .msg.agent .rw")].map(e => parseFloat(e.style.animationDelay) || 0),
+    typing: document.querySelectorAll("#log #log .typing, #log .typing").length,
+    parse: window.__pc,
+    agents: document.querySelectorAll("#log .msg.agent").length
+  })`));
+  check(fin.text.includes("Готово") && fin.text.includes("проверил все шаги"), "готовый ответ появился после финала");
+  check(fin.strong && fin.h2, "markdown отрисован (жирный и заголовок)", fin);
+  check(fin.rw >= 3, "длинный ответ раскрывается кусками .rw", fin.rw);
+  check(fin.delays.every((v, i) => i === 0 || v >= fin.delays[i - 1]) && new Set(fin.delays).size >= 2,
+    "задержки .rw растут (эффект дописывания)", fin.delays);
+  check(fin.parse === 1, "markdown всего ответа распарсен ровно один раз (в конце, из кэша)", fin.parse);
+  check(fin.typing === 0, "после финала «печатает» нет");
+  check(fin.agents === 1, "один пузырь без дублей");
+  dom.window.close();
+}
+
+async function s85_live_final_not_revealed_again_on_return() {
+  console.log("\n85. финал, показанный в лайве, при переходе в другой чат и возврате не раскрывается .rw второй раз");
+  const srv = makeServer();
+  srv.addSession("live85", "Живой чат");
+  srv.addMsg("live85", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
+  srv.addSession("cur85", "Другой");
+  srv.addMsg("cur85", { id: 1, role: "user", content: "привет", timestamp: 1100 });
+  srv.addMsg("cur85", { id: 2, role: "assistant", content: "ответ в другом", timestamp: 1101 });
+  const finalDir = "Готово: проверил все шаги, данные совпали, можно пользоваться дальше спокойно.";
+  srv.onRun = (run) => {
+    run.frames = [
+      { event: "run.started", run_id: run.id, seq: 1 },
+      { event: "message.delta", run_id: run.id, seq: 2, delta: "Готово: проверил все шаги, " },
+      { event: "message.delta", run_id: run.id, seq: 3, delta: "данные совпали, можно пользоваться дальше спокойно." },
+      { event: "run.completed", run_id: run.id, seq: 4, output: finalDir, session_id: run.session_id },
+    ];
+    run.status = "completed";
+  };
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "live85", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(500);
+  doc.getElementById("input").textContent = "скажи итог";
+  doc.getElementById("input").dispatchEvent(new win.Event("input", { bubbles: true }));
+  await win.eval("send()");
+  await sleep(700);
+  check(doc.querySelectorAll("#log .msg.agent .rw").length > 0, "в лайве финал раскрыт кусками .rw", doc.querySelectorAll("#log .msg.agent .rw").length);
+  check(doc.getElementById("log").textContent.includes("проверил все шаги"), "финал в ленте");
+  /* сервер записал ход в базу */
+  const nowS = Date.now() / 1000;
+  srv.addMsg("live85", { id: 20, role: "user", content: "скажи итог", timestamp: nowS });
+  srv.addMsg("live85", { id: 21, role: "assistant", content: finalDir, timestamp: nowS + 0.1 });
+  await win.eval("loadSession('cur85')"); await sleep(500);
+  check(doc.getElementById("log").textContent.includes("ответ в другом"), "перешли в другой чат");
+  await win.eval("loadSession('live85')"); await sleep(600);
+  const res = JSON.parse(win.eval(`JSON.stringify({
+    text: document.getElementById("log").textContent,
+    rw: document.querySelectorAll("#log .msg.agent .rw").length,
+    seen: (() => { try { return JSON.parse(localStorage.getItem("hl_final_seen") || "{}").live85 || null; } catch { return null; } })()
+  })`));
+  check(res.text.includes("Готово: проверил все шаги"), "финал из истории на месте");
+  check(res.rw === 0, "повторного .rw-раскрытия при возврате нет", res.rw);
+  check(res.seen === "21", "финал помечен просмотренным (id из истории)", res.seen);
+  dom.window.close();
+}
+
 (async () => {
   await s80_open_chat_first_time_after_final_reveals();
+  await s84_live_answer_deferred_and_revealed_on_finish();
+  await s85_live_final_not_revealed_again_on_return();
   await s81_markdown_cache_no_reparse();
   await s82_rw_spans_survive_soft_history_update();
   await s83_details_open_survives_soft_history_update();
