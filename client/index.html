@@ -450,7 +450,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 163";
+const BUILD = "v: 164";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -3042,9 +3042,10 @@ function renderHistory(msgs, animate, more, why){
       log.replaceChildren(frag);
     }
     try { (window.__hlRenderLog = window.__hlRenderLog || []).push({ t: Date.now(), sid: S.sessionId, full: true, old: 0, newer: newHist.length, keptLive: !!liveKept }); if (window.__hlRenderLog.length > 80) window.__hlRenderLog.shift(); } catch {}
-    /* пузыри истории въезжают каждый со своей стороны (как раньше) при переключении
-       чата; на boot и при фоновой сборке не трогаем */
-    if (!booting && (animate || why === "cache") && newHist.length) popHistoryBubbles(newHist);
+    /* пузыри истории въезжают каждый со своей стороны (как раньше) только когда лента
+       собрана с сервера (пустой экран → история): с кэша чат показывается мгновенно и
+       без анимаций; boot и фоновую сборку тоже не трогаем */
+    if (!booting && animate && newHist.length) popHistoryBubbles(newHist);
     if (!booting) diagSend({ kind: "render", full: true, old: 0, newer: newHist.length, keptLive: !!liveKept, anim: !!(animate), hadAnyMsg, why: why || "", stack: shortStack(3), force: true });
   } else {
     prevScrollTop = log.scrollTop; prevScrollH = log.scrollHeight;

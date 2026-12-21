@@ -4302,18 +4302,18 @@ async function s96_history_bubbles_pop_from_sides_on_chat_switch() {
     origUser: (() => { const u = document.querySelector('#log .msg.user'); return u ? getComputedStyle(u).transformOrigin : ''; })(),
     origAgent: (() => { const a = document.querySelector('#log .msg.agent'); return a ? getComputedStyle(a).transformOrigin : ''; })()
   })`));
-  check(first.pops >= 4 && first.msgs >= 4, "при открытии чата пузыри истории получили .pop", first);
+  check(first.pops >= 4 && first.msgs >= 4, "при открытии чата с сервера пузыри истории получили .pop", first);
   check(first.user >= 2 && first.agent >= 2, "pop и у user, и у agent", first);
   check(first.origUser !== first.origAgent && !!first.origUser && !!first.origAgent,
     "origin разный: agent слева-снизу, user справа-снизу", [first.origAgent, first.origUser]);
   await sleep(900);
   check(doc.querySelectorAll("#log .msg.pop").length === 0, "класс .pop снят после анимации (не переигрывает при возврате)");
-  /* переключение назад в кэшированный cur96 — тоже мягкий pop истории, без пересоздания живых */
+  /* возврат в кэшированный cur96 — без анимаций: показывается сразу */
   await win.eval("loadSession('cur96'); 1");
-  await sleep(120);
+  await sleep(60);
   const back = JSON.parse(win.eval(`JSON.stringify({ pops: document.querySelectorAll('#log .msg.pop').length,
     msgs: document.querySelectorAll('#log .msg').length })`));
-  check(back.pops >= 2 && back.pops === back.msgs, "возврат в кэшированный чат тоже показывает пузыри с pop", back);
+  check(back.msgs >= 2 && back.pops === 0, "кэшированный чат показывается мгновенно и без pop-анимации", back);
   dom.window.close();
 }
 
