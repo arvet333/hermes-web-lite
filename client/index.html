@@ -447,7 +447,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 152";
+const BUILD = "v: 153";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -1636,7 +1636,10 @@ function maybeRevealFinalOnFinish(ctx){
     if (!part) return false;
     revealLivePart(ctx, part, 0);
     const rw = part.el.querySelectorAll(".rw").length;
-    if (rw){ ctx._revealFinalOnDone = false; ctx._revealFinalShown = true; }
+    if (rw){
+      ctx._revealFinalOnDone = false; ctx._revealFinalShown = true;
+      if (ctx._revealFinalKey) markFinalSeen(ctx.sid, ctx._revealFinalKey);
+    }
     return rw > 0;
   } catch { return false; }
 }
@@ -1708,7 +1711,6 @@ function revealLastHistoryFinal(){
       const target = parts[parts.length - 1];
       if (!target) continue;
       if (target._revealing) return false;
-      target.classList.add("revealHost");
       revealDoneText(target, 0);
       diagSend({ kind: "reveal", action: "history", chars: String(target.textContent || "").length,
         rw: target.querySelectorAll(".rw").length, force: true });
@@ -1716,6 +1718,38 @@ function revealLastHistoryFinal(){
     }
   } catch {}
   return false;
+}
+/* какой финальный ответ уже видели на этом устройстве (по сессии) — чтобы .rw
+   раскрывался только при первом открытии после нового финала, а не каждый раз */
+const FINAL_SEEN_LS = "hl_final_seen";
+function loadFinalSeen(){
+  try { const o = JSON.parse(localStorage.getItem(FINAL_SEEN_LS) || "{}"); return (o && typeof o === "object") ? o : {}; }
+  catch { return {}; }
+}
+function finalSeenKey(sid){
+  const o = loadFinalSeen();
+  return Object.prototype.hasOwnProperty.call(o, sid) ? String(o[sid]) : null;
+}
+function markFinalSeen(sid, key){
+  if (!sid || !key) return;
+  try {
+    const o = loadFinalSeen();
+    o[sid] = String(key);
+    const ks = Object.keys(o);
+    while (ks.length > 400) delete o[ks.shift()];
+    localStorage.setItem(FINAL_SEEN_LS, JSON.stringify(o));
+  } catch {}
+}
+function maybeRevealUnseenFinal(sid){
+  if (!sid || S.sessionId !== sid || document.visibilityState !== "visible") return false;
+  if ($("drawer") && $("drawer").classList.contains("open")) return false;
+  const k = assistantFinalKey(histMsgs);
+  if (!k || finalSeenKey(sid) === k) return false;
+  const lc = S.runs.get(sid);
+  if (lc && !lc.done) return false;   /* идёт живой поток — историю не трогаем */
+  const ok = revealLastHistoryFinal();
+  if (ok) markFinalSeen(sid, k);
+  return ok;
 }
 function assistantFinalKey(msgs){
   for (let i = (msgs || []).length - 1; i >= 0; i--){
@@ -4937,17 +4971,32 @@ async function loadSessionNow(id, opts){
         lc._revealFinalOnDone = true; lc._revealFinalKey = nk;
         if (!liveDonePart.el._revealing || !liveDonePart.el.querySelectorAll(".rw").length)
           revealLivePart(lc, liveDonePart, 0);
-        if (liveDonePart.el.querySelectorAll(".rw").length) lc._revealFinalShown = true;
+        if (liveDonePart.el.querySelectorAll(".rw").length){ lc._revealFinalShown = true; markFinalSeen(id, nk); }
       } else if (lc && !lc.done){
         /* ход ещё числится у нас (события финиша придут после возврата/реконнекта):
            не раскрываем старую историю — вооружаем финал живого пузыря */
-        lc._revealFinalOnDone = true;
+        lc._revealFinalOnDone = true; lc._revealFinalKey = nk;
         diagSend({ kind: "reveal", action: "armed", sid: String(id || "").slice(-8),
           oldKey: String(revealFinal.key || ""), newKey: String(nk || ""), force: true });
       } else {
-        revealLastHistoryFinal();
+        if (revealLastHistoryFinal()) markFinalSeen(id, nk);
       }
     }
+  }
+  /* Открыли чат из списка впервые после того, как там закончился новый ответ:
+     раскрываем финал построчно (раньше revealFinal был только на возврате из фона
+     для текущего чата, поэтому при переключении текст просто появлялся на месте). */
+  if (hardOpen){
+    if (booting){
+      /* первичная загрузка страницы: старый финал не анимируем, только помечаем виденным */
+      const _fkBoot = assistantFinalKey(histMsgs);
+      if (_fkBoot) markFinalSeen(id, _fkBoot);
+    } else maybeRevealUnseenFinal(id);
+  } else if (S.sessionId === id && document.visibilityState === "visible"
+      && !(revealFinal && assistantFinalKey(histMsgs) !== revealFinal.key)){
+    const _lcSeen = S.runs.get(id);
+    const _fkSeen = assistantFinalKey(histMsgs);
+    if (_fkSeen && !(_lcSeen && !_lcSeen.done)) markFinalSeen(id, _fkSeen);
   }
   updateSendButton();
   /* ответы/вопросы, ждущие ответа: resume отдаёт prompts (событийные local/gui) и

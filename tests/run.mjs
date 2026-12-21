@@ -3599,7 +3599,49 @@ async function s79_final_while_hidden_keeps_unread_dot() {
   dom.window.close();
 }
 
+async function s80_open_chat_first_time_after_final_reveals() {
+  console.log("\n80. открыл чат из списка впервые после нового финального ответа — текст раскрывается кусками .rw; повторно уже без анимации");
+  const srv = makeServer();
+  srv.addSession("cur80", "Текущий", { source: "local" });
+  srv.addMsg("cur80", { id: 1, role: "user", content: "старый вопрос", timestamp: 1000 });
+  srv.addMsg("cur80", { id: 2, role: "assistant", content: "старый ответ", timestamp: 1005 });
+  srv.addSession("nw80", "Новый ответ", { source: "local" });
+  srv.addMsg("nw80", { id: 1, role: "user", content: "вопрос про климат", timestamp: 1000 });
+  srv.addMsg("nw80", { id: 2, role: "assistant", content: "прежний короткий ответ", timestamp: 1005 });
+  srv.addMsg("nw80", { id: 3, role: "assistant",
+    content: "Коротко: по креплению и разъёму это встанет, но по электрике не болт-он, нужна перепиновка и кодирование блока климата.", timestamp: 2000 });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: {
+      hl_session: "cur80", hl_sess: "cur80", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey",
+      hl_final_seen: JSON.stringify({ cur80: "2", nw80: "2" }),
+    },
+    beforeParse: gw.install });
+  const win = W(dom);
+  await sleep(600);
+  await win.eval("loadSession('nw80')");
+  await sleep(500);
+  const first = JSON.parse(win.eval(`JSON.stringify({
+    rw: document.querySelectorAll("#log .msg.agent .rw").length,
+    text: [...document.querySelectorAll("#log .msg.agent")].map(e => e.textContent).join(" | "),
+    seen: JSON.parse(localStorage.getItem("hl_final_seen") || "{}").nw80
+  })`));
+  check(first.rw > 0, "финал при открытии чата раскрыт кусками .rw", first.rw);
+  check(first.text.includes("по креплению и разъёму это встанет"), "текст финала на месте", first.text.slice(-120));
+  check(String(first.seen) === "3", "финал помечен просмотренным", first.seen);
+  await win.eval("loadSession('cur80')"); await sleep(250);
+  await win.eval("loadSession('nw80')"); await sleep(500);
+  const second = JSON.parse(win.eval(`JSON.stringify({
+    rw: document.querySelectorAll("#log .msg.agent .rw").length,
+    text: [...document.querySelectorAll("#log .msg.agent")].map(e => e.textContent).join(" | ")
+  })`));
+  check(second.rw === 0, "повторное открытие того же финала — без .rw-анимации", second.rw);
+  check(second.text.includes("по креплению и разъёму это встанет"), "текст при повторном открытии на месте");
+  dom.window.close();
+}
+
 (async () => {
+  await s80_open_chat_first_time_after_final_reveals();
   await s79_final_while_hidden_keeps_unread_dot();
   await s78_cache_duplicate_user_and_steer_oob();
   await s75_ws_images_and_files();
