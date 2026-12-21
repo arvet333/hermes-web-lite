@@ -1435,3 +1435,24 @@ WS-события + jsdom-страницу, пока агент работал):
 - Тест 75: PNG остаётся PNG (dataUrl, байты в attach), превью/пузырь, prompt.submit
   без старого тоста; doc.txt → file.attach + `@file:doc.txt` в тексте, плашка файла.
   471 ok.
+
+
+## v: 150–151: моргание и задвоение своего сообщения при возврате в кэшированный чат
+
+- Лог Mac v148: чат `aa53154b` 17:26:05 cache render 5 → 17:26:13 open render 5 plus1/minus1
+  (histAnimSettle fade); 17:26:45 cache render 8 → 17:26:50 open render 7 minus1 + reveal chips.
+  Причина: на возврате сначала рисуется кэш (histCache/snapshot с локальным optimistic
+  сообщением/старой компоновкой), затем сеть приносит свежую историю и soft-diff
+  подменяет/удаляет пузырь с fade = моргание; local+серверный дубль своего сообщения
+  мог остаться в кэше. Плюс steer-OOB с префиксом (`skill_manage ✓ ...`) не матчился
+  с local-pending из-за `startsWith` и мог задваиваться.
+- Фикс:
+  * renderHistory схлопывает подряд идущие user-пузыри с одинаковым нормализованным
+    текстом, если один из них `local-` (optimistic + сервер — один пузырь);
+  * cache branch прогоняет `cached.msgs` через `mergeLocalPendingUsers` до отрисовки;
+  * `matchesDb` дополнительно ищет вхождение длинного текста (>=16) — OOB-steer
+    с добавленным префиксом чипа матчится со своим local-pending;
+  * `cachePaintAt`: если сеть пришла в течение 2.2 с после кэша (`why:"open"`),
+    soft-diff применяет отличия без `histAnimSettle`/`histAnimEnter` (не мигает fade).
+- Тест 78; полный прогон 488 ok, fail 0 (вместе с параллельными правками v148–151:
+  стоп-кнопка/generation, чипы tool_call/skill_manage/др.).

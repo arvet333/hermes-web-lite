@@ -199,6 +199,7 @@ button.act.bad{color:var(--bad)}
 #send svg{width:19px;height:19px;stroke:currentColor;fill:none;stroke-width:2.2;
   stroke-linecap:round;stroke-linejoin:round}
 #send.stop{background:var(--bad)}
+#send.stop svg{fill:currentColor;stroke:none}
 
 #drawer{position:fixed;inset:0;width:100%;height:100%;background:var(--bg);z-index:22;
   display:flex;flex-direction:column;transform:translateX(-100%);
@@ -446,7 +447,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 147";
+const BUILD = "v: 151";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -994,10 +995,13 @@ function wsOnEvent(ev){
       streamed: !!(p.already_streamed || p.alreadyStreamed) });
   } else if (t === "tool.start"){
     /* у гейтвея превью аргументов лежит в context (name/context/args), а не в preview */
-    frame(run, "tool.started", { tool: p.name || p.tool_name || "tool",
+    const nm = p.name || p.tool_name || "tool";
+    const targs = p.args || p.arguments || {};
+    const meta = toolChipMeta(nm, targs);
+    frame(run, "tool.started", { tool: meta.name || nm,
       toolId: p.tool_id || p.tool_call_id || "",
-      preview: p.context || p.preview || p.args_text
-        || localToolPreview(p.name || p.tool_name || "tool", p.args || p.arguments) || "" });
+      preview: meta.pv || p.context || p.preview || p.args_text
+        || localToolPreview(nm, targs) || "" });
   } else if (t === "tool.complete"){
     const bad = !!(p.is_error || p.error);
     frame(run, bad ? "tool.failed" : "tool.completed",
@@ -1363,7 +1367,24 @@ async function wsApi(path, method, opts){
     }
     if (!sid) return jres({ error: "run not found" }, 404);
     if (act === "stop"){
-      const r = await rpc("session.interrupt", { session_id: sid }, 20000).catch(() => null);
+      /* гейтвей принимает session.interrupt только с актуальным execution_generation
+         (без него — отказ stale_generation и ход не остановится) */
+      const callStop = async (forceSub) => {
+        if (forceSub || !WST.execGen.has(sid)) await wsSub(sid, !!forceSub).catch(() => {});
+        const params = { session_id: sid };
+        if (WST.execGen.has(sid)) params.execution_generation = WST.execGen.get(sid);
+        return rpc("session.interrupt", params, 20000);
+      };
+      let r;
+      try { r = await callStop(false); }
+      catch (e){
+        if (e && (e.code === 4001 || /stale_generation/i.test(e.message || ""))){
+          try { r = await callStop(true); }
+          catch (e2){ return jres({ error: String((e2 && e2.message) || e2) }, 502); }
+        } else {
+          return jres({ error: String((e && e.message) || e) }, 502);
+        }
+      }
       return jres({ status: (r && r.status) || "interrupted" });
     }
     const steerParams = { session_id: sid, text: (body && body.input) || "" };
@@ -1782,11 +1803,77 @@ function localToolPreview(name, args){
   const cmd = a.command != null ? a.command : a.code;
   if ((name === "terminal" || name === "execute_code") && typeof cmd === "string")
     return summarizeShellCommand(cmd);
-  for (const k of ["path","file_path","pattern","query","url","goal","prompt","text","name","action","category"]){
-    if (typeof a[k] === "string" && a[k].trim()) return a[k].replace(/\s+/g, " ").trim();
+  /* массивы аргументов у некоторых инструментов — без этого чип был пустым */
+  const firstStr = (arr) => {
+    const xs = Array.isArray(arr) ? arr.filter(v => typeof v === "string" && v.trim()) : [];
+    return xs.length ? xs[0].replace(/\s+/g, " ").trim() + (xs.length > 1 ? ` +${xs.length - 1}` : "") : "";
+  };
+  if (name === "web_extract"){ const p = firstStr(a.urls); if (p) return p.replace(/^https?:\/\//, ""); }
+  if (name === "tool_search"){ const p = firstStr(a.queries); if (p) return p; }
+  if (name === "tool_describe"){ const p = firstStr(a.names); if (p) return p; }
+  if (name === "clarify" && Array.isArray(a.questions)){
+    const q = a.questions[0];
+    if (q && typeof q === "object" && typeof q.question === "string" && q.question.trim())
+      return q.question.replace(/\s+/g, " ").trim();
+  }
+  if (name === "delegate_task" && Array.isArray(a.tasks)){
+    const goals = a.tasks.map(t => (t && typeof t === "object" && typeof t.goal === "string") ? t.goal.trim() : "").filter(Boolean);
+    if (goals.length) return goals[0].replace(/\s+/g, " ").trim() + (goals.length > 1 ? ` +${goals.length - 1}` : "");
+  }
+  if (name === "todo_list"){
+    if (Array.isArray(a.todos)) return a.todos.length ? `${a.todos.length} задач` : "пусто";
+    return "прочитать";
+  }
+  if (name === "memory" && Array.isArray(a.operations)){
+    const op = a.operations[0] && typeof a.operations[0] === "object" ? a.operations[0] : {};
+    const t = [op.action, a.target].filter(Boolean).join(" ").trim();
+    if (t) return t + (a.operations.length > 1 ? ` +${a.operations.length - 1}` : "");
+  }
+  for (const k of ["path","file_path","pattern","query","url","urls","queries","names","goal","prompt","text","name","action","category","id_or_url"]){
+    const v = a[k];
+    if (typeof v === "string" && v.trim()) return v.replace(/\s+/g, " ").trim();
+    if (Array.isArray(v)){ const p = firstStr(v); if (p) return p; }
   }
   for (const v of Object.values(a)) if (typeof v === "string" && v.trim()) return v.replace(/\s+/g, " ").trim();
   return "";
+}
+/* tool_call — это обёртка-мост для отложенных/MCP-инструментов: настоящие вызовы
+   лежат в args.calls = [{name, arguments}, ...]. skill_manage принимает пачку
+   operations = [{action, name, ...}]. Без этого чип показывал «tool_call ✓» или
+   «skill_manage ✓» вообще без подписи. Возвращаем осмысленные имя и превью. */
+function toolChipMeta(name, args){
+  const nm = String(name || "tool");
+  const a = (args && typeof args === "object") ? args : {};
+  if (nm === "tool_call"){
+    let calls = a.calls;
+    if (!Array.isArray(calls)) calls = [a];
+    const metas = [];
+    for (const c of calls){
+      const ce = (c && typeof c === "object") ? c : {};
+      const innerName = String(ce.name || "").trim();
+      if (!innerName) continue;
+      let ia = ce.arguments;
+      if (typeof ia === "string"){ try { ia = JSON.parse(ia); } catch { ia = {}; } }
+      ia = (ia && typeof ia === "object") ? ia : {};
+      const pv = localToolPreview(innerName, ia)
+        || [ia.command, ia.code, ia.path, ia.pattern, ia.query, ia.url, ia.id_or_url]
+             .find(v => typeof v === "string" && v.trim()) || "";
+      metas.push({ name: innerName, pv: String(pv).replace(/\s+/g, " ").trim().slice(0, 110) });
+    }
+    if (metas.length){
+      const more = metas.length > 1 ? ` +${metas.length - 1}` : "";
+      return { name: metas[0].name + more, pv: metas[0].pv };
+    }
+  }
+  if (nm === "skill_manage"){
+    const ops = Array.isArray(a.operations) && a.operations.length ? a.operations : [a];
+    const first = (ops[0] && typeof ops[0] === "object") ? ops[0] : {};
+    const action = String(first.action || a.action || "").trim();
+    const target = String(first.name || a.name || "").trim();
+    const pv = [action, target].filter(Boolean).join(" ").trim();
+    if (pv) return { name: nm, pv: (pv + (ops.length > 1 ? ` +${ops.length - 1}` : "")).slice(0, 110) };
+  }
+  return { name: nm, pv: "" };
 }
 function chipsFromHistory(msgs){
   const res = new Map();     /* tool_call_id -> ok */
@@ -1804,14 +1891,18 @@ function chipsFromHistory(msgs){
       if (typeof args !== "string"){ try { args = JSON.stringify(args || ""); } catch { args = ""; } }
       /* показываем то же, что видно в живых чипах: команду, путь, шаблон — а не весь JSON */
       let pvRaw = args || "";
+      let nm = f.name || "tool";
       try {
         const a = JSON.parse(args || "{}") || {};
-        pvRaw = localToolPreview(f.name, a) || a.command || a.code || a.path || a.pattern || a.query || a.url
-          || Object.values(a).find(v => typeof v === "string") || "";
+        const meta = toolChipMeta(nm, a);
+        if (meta.name) nm = meta.name;
+        if (meta.pv) pvRaw = meta.pv;
+        else pvRaw = localToolPreview(f.name, a) || a.command || a.code || a.path || a.pattern || a.query || a.url
+          || a.id_or_url || Object.values(a).find(v => typeof v === "string") || "";
       } catch {}
       const pv = String(pvRaw).replace(/\s+/g, " ").trim().slice(0, 110);
       const id = c && c.id ? String(c.id) : "";
-      return { id, name: f.name || "tool", pv, ok: res.has(id) ? res.get(id) : null };
+      return { id, name: nm, pv, ok: res.has(id) ? res.get(id) : null };
     }));
   }
   return out;
@@ -2368,7 +2459,9 @@ function histAnimSettle(el, oldH, newH, quiet){
     el.animate([from, to], { duration: 220, easing: "ease-out" });
   } catch {}
 }
+const cachePaintAt = new Map();   /* sid -> когда показали кэш (чтобы сеть после кэша не мигала) */
 function renderHistory(msgs, animate, more, why){
+  const quietAfterCache = why === "open" && (Date.now() - (cachePaintAt.get(S.sessionId) || 0) < 2200);
   /* Сверка с уже нарисованной историей: не подменяем всю ленту, если изменился
      только хвост (пришло новое сообщение) или начало (догрузили старые) — иначе
      после переключения в чат кэш рисовался сразу, а свежая история через ~1–2 с
@@ -2425,6 +2518,7 @@ function renderHistory(msgs, animate, more, why){
      хода (chipsById): старый ход без чипов всё равно один пузырь частями текст+ответ. */
   let pending = [];      /* { chips: [...], show: bool } — шаги-тулколы без текста */
   let active = null;     /* { el, hasTools } — пузырь текущего хода */
+  let lastUserBubble = null;   /* { norm, isLocal } — для схлопывания дубля local+сервер */
   const flushPending = () => {
     if (!pending.length) return;
     const shown = [];
@@ -2438,12 +2532,13 @@ function renderHistory(msgs, animate, more, why){
     pending = [];
   };
   for (const m of shownMsgs){
-    if (machineryRow(m)){ flushPending(); active = null; continue; }   /* скрытое уведомление — граница */
+    if (machineryRow(m)){ flushPending(); active = null; lastUserBubble = null; continue; }   /* скрытое уведомление — граница */
     if (m.role !== "user" && m.role !== "assistant") continue;
     const raw = typeof m.content === "string" ? m.content
       : (Array.isArray(m.content) ? m.content.map(p => p && p.text ? p.text : "").join("\n") : "");
     const text = cleanText(raw);
     if (m.role === "assistant"){
+      if (text) lastUserBubble = null;
       const ownAll = chipsAll.get(String(m.id)) || [];
       const own = chipsById.get(String(m.id)) || [];
       if (!text){
@@ -2461,9 +2556,16 @@ function renderHistory(msgs, animate, more, why){
       continue;
     }
     /* пользователь */
+    if (!text && !(m.display_kind === "steer" || /^\[OUT-OF-BAND USER MESSAGE/.test(raw))) continue;
     flushPending();
     active = null;
-    if (!text && !(m.display_kind === "steer" || /^\[OUT-OF-BAND USER MESSAGE/.test(raw))) continue;
+    const _uNorm = _npNorm(text || raw);
+    const _uLocal = String(m.id || "").startsWith("local-");
+    /* один и тот же текст из оптимистичного local-пузыря и сервера — один пузырь;
+       раньше в кэше/истории они оказывались рядом и казалось, что сообщение задвоилось */
+    if (lastUserBubble && _uNorm && _uNorm === lastUserBubble.norm
+        && (_uLocal || lastUserBubble.isLocal)) continue;
+    lastUserBubble = { norm: _uNorm, isLocal: _uLocal };
     const el = bubble("user");
     /* «на ходу» (уточнение в идущий ход): display_kind=steer + обёртка [OUT-OF-BAND USER MESSAGE …] */
     if (m.display_kind === "steer" || /^\[OUT-OF-BAND USER MESSAGE/.test(raw)) el.classList.add("steer");
@@ -2539,7 +2641,7 @@ function renderHistory(msgs, animate, more, why){
     preserveView = !tailOnly;
     if (!oldMid.length && !newMid.length){
       domChanged = adoptedAny;      /* лента визуально та же — вообще не трогаем DOM */
-      for (const [el, oh, nh] of adoptedAnim) histAnimSettle(el, oh, nh, preserveView);
+      for (const [el, oh, nh] of adoptedAnim) histAnimSettle(el, oh, nh, preserveView || quietAfterCache);
     } else if (oldMid.length && oldMid.length === newMid.length &&
                oldMid.every((o, i) => {
                  const r = (el) => el.classList.contains("agent") ? "agent"
@@ -2553,7 +2655,7 @@ function renderHistory(msgs, animate, more, why){
       domChanged = true;
       for (let i = 0; i < oldMid.length; i++){
         let nh = 0; try { nh = oldMid[i].getBoundingClientRect().height || 0; } catch {}
-        histAnimSettle(oldMid[i], morphH[i], nh, preserveView);
+        histAnimSettle(oldMid[i], morphH[i], nh, preserveView || quietAfterCache);
       }
     } else {
       let ref = null;
@@ -2563,10 +2665,10 @@ function renderHistory(msgs, animate, more, why){
       else ref = adoptedRef;
       for (const n of newMid){
         log.insertBefore(n, ref);
-        if (!booting && why !== "older" && tailOnly) histAnimEnter(n);
+        if (!booting && why !== "older" && tailOnly && !quietAfterCache) histAnimEnter(n);
       }
       for (const o of oldMid) o.remove();
-      for (const [el, oh, nh] of adoptedAnim) histAnimSettle(el, oh, nh, preserveView);
+      for (const [el, oh, nh] of adoptedAnim) histAnimSettle(el, oh, nh, preserveView || quietAfterCache);
     }
     try { (window.__hlRenderLog = window.__hlRenderLog || []).push({ t: Date.now(), sid: S.sessionId, full: false, changed: domChanged, old: O.length, newer: N.length, plus: newMid.length, minus: oldMid.length }); if (window.__hlRenderLog.length > 80) window.__hlRenderLog.shift(); } catch {}
     if (domChanged) diagSend({ kind: "render", full: false, changed: true, old: O.length, newer: N.length, plus: newMid.length, minus: oldMid.length, wasAtBottom, why: why || "",
@@ -3167,6 +3269,7 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
            Кладём его в ПОСЛЕДНЮЮ текстовую часть (или новую), не трогая комментарии выше. */
         const out = typeof ev.output === "string" ? ev.output : "";
         ctx.runEnded = true;
+        ctx.terminalEvent = event;
         liveDedupeTextParts(ctx);
         /* если поток стримил этот же текст в открытую часть — заменяем его ТАМ; иначе
            закрываем комментарий и добавляем ответ новой частью (иначе был дубль ответа:
@@ -3215,7 +3318,7 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
      остаётся простым до терминального события; markdown рисует вызывающая сторона. */
   if (typingEl && ctx.text) typingEl.remove();
 }
-const ICON_STOP = '<svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2.5"/></svg>';
+const ICON_STOP = '<svg viewBox="0 0 24 24"><rect x="6.5" y="6.5" width="11" height="11" rx="2.6"/></svg>';
 const ICON_SEND = '<svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>';
 /* Иконка зависит только от того, идёт ли прогон в ТОЙ сессии, что открыта сейчас.
    Раньше рисовали по последнему setRunning(): уйдёшь из работающего чата в другой
@@ -3229,6 +3332,7 @@ function updateSendButton(){
   sendBtn.classList.toggle("stop", on);
   sendBtn.innerHTML = on ? ICON_STOP : ICON_SEND;
   sendBtn.title = on ? "Остановить" : (live ? "Дослать на ходу" : "Отправить");
+  sendBtn.setAttribute("aria-label", on ? "Остановить" : "Отправить");
 }
 function setRunning(){
   updateSendButton();
@@ -3347,6 +3451,7 @@ async function launchRun(ctx, sid, text, att){
     const tools = ctx.tools.slice();
     if (sid === S.sessionId){
       setRunning(false);
+      if (ctx.terminalEvent === "run.cancelled" || ctx.terminalEvent === "run.interrupted") toast("Остановлено", 1800);
       if (ctx.detached){
         finishMark(sid, false);
         await loadSession(sid, { silent: true });
@@ -3625,8 +3730,33 @@ async function stopRun(){
   const ctx = S.runs.get(S.sessionId);
   if (!ctx) return;
   if (!ctx.runId){ toast("Прогон ещё не запустился — подожди секунду"); return; }
-  try { await api(`/v1/runs/${ctx.runId}/stop`, { method: "POST", headers: authHeaders() }); } catch {}
-  if (ctx.abort) ctx.abort.abort();
+  if (ctx.stopping) return;
+  ctx.stopping = true;
+  try {
+    const r = await api(`/v1/runs/${encodeURIComponent(ctx.runId)}/stop`, { method: "POST", headers: authHeaders() });
+    let d = null;
+    try { d = await r.json(); } catch {}
+    if (!r.ok){
+      const msg = (d && (d.error || d.message)) || ("HTTP " + r.status);
+      toast("Не удалось остановить: " + msg);
+      return;
+    }
+    toast("Останавливаю…", 2000);
+    /* поток не рвём: сервер пришлёт run.cancelled/сообщение об остановке — его
+       обработает обычный цикл; страховка на случай, если событие не дошло */
+    setTimeout(async () => {
+      if (ctx.done || !S.runs.has(ctx.sid)) return;
+      const tr = WST.runs.get(ctx.runId);
+      if (tr && !tr.done){
+        const rec = await rpc("prompt.receipt", { session_id: ctx.sid, admission_id: ctx.runId }, 10000).catch(() => null);
+        if (rec && rec.status === "terminal") runFinish(tr, termOf(rec.outcome), tr.text);
+      }
+    }, 1200);
+  } catch (e){
+    toast("Не удалось остановить: " + (e.message || e));
+  } finally {
+    ctx.stopping = false;
+  }
 }
 
 async function lastAssistantText(){
@@ -4539,9 +4669,13 @@ async function loadSessionNow(id, opts){
     const waitLive = WS_API && !WST.off && ((S.busy && S.busy.has(id)) || knownRun)
       && (!liveHere || liveHere.done);
     if (cached && cached.msgs && cached.msgs.length && (!waitLive || booting)){
-      histMsgs = cached.msgs.slice();
+      /* кэш тоже прогоняем через локальные pending-сообщения: иначе при возврате в
+         чат с идущим ходом в кэше мог оказаться дубль своего сообщения (local+сервер),
+         который потом исчезал на свежей истории = моргание */
+      histMsgs = mergeLocalPendingUsers(id, cached.msgs.slice());
       histSid = id; histMore = !!cached.more;
       renderHistory(histMsgs, false, histMore, "cache");
+      cachePaintAt.set(id, Date.now());
       histSig[id] = histSigFor(id, histMsgs);
       logOwner = id;
     }
@@ -5085,7 +5219,8 @@ function mergeLocalPendingUsers(sid, msgs){
   let arr = Array.isArray(msgs) ? msgs.slice() : [];
   const dbUsers = arr.filter(m => m && m.role === "user" && !String(m.id || "").startsWith("local-") && !machineryRow(m))
     .map(m => _npNorm(m.content)).filter(Boolean);
-  const matchesDb = (t) => !!t && dbUsers.some(u => u === t || u.startsWith(t) || t.startsWith(u));
+  const matchesDb = (t) => !!t && dbUsers.some(u => u === t || u.startsWith(t) || t.startsWith(u)
+    || (t.length >= 16 && u.length >= 16 && (u.includes(t) || t.includes(u))));
   /* убираем устаревшие локальные строки, если то же сообщение уже есть из базы */
   arr = arr.filter(m => {
     if (!m || m.role !== "user" || !String(m.id || "").startsWith("local-")) return true;

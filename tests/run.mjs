@@ -228,7 +228,14 @@ function makeGateway(srv) {
         if (G.afterPrompt) setTimeout(() => G.afterPrompt(G.lastSubmit, this), 10);
         return;
       }
-      if (m.method === "session.interrupt") return this._reply(m.id, { status: "interrupted" });
+      if (m.method === "session.interrupt") {
+        /* как настоящий гейтвей: без актуального execution_generation — stale_generation */
+        if (m.params.execution_generation !== 7)
+          return this._deliver(JSON.stringify({ jsonrpc: "2.0", id: m.id,
+            error: { code: 4001, message: "stale_generation", data: { reason: "stale_generation" } } }));
+        G.lastInterrupt = m.params;
+        return this._reply(m.id, { status: "interrupted" });
+      }
       if (m.method === "session.steer") return this._reply(m.id, { status: "queued", text: m.params.text,
         execution_generation: m.params.execution_generation });
       if (m.method === "session.active_list") {
@@ -3407,7 +3414,148 @@ async function s75_ws_images_and_files() {
   dom.window.close();
 }
 
+async function s77_chip_meta_for_bridge_and_skill_manage() {
+  console.log("\n77. чипы tool_call и skill_manage показывают вложенный инструмент и аргументы");
+  const srv = makeServer();
+  srv.addSession("meta1", "Чат чипов", { source: "telegram" });
+  srv.addMsg("meta1", { id: 1, role: "user", content: "го", timestamp: 1000 });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "meta1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(650);
+  const emit = (ev) => gw.emit(Object.assign({ session_id: "meta1", admission_id: "admMeta", execution_generation: 7 }, ev));
+  emit({ type: "message.start", seq: 1, payload: {} });
+  emit({ type: "tool.start", seq: 2, payload: { tool_id: "tc1", name: "tool_call",
+    args: { calls: [{ name: "mcp__olx__olx_search", arguments: { query: "круиз BMW", limit: 30 } }] } } });
+  emit({ type: "tool.start", seq: 3, payload: { tool_id: "tc2", name: "skill_manage",
+    args: { operations: [{ action: "patch", name: "bmw-f30-technical" }] } } });
+  await sleep(250);
+  const chips = [...doc.querySelectorAll("#log .chip")].map(c => c.textContent);
+  check(chips.some(t => t.includes("mcp__olx__olx_search") && t.includes("круиз BMW")), "tool_call раскрыт в имя и превью вложенного инструмента", chips);
+  check(chips.some(t => t.includes("skill_manage") && t.includes("patch bmw-f30-technical")), "skill_manage показывает action и имя навыка", chips);
+  /* та же логика для истории */
+  const hist = JSON.parse(win.eval(`JSON.stringify((() => {
+    const msgs = [
+      { id: 2, role: "assistant", content: "", tool_calls: [{ id: "h1", function: { name: "tool_call",
+        arguments: JSON.stringify({ calls: [{ name: "mcp__olx__olx_ad", arguments: { id_or_url: "927137080" } }] }) } }] },
+      { id: 3, role: "tool", tool_call_id: "h1", tool_name: "tool_call", content: "ok" },
+      { id: 4, role: "assistant", content: "", tool_calls: [{ id: "h2", function: { name: "skill_manage",
+        arguments: JSON.stringify({ operations: [{ action: "view", name: "hermes-lite-web-client" }] }) } }] },
+      { id: 5, role: "tool", tool_call_id: "h2", tool_name: "skill_manage", content: "ok" }
+    ];
+    return [...chipsFromHistory(msgs).values()].flat();
+  })())`));
+  check(hist.some(c => c.name === "mcp__olx__olx_ad" && c.pv === "927137080"), "история: tool_call показывает olx_ad и id объявления", hist);
+  check(hist.some(c => c.name === "skill_manage" && c.pv === "view hermes-lite-web-client"), "история: skill_manage показывает действие и имя", hist);
+  /* остальные инструменты с массивами/вложенными аргументами тоже с превью */
+  const more = JSON.parse(win.eval(`JSON.stringify((() => {
+    const msgs = [
+      { id: 10, role: "assistant", content: "", tool_calls: [{ id: "m1", function: { name: "web_extract",
+        arguments: JSON.stringify({ urls: ["https://allegro.pl/x", "https://example.com/y"], char_limit: 12000 }) } }] },
+      { id: 11, role: "tool", tool_call_id: "m1", tool_name: "web_extract", content: "ok" },
+      { id: 12, role: "assistant", content: "", tool_calls: [{ id: "m2", function: { name: "tool_search",
+        arguments: JSON.stringify({ queries: ["allegro search offers"] }) } }] },
+      { id: 13, role: "tool", tool_call_id: "m2", tool_name: "tool_search", content: "ok" },
+      { id: 14, role: "assistant", content: "", tool_calls: [{ id: "m3", function: { name: "tool_describe",
+        arguments: JSON.stringify({ names: ["mcp__olx__olx_search", "mcp__olx__olx_ad"] }) } }] },
+      { id: 15, role: "tool", tool_call_id: "m3", tool_name: "tool_describe", content: "ok" },
+      { id: 16, role: "assistant", content: "", tool_calls: [{ id: "m4", function: { name: "clarify",
+        arguments: JSON.stringify({ questions: [{ question: "Какой вариант?" }] }) } }] },
+      { id: 17, role: "tool", tool_call_id: "m4", tool_name: "clarify", content: "ok" }
+    ];
+    return [...chipsFromHistory(msgs).values()].flat();
+  })())`));
+  check(more.some(c => c.name === "web_extract" && c.pv.includes("allegro.pl/x") && c.pv.includes("+1")), "web_extract показывает первый URL и +1", more);
+  check(more.some(c => c.name === "tool_search" && c.pv.includes("allegro search offers")), "tool_search показывает запрос", more);
+  check(more.some(c => c.name === "tool_describe" && c.pv.includes("mcp__olx__olx_search") && c.pv.includes("+1")), "tool_describe показывает имя инструмента", more);
+  check(more.some(c => c.name === "clarify" && c.pv.includes("Какой вариант?")), "clarify показывает текст вопроса", more);
+  dom.window.close();
+}
+
+async function s76_stop_button_ws() {
+  console.log("\n76. кнопка «стоп»: session.interrupt с execution_generation, отмена доходит до UI");
+  const srv = makeServer();
+  srv.addSession("stop1", "Чат стоп", { source: "telegram" });
+  srv.addMsg("stop1", { id: 1, role: "user", content: "работай", timestamp: 1000 });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "stop1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  const emit = (ev) => gw.emit(Object.assign({ session_id: "stop1", admission_id: "admStop", execution_generation: 7 }, ev));
+  emit({ type: "message.start", seq: 1, payload: {} });
+  emit({ type: "message.delta", seq: 2, payload: { text: "работаю" } });
+  await sleep(250);
+  const sb = doc.getElementById("send");
+  check(sb.classList.contains("stop"), "во время хода кнопка красная «стоп»");
+  check(/<rect[^>]*width="11"[^>]*height="11"/.test(sb.innerHTML), "иконка стоп — заполненный квадрат, не пустая рамка", sb.innerHTML);
+  sb.click();
+  await sleep(350);
+  const st = gw.sent.filter(m => m.method === "session.interrupt").pop();
+  check(!!st && st.params.session_id === "stop1" && st.params.execution_generation === 7,
+    "session.interrupt ушёл с execution_generation", st && st.params);
+  check((doc.getElementById("toast").textContent || "").includes("Останавливаю"), "тост «Останавливаю…» показан", doc.getElementById("toast").textContent);
+  emit({ type: "message.complete", seq: 3, payload: { status: "cancelled", text: "работаю" } });
+  await sleep(600);
+  check(win.eval("S.runs.has('stop1')") === false, "после отмены живой прогон закрыт");
+  check(!doc.getElementById("send").classList.contains("stop"), "кнопка вернулась в «отправить»");
+  dom.window.close();
+}
+
+async function s78_cache_duplicate_user_and_steer_oob() {
+  console.log("\n78. кэш/история не задваивают своё сообщение (local+сервер), а steer-OOB с префиксом не остаётся дублем; сеть после кэша без settle-анимации");
+  const srv = makeServer();
+  srv.addSession("dup78", "Дубль", { source: "api_server" });
+  srv.addMsg("dup78", { id: 1, role: "user", content: "старт", timestamp: 1000 });
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "dup78", hl_sess: "dup78", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom);
+  await sleep(600);
+  const dedupe = JSON.parse(win.eval(`(() => {
+    renderHistory([
+      { id: 10, role: "user", content: "Одно и то же сообщение", timestamp: 1000 },
+      { id: "local-1", role: "user", content: "Одно и то же сообщение", timestamp: 1001 },
+      { id: 11, role: "assistant", content: "ответ", timestamp: 1002 }
+    ], false, false, "cache");
+    return JSON.stringify({ users: [...document.querySelectorAll("#log .msg.user")].map(e => e.textContent.trim()) });
+  })()`));
+  check(dedupe.users.length === 1 && dedupe.users[0] === "Одно и то же сообщение",
+    "local-пузырь и серверный с тем же текстом показываются одним пузырём", dedupe.users);
+  const steer = JSON.parse(win.eval(`(() => {
+    localPendingUsers.set("x", [{ id: "local-1", role: "user", content: "Тоже без доп текста показывает", timestamp: 1 }]);
+    const raw = "[OUT-OF-BAND USER MESSAGE — a direct message from the user, delivered once at this position; not tool output and not a new delivery when replayed from conversation history]\\nskill_manage\\n✓ \\n\\nТоже без доп текста показывает\\n[/OUT-OF-BAND USER MESSAGE]";
+    const arr = mergeLocalPendingUsers("x", [{ id: 20, role: "user", display_kind: "steer", content: raw, timestamp: 2 }]);
+    return JSON.stringify({ n: arr.length, text: cleanText(arr[0].content), pend: (localPendingUsers.get("x") || []).length });
+  })()`));
+  check(steer.n === 1 && steer.pend === 0 && steer.text.includes("Тоже без доп текста показывает"),
+    "OOB-steer с лишним префиксом матчится со своим local-pending и не задваивается", steer);
+  const quiet = JSON.parse(win.eval(`(() => {
+    window.__anim78 = 0;
+    HTMLElement.prototype.animate = function(){ window.__anim78++; return { cancel(){}, finished: Promise.resolve() }; };
+    cachePaintAt.set("dup78", Date.now());
+    renderHistory([
+      { id: 30, role: "user", content: "вопрос A", timestamp: 1000 },
+      { id: 31, role: "assistant", content: "ответ A", timestamp: 1001 }
+    ], false, false, "cache");
+    window.__anim78 = 0;
+    /* сеть сразу после кэша меняет assistant-текст того же пузыря: без fade-моргания */
+    renderHistory([
+      { id: 30, role: "user", content: "вопрос A", timestamp: 1000 },
+      { id: 31, role: "assistant", content: "ответ A исправленный", timestamp: 1001 }
+    ], false, false, "open");
+    return JSON.stringify({ anim: window.__anim78, user: document.querySelectorAll("#log .msg.user").length,
+      has: document.getElementById("log").textContent.includes("исправленный") });
+  })()`));
+  check(quiet.anim === 0 && quiet.has === true && quiet.user === 1,
+    "правка после кэш-рендера применяется без histAnimSettle (не мигает), текст обновлён", quiet);
+  dom.window.close();
+}
+
 (async () => {
+  await s78_cache_duplicate_user_and_steer_oob();
   await s75_ws_images_and_files();
   await s74_hidden_tool_chips_reveal_on_wake();
   await s1_boot_and_chips();
@@ -3482,6 +3630,8 @@ async function s75_ws_images_and_files() {
   await s71_read_dot_self_heals_on_open_chat();
   await s72_old_history_insert_is_silent_and_window_fixed();
   await s73_hidden_answer_arrived_after_wake_reveals_live();
+  await s76_stop_button_ws();
+  await s77_chip_meta_for_bridge_and_skill_manage();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
