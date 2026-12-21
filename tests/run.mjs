@@ -248,6 +248,17 @@ function makeGateway(srv) {
             picker ? { last_active_at: x.last_active || 0, preview: "", last_reply: "" } : {})) });
       }
       if (m.method === "prompt.receipt") return this._reply(m.id, Object.assign({ admission_id: m.params.admission_id }, G.receipt));
+      if (m.method === "image.attach_bytes"){
+        G.images = G.images || []; G.images.push(m.params);
+        return this._reply(m.id, { attached: true, count: G.images.length, path: "/tmp/staged-image",
+          name: m.params.filename || "image", mime: "image/png", bytes: 1, ext: m.params.ext || "" });
+      }
+      if (m.method === "file.attach"){
+        G.files = G.files || []; G.files.push(m.params);
+        const nm = m.params.name || "file";
+        return this._reply(m.id, { attached: true, name: nm, path: "/tmp/" + nm,
+          ref_path: "attachments/" + nm, ref_text: "@file:" + nm, uploaded: true });
+      }
       if (m.method === "session.events.since"){
         const rr = typeof G.sinceFor === "function" ? (G.sinceFor(m.params) || { events: [] }) : { events: [] };
         return this._reply(m.id, rr);
@@ -3329,7 +3340,75 @@ async function s74_hidden_tool_chips_reveal_on_wake() {
   dom.window.close();
 }
 
+async function s75_ws_images_and_files() {
+  console.log("\n75. вложения через WS: нативная картинка уходит в image.attach_bytes без пережатия в JPEG, любой файл — через file.attach с @file:-ссылкой");
+  const srv = makeServer();
+  srv.addSession("att1", "Вложения", { source: "api_server" });
+  srv.addMsg("att1", { id: 1, role: "user", content: "старт", timestamp: 1000 });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "att1", hl_sess: "att1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  check(win.eval("document.getElementById('file').getAttribute('accept')") === null,
+    "выбор файла больше не ограничен image/* (с компа и с телефона можно любой файл)");
+  const pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z1ZkAAAAASUVORK5CYII=";
+  win.eval(`attachFile(new File([Uint8Array.from(atob('${pngB64}'), c => c.charCodeAt(0))], "dot.png", { type: "image/png" }))`);
+  await sleep(150);
+  const p = JSON.parse(win.eval(`JSON.stringify({ kind: pending && pending.kind, mime: pending && pending.mime,
+    native: !!(pending && pending.native), url: pending && pending.dataUrl.slice(0, 30),
+    box: document.getElementById("attach-preview").hidden, imgHidden: document.getElementById("attach-img").hidden })`));
+  check(p.kind === "image" && p.mime === "image/png" && p.native === true
+    && p.url === "data:image/png;base64,iVBORw0K", "PNG до 20 МБ остаётся PNG (не пережат в JPEG)", p);
+  check(p.box === false && p.imgHidden === false, "превью картинки показано", p);
+  win.eval(`document.getElementById("input").textContent = "смотри"; document.getElementById("input").dispatchEvent(new Event("input", { bubbles: true })); 1`);
+  win.eval("window.__send75 = send(); 1");
+  await sleep(450);
+  const imgCall = (gw.images || [])[0];
+  const sub1 = gw.sent.filter(m => m.method === "prompt.submit").pop();
+  check(!!imgCall && imgCall.session_id === "att1", "вызван image.attach_bytes для сессии", imgCall && imgCall.session_id);
+  check(imgCall && imgCall.content_base64 === pngB64 && imgCall.filename === "dot.png" && imgCall.ext === "png",
+    "в image.attach_bytes ушли исходные PNG-байты и имя", imgCall && { name: imgCall.filename, ext: imgCall.ext, len: (imgCall.content_base64 || "").length });
+  check(sub1 && sub1.params.text === "смотри", "prompt.submit ушёл с текстом и без предупреждения-обрезки", sub1 && sub1.params);
+  const ub = JSON.parse(win.eval(`(() => {
+    const img = document.querySelector("#log .msg.user .sent-img");
+    return JSON.stringify({ hasImg: !!img, src: img ? img.getAttribute("src").slice(0, 30) : "",
+      pending: pending });
+  })()`));
+  check(ub.hasImg === true && ub.src === "data:image/png;base64,iVBORw0K", "в пузыре пользователя сразу видно фото", ub.src);
+  check(ub.pending === null, "после отправки вложение очищено");
+  /* завершаем первый прогон, чтобы отправить файл */
+  const aid1 = gw.lastSubmit && gw.lastSubmit.aid;
+  gw.emit({ session_id: "att1", admission_id: aid1, type: "message.complete", payload: { text: "ок", status: "complete" } });
+  await sleep(500);
+  win.eval(`S.runs.delete("att1"); 1`);
+  win.eval(`attachFile(new File(["привет"], "doc.txt", { type: "text/plain" }))`);
+  await sleep(150);
+  const f = JSON.parse(win.eval(`JSON.stringify({ kind: pending && pending.kind, name: pending && pending.name,
+    box: document.getElementById("attach-preview").hidden, fileHidden: document.getElementById("attach-file").hidden,
+    fname: document.getElementById("attach-file-name").textContent })`));
+  check(f.kind === "file" && f.name === "doc.txt" && f.box === false && f.fileHidden === false
+    && f.fname.includes("doc.txt"), "обычный файл показывается в превью с именем", f);
+  win.eval(`document.getElementById("input").textContent = "вот файл"; document.getElementById("input").dispatchEvent(new Event("input", { bubbles: true })); 1`);
+  win.eval("window.__send75b = send(); 1");
+  await sleep(450);
+  const fileCall = (gw.files || [])[0];
+  const sub2 = gw.sent.filter(m => m.method === "prompt.submit").pop();
+  check(!!fileCall && fileCall.session_id === "att1" && fileCall.name === "doc.txt"
+    && String(fileCall.data_url || "").startsWith("data:text/plain;base64,"), "файл ушёл в file.attach с data_url и именем", fileCall && { name: fileCall.name, url: String(fileCall.data_url || "").slice(0, 30) });
+  check(sub2 && sub2.params.text.includes("вот файл") && sub2.params.text.includes("@file:doc.txt"),
+    "к тексту prompt.submit добавлен ref_text @file:doc.txt", sub2 && sub2.params.text);
+  const ub2 = JSON.parse(win.eval(`(() => {
+    const fl = document.querySelector("#log .msg.user .sent-file");
+    return JSON.stringify({ hasFile: !!fl, text: fl ? fl.textContent : "" });
+  })()`));
+  check(ub2.hasFile === true && ub2.text.includes("doc.txt"), "в пузыре пользователя видна плашка файла", ub2);
+  dom.window.close();
+}
+
 (async () => {
+  await s75_ws_images_and_files();
   await s74_hidden_tool_chips_reveal_on_wake();
   await s1_boot_and_chips();
   await s2_run_and_steer();

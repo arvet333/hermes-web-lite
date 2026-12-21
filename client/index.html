@@ -178,6 +178,11 @@ button.act.bad{color:var(--bad)}
 #attach-preview{display:flex;align-items:center;gap:8px}
 #attach-preview[hidden]{display:none}
 #attach-preview img{width:56px;height:56px;object-fit:cover;border-radius:12px;border:1px solid var(--line)}
+#attach-file{display:flex;align-items:center;gap:6px;max-width:230px;padding:8px 10px;border:1px solid var(--line);
+  border-radius:12px;background:var(--panel);font-size:13px;color:var(--text)}
+#attach-file span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.msg .sent-file{display:inline-flex;align-items:center;gap:6px;padding:6px 9px;margin:0 0 6px;
+  border:1px solid var(--line);border-radius:10px;background:var(--panel2);font-size:13px;word-break:break-word}
 #attach-clear{width:26px;height:26px;border-radius:50%;border:1px solid var(--line);background:var(--panel);
   color:var(--dim);display:grid;place-items:center}
 #attach-clear svg{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2.4;stroke-linecap:round}
@@ -359,12 +364,13 @@ button.act.bad{color:var(--bad)}
 <div id="composer" hidden>
   <div id="attach-preview" hidden>
     <img id="attach-img" alt="">
-    <button id="attach-clear" aria-label="Убрать картинку">
+    <div id="attach-file" hidden><span>📎</span><span id="attach-file-name"></span></div>
+    <button id="attach-clear" aria-label="Убрать вложение">
       <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
     </button>
   </div>
   <div class="crow">
-  <button id="btn-attach" aria-label="Приложить картинку">
+  <button id="btn-attach" aria-label="Приложить файл или картинку">
     <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
   </button>
   <div id="input" contenteditable="true" role="textbox" aria-label="Сообщение"
@@ -373,7 +379,7 @@ button.act.bad{color:var(--bad)}
     <svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
   </button>
   </div>
-  <input type="file" id="file" accept="image/*" hidden>
+  <input type="file" id="file" hidden>
 </div>
 
 <div id="drawer">
@@ -440,7 +446,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 146";
+const BUILD = "v: 147";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -1237,6 +1243,19 @@ function wsHasImage(input){
   const s = JSON.stringify(input || "");
   return s.includes("image_url") || s.includes("data:image/");
 }
+function wsExtractImageUrl(input){
+  const looks = [];
+  if (Array.isArray(input)) for (const m of input) {
+    const c = m && m.content;
+    if (Array.isArray(c)) for (const x of c) if (x && x.type === "image_url" && x.image_url && x.image_url.url)
+      looks.push(x.image_url.url);
+  }
+  return looks.find(u => /^data:image\//i.test(String(u || ""))) || "";
+}
+function wsParseDataUrl(url){
+  const m = /^data:([^;,]*)(?:;[^,]*)?;base64,([\s\S]+)$/i.exec(String(url || ""));
+  return m ? { mime: (m[1] || "").toLowerCase(), b64: m[2].replace(/\s+/g, "") } : null;
+}
 function wsIntercept(path, method){
   if (!WS_API || WST.off) return false;
   const p = path.split("?")[0];
@@ -1267,10 +1286,28 @@ async function wsApi(path, method, opts){
   if (p === "/v1/runs" && method === "POST"){
     const sid = body && body.session_id;
     if (!sid) throw Object.assign(new Error("нет session_id"), { fallback: true });
-    if (wsHasImage(body.input)) toast("Картинки через сокет пока не отправляются — текст ушёл без неё", 5000);
+    let text = wsInputText(body.input);
+    let att = body && body.attachment;
+    /* старый путь с image_url в input — тоже стейджим в image.attach_bytes */
+    if (!att && body && wsHasImage(body.input)){
+      const dataUrl = wsExtractImageUrl(body.input);
+      if (dataUrl) att = { kind: "image", name: "image", dataUrl };
+    }
     await wsSub(sid);
-    const r = await rpc("prompt.submit", { session_id: sid, text: wsInputText(body.input),
-      submission_id: wsNewId() }, 45000);
+    if (att && att.kind === "image"){
+      const du = wsParseDataUrl(att.dataUrl);
+      if (!du || !/^image\//.test(du.mime)) throw new Error("Плохое изображение");
+      const ext = ({ "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" })[du.mime.toLowerCase()] || "";
+      await rpc("image.attach_bytes", { session_id: sid, content_base64: du.b64,
+        filename: att.name || ("image" + (ext ? "." + ext : "")), ext }, 120000);
+    } else if (att && att.kind === "file"){
+      const r = await rpc("file.attach", { session_id: sid, data_url: att.dataUrl,
+        name: att.name || "file" }, 180000);
+      const ref = r && r.ref_text;
+      if (ref) text = text ? text + "\n" + ref : ref;
+    }
+    const r = await rpc("prompt.submit", { session_id: sid, text,
+      submission_id: wsNewId() }, 60000);
     const rid = r.admission_id || (r.receipt && r.receipt.admission_id);
     mkRun(sid, rid);
     return jres({ run_id: rid, session_id: sid, status: "queued" }, 201);
@@ -3200,10 +3237,10 @@ function setRunning(){
 /* /steer: вклинить уточнение в идущий прогон, не дожидаясь ответа.
    Сервер: POST /v1/runs/{id}/steer {"input": "..."} → 200 accepted | 409 run_not_accepting |
    400 пустой текст. Мы уже проверили текст на клиенте. */
-async function steer(text, img){
+async function steer(text, att){
   const sid = S.sessionId, ctx = S.runs.get(sid);
   if (!ctx){ toast("Прогон уже закончился — отправь как обычное сообщение"); return; }
-  if (img){ toast("Картинку можно отправить после ответа"); return; }
+  if (att){ toast("Вложение можно отправить после ответа"); return; }
   if (!ctx.runId){ toast("Прогон ещё запускается — попробуй через секунду"); return; }
   let r;
   try {
@@ -3231,13 +3268,17 @@ async function steer(text, img){
   toast("Дослал на ходу", 2000);
 }
 
-function makeSentTurn(sid, text, img){
+function makeSentTurn(sid, text, att){
   clearInput(); clearAttach();
   S.stick = true;
-  const localRowS = { id: "local-" + Date.now(), role: "user", content: text || "",
+  const localText = text || (att ? (att.kind === "image" ? "изображение" : att.name || "файл") : "");
+  const localRowS = { id: "local-" + Date.now(), role: "user", content: localText,
     timestamp: Date.now() / 1000 };
   const userEl = bubble("user");
-  userEl.innerHTML = (img ? `<img class="sent-img" src="${img}" alt="">` : "") + (text ? md(text) : "");
+  const attHtml = !att ? "" : att.kind === "image"
+    ? `<img class="sent-img" src="${escapeHtml(att.dataUrl)}" alt="">`
+    : `<div class="sent-file"><span>📎</span><span>${escapeHtml(att.name || "файл")}</span></div>`;
+  userEl.innerHTML = attHtml + (text ? md(text) : "");
   const agentEl = bubble("agent");
   const toolsEl = document.createElement("div"); toolsEl.className = "tools";
   const textEl = document.createElement("div");
@@ -3250,16 +3291,19 @@ function makeSentTurn(sid, text, img){
                 admissionText: text || "" };
   return { ctx, localRowS };
 }
-async function launchRun(ctx, sid, text, img){
+async function launchRun(ctx, sid, text, att){
   const { userEl, agentEl, textEl, toolsEl, typingEl } = ctx;
   /* Idempotency-Key: если ответ на POST потерялся (iOS выгрузил страницу на блокировке),
      повтор с тем же ключом вернёт тот же run_id, а не запустит второй прогон. */
   const idem = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + "-" + Math.random().toString(16).slice(2));
-  const runBody = JSON.stringify(img
+  const img = att && att.kind === "image" ? att.dataUrl : "";
+  const runObj = img
     ? { input: [{ role: "user", content: [
           ...(text ? [{ type: "text", text }] : []),
           { type: "image_url", image_url: { url: img } }] }], session_id: sid }
-    : { input: text, session_id: sid });
+    : { input: text, session_id: sid };
+  if (att) runObj.attachment = att;
+  const runBody = JSON.stringify(runObj);
   const startRun = () => api("/v1/runs", {
     method: "POST",
     headers: authHeaders({ "Content-Type": "application/json", "Idempotency-Key": idem }),
@@ -3283,10 +3327,10 @@ async function launchRun(ctx, sid, text, img){
     await streamUntilDone(ctx, data.run_id, textEl, toolsEl, typingEl);
   } catch (e){
     if (!started){
-      /* прогон не начался: пузыри убираем, текст и картинку возвращаем в композер */
+      /* прогон не начался: пузыри убираем, текст и вложение возвращаем в композер */
       userEl.remove(); agentEl.remove();
       if (text && !getText()){ input.innerText = text; autoGrow(); }
-      if (img && !pending){ pending = img; showAttach(); }
+      if (att && !pending){ pending = att; showAttach(); }
       if (!String(e.message || "").includes("start failed")) toast("Ошибка: " + (e.message || e));
       return;
     }
@@ -3344,8 +3388,8 @@ async function launchRun(ctx, sid, text, img){
 async function send(){
   diagSend({ kind: "send", sidShort: (S.sessionId || "").slice(-8) });
   const text = getText();
-  const img = pending;
-  if (!text && !img) return;
+  const att = pending;
+  if (!text && !att) return;
   if (newPending) return;      /* создание нового чата по первой отправке ещё идёт */
 
   /* ── первый чат: сессии ещё нет, создаём её только сейчас ── */
@@ -3354,7 +3398,7 @@ async function send(){
     if (S.runs.size >= 3){ toast("Уже 3 задачи в работе — дождись хотя бы одной"); return; }
     const draft = newChatCtx;
     newChatCtx = null;
-    const { ctx, localRowS } = makeSentTurn("", text, img);
+    const { ctx, localRowS } = makeSentTurn("", text, att);
     const me = { gen: ++newSeq, current: true };
     newPending = me;
     updateSendButton();
@@ -3373,7 +3417,7 @@ async function send(){
       if (newPending === me) newPending = null;
       if (me.current && S.sessionId === ""){
         if (!getText()){ input.innerText = text; autoGrow(); }
-        if (img && !pending){ pending = img; showAttach(); }
+        if (att && !pending){ pending = att; showAttach(); }
         newChatCtx = draft;              /* можно повторить отправку */
         setRunning(false);
         toast("Не удалось создать сессию: " + ((err && err.message) || "ошибка"));
@@ -3418,7 +3462,7 @@ async function send(){
     S.runs.set(sid, ctx);
     setRunning(S.sessionId === sid);
     refreshListIfOpen();
-    await launchRun(ctx, sid, text, img);
+    await launchRun(ctx, sid, text, att);
     return;
   }
 
@@ -3430,17 +3474,17 @@ async function send(){
   if (document.visibilityState === "visible") setSessionUnread(sid, false, { force: true });
   /* Прогон идёт и есть что сказать: это не новый ход, а уточнение на ходу —
      тот же /steer, что и в телеграме. Новый прогон поверх старого не запускаем. */
-  if (live && !live.done && (text || img)){ await steer(text, img); return; }
+  if (live && !live.done && (text || att)){ await steer(text, att); return; }
   if (S.runs.has(sid)) return;
   if (S.runs.size >= 3){ toast("Уже 3 задачи в работе — дождись хотя бы одной"); return; }
-  const { ctx, localRowS } = makeSentTurn(sid, text, img);
+  const { ctx, localRowS } = makeSentTurn(sid, text, att);
   localUserTs.set(sid, Date.now() / 1000);
   snapAppend(sid, localRowS);
   addLocalPendingUser(sid, { content: text || "", display_kind: null, timestamp: localRowS.timestamp });
   S.runs.set(sid, ctx);
   setRunning(true);
   refreshListIfOpen();
-  await launchRun(ctx, sid, text, img);
+  await launchRun(ctx, sid, text, att);
 }
 
 function approvalCard(ctx, runId, ev, kind){
@@ -5540,18 +5584,44 @@ async function loadSessionList(){
 function getText(){ return (input.innerText || "").replace(/\u00a0/g, " ").trim(); }
 
 /* ---------- картинка к сообщению ---------- */
-let pending = null;               /* data:image/jpeg;base64,... — уменьшенная копия */
-
+let pending = null;               /* {kind:"image"|"file", name, mime, size, dataUrl} */
+const ATT_MAX_FILE = 25 * 1024 * 1024;
+const ATT_MAX_IMAGE_NATIVE = 20 * 1024 * 1024;
+function fmtSize(n){
+  n = +n || 0;
+  if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(1).replace(".0", "") + " МБ";
+  if (n >= 1024) return Math.round(n / 1024) + " КБ";
+  return n + " Б";
+}
 function showAttach(){
-  const box = $("attach-preview");
+  const box = $("attach-preview"), imgEl = $("attach-img"), fileEl = $("attach-file");
   updateSendButton();
-  if (!pending){ box.hidden = true; $("attach-img").removeAttribute("src"); return; }
-  $("attach-img").src = pending;
+  if (!pending){
+    box.hidden = true; imgEl.hidden = true; fileEl.hidden = true;
+    imgEl.removeAttribute("src"); $("attach-file-name").textContent = "";
+    return;
+  }
+  if (pending.kind === "image"){
+    imgEl.src = pending.dataUrl; imgEl.hidden = false;
+    fileEl.hidden = true; $("attach-file-name").textContent = "";
+  } else {
+    imgEl.hidden = true; imgEl.removeAttribute("src");
+    fileEl.hidden = false;
+    $("attach-file-name").textContent = (pending.name || "файл") + " · " + fmtSize(pending.size);
+  }
   box.hidden = false;
 }
 function clearAttach(){ pending = null; showAttach(); }
-
-/* телефон отдаёт 3–5 МБ; для модели это лишнее — сжимаем до 1568 px по длинной стороне */
+function fileToDataUrl(file){
+  return new Promise((res, rej) => {
+    const fr = new FileReader();
+    fr.onload = () => res(String(fr.result || ""));
+    fr.onerror = () => rej(fr.error || new Error("read error"));
+    fr.readAsDataURL(file);
+  });
+}
+/* телефон отдаёт 12 МП 3–5 МБ (часто HEIC): для неподдерживаемых/огромных картинок
+   уменьшаем до 1568 px и переводим в JPEG. */
 async function scaleImage(file){
   const url = URL.createObjectURL(file);
   try {
@@ -5567,13 +5637,51 @@ async function scaleImage(file){
     return cv.toDataURL("image/jpeg", 0.86);
   } finally { URL.revokeObjectURL(url); }
 }
-
 async function attachFile(file){
   if (!file) return;
-  if (!/^image\//.test(file.type || "")){ toast("Можно приложить только картинку"); return; }
-  if (file.size > 25 * 1024 * 1024){ toast("Картинка больше 25 МБ"); return; }
-  try { pending = await scaleImage(file); showAttach(); }
-  catch { toast("Не удалось прочитать картинку"); }
+  const type = String(file.type || "").toLowerCase();
+  const name = file.name || "attachment";
+  const isImage = /^image\//.test(type);
+  const nativeImage = { "image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg", "image/gif": "gif", "image/webp": "webp" }[type];
+  if (!isImage){
+    if (file.size > ATT_MAX_FILE){ toast("Файл больше 25 МБ"); return; }
+    try {
+      const dataUrl = await fileToDataUrl(file);
+      pending = { kind: "file", name, mime: type || "application/octet-stream", size: file.size, dataUrl };
+      showAttach();
+    } catch { toast("Не удалось прочитать файл"); }
+    return;
+  }
+  if (file.size > ATT_MAX_FILE){ toast("Картинка больше 25 МБ"); return; }
+  /* Нативные PNG/JPEG/GIF/WebP до 20 МБ отправляем как есть: без пережатия в JPEG
+     (сохраняются качество, прозрачность PNG и анимация GIF). */
+  if (nativeImage && file.size <= ATT_MAX_IMAGE_NATIVE){
+    try {
+      const dataUrl = await fileToDataUrl(file);
+      pending = { kind: "image", name, mime: type === "image/jpg" ? "image/jpeg" : type,
+        size: file.size, dataUrl, native: true };
+      showAttach();
+    } catch { toast("Не удалось прочитать картинку"); }
+    return;
+  }
+  /* HEIC/BMP/TIFF/SVG или слишком большая картинка: SVG кладём файлом, остальное
+     уменьшаем в JPEG (гейтвей принимает только png/jpeg/gif/webp) */
+  if (type === "image/svg+xml"){
+    if (file.size > ATT_MAX_FILE){ toast("Файл больше 25 МБ"); return; }
+    try {
+      const dataUrl = await fileToDataUrl(file);
+      pending = { kind: "file", name, mime: type, size: file.size, dataUrl };
+      showAttach();
+    } catch { toast("Не удалось прочитать файл"); }
+    return;
+  }
+  try {
+    const dataUrl = await scaleImage(file);
+    pending = { kind: "image", name: (name.replace(/\.[^.]+$/, "") || "image") + ".jpg",
+      mime: "image/jpeg", size: Math.round(dataUrl.length * 0.75), dataUrl, compressed: true };
+    showAttach();
+    if (file.size > ATT_MAX_IMAGE_NATIVE) toast("Большая картинка сжата до JPEG 1568 px", 2500);
+  } catch { toast("Не удалось прочитать картинку"); }
 }
 /* Черновики по сессиям: набрал в A, переключился в B — текст остаётся за A и
    возвращается при возврате; в B поле пустое (или его черновик). Храним в памяти и
@@ -5722,7 +5830,7 @@ input.addEventListener("keydown", (e) => {
 });
 input.addEventListener("paste", (e) => {
   const cd = e.clipboardData || window.clipboardData;
-  const item = cd && cd.items ? Array.from(cd.items).find(it => it.type && it.type.startsWith("image/")) : null;
+  const item = cd && cd.items ? Array.from(cd.items).find(it => it.kind === "file") : null;
   if (item){ e.preventDefault(); attachFile(item.getAsFile()); return; }
   e.preventDefault();
   const text = (cd ? cd.getData("text") : "") || "";

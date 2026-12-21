@@ -1411,3 +1411,27 @@ WS-события + jsdom-страницу, пока агент работал):
 - Тест 74: 2 tool.start пока скрыто → возврат → 2 чипа fresh с задержками 0/70 и не
   `animation:none`; видимая пачка тоже 0/70; detached→pending без fresh→flush→fresh.
   459 ok.
+
+
+## v: 147: вложения через WS — картинки (нативные форматы) и любые файлы через плюс
+
+- Гейтвей по WS умеет: `image.attach_bytes` (PNG/JPEG/GIF/WebP до 25 МБ, стейджится к
+  следующему `prompt.submit`) и `file.attach` (`data_url`/`path`/`name` → `ref_text`
+  `@file:...`, который дописывается к тексту). Раньше hermes-lite в WS-режиме картинку
+  просто выбрасывал с тостом, файлы не поддерживал.
+- v147:
+  * `#file` без `accept="image/*"` — плюс открывает выбор любого файла (Mac/мобильные);
+    drag&drop тоже любые файлы;
+  * `pending` — объект `{kind:"image"|"file", name, mime, size, dataUrl}`; превью фото
+    или плашка 📎 имя·размер; в живом user-пузыре фото или плашка файла;
+  * нативные PNG/JPEG/GIF/WebP до 20 МБ идут **исходными байтами** (без canvas/JPEG:
+    сохраняются качество, альфа PNG и анимация GIF); HEIC/BMP/TIFF или >20 МБ уходят
+    через canvas в JPEG 1568 px (гейтвей не принимает HEIC, а огромный base64 по WS
+    тяжёлый); SVG и прочие файлы — через `file.attach`; лимит 25 МБ;
+  * `wsApi('/v1/runs')` перед `prompt.submit`: image → `image.attach_bytes`
+    (`content_base64`, `filename`, `ext`), file → `file.attach` + `ref_text` к тексту;
+    старый путь image_url в input тоже стейджится;
+  * `steer` с вложением просит отправить после ответа (не теряет вложение).
+- Тест 75: PNG остаётся PNG (dataUrl, байты в attach), превью/пузырь, prompt.submit
+  без старого тоста; doc.txt → file.attach + `@file:doc.txt` в тексте, плашка файла.
+  471 ok.
