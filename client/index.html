@@ -222,6 +222,8 @@ button.act.bad{color:var(--bad)}
 .srow .meta{flex:1;min-width:0;display:flex;align-items:center;gap:6px}
 .prow .meta{display:block}
 .srow .meta .t{flex:1 1 auto;min-width:0;font-size:14.5px;line-height:1.3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
+.srow .meta .t .tl{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.srow.leaving{pointer-events:none}
 .srow .meta .d{font-size:11.5px;color:var(--dim);margin-top:3px}
 .dot{flex:0 0 auto;width:8px;height:8px;border-radius:50%;background:transparent}
 .dot.run{background:#e5a50a;box-shadow:0 0 0 3px rgba(229,165,10,.18);animation:dotPulse 1.4s ease-in-out infinite}
@@ -450,7 +452,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 164";
+const BUILD = "v: 165";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -4051,7 +4053,7 @@ async function send(){
     addLocalPendingUser(sid, { content: text || "", display_kind: null, timestamp: localRowS.timestamp });
     const nr = { id: sid, title: s.title || "Новый чат", source: "local", started_at: nowS,
       last_active: nowS, last_user_at: nowS, message_count: 0, running: false,
-      cwd: (draft.body && draft.body.cwd) || "" };
+      cwd: (draft.body && draft.body.cwd) || "", _localAt: Date.now() };
     if (Array.isArray(lastRows)){
       lastRows = [nr, ...lastRows.filter(r => r.id !== sid)];
       S.listSig = "";
@@ -5926,20 +5928,122 @@ function markCurrent(){
   });
 }
 
+/* метка проекта в строке (общая для создания и обновления строки) */
+function syncRowProj(row, s, withTag){
+  const p = withTag ? projOf(s.id) : null;
+  if (p){
+    row.classList.add("proj");
+    row.style.setProperty("--pc", projColor(p));
+    const pn = String(p.name || p.slug || "").trim();
+    if (pn) row.title = pn; else row.removeAttribute("title");
+  } else {
+    row.classList.remove("proj");
+    row.style.removeProperty("--pc");
+    row.removeAttribute("title");
+  }
+}
+/* Смена названия внутри существующей плашки: старый текст уезжает вверх и тает,
+   новый въезжает снизу (обрезается по `.t{overflow:hidden}`). Обе анимации —
+   WAAPI без fill: если плашку перерисуют на середине, следующая смена отменит
+   прежнюю и поставит актуальный текст. */
+function rowSwapTitle(el, title, animate){
+  el._title = title;
+  const sp = el.querySelector(".t .tl") || el.querySelector(".t");
+  if (!sp) return;
+  if ((sp.textContent || "") === title) return;
+  if (!animate || typeof sp.animate !== "function" || !histMotionOk()){ sp.textContent = title; return; }
+  const seq = (sp._swapSeq || 0) + 1; sp._swapSeq = seq;
+  try { if (sp._swapOut) sp._swapOut.cancel(); } catch {}
+  try { if (sp._swapIn) sp._swapIn.cancel(); } catch {}
+  try {
+    const out = sp.animate(
+      [{ opacity: 1, transform: "translateY(0)" }, { opacity: 0, transform: "translateY(-7px)" }],
+      { duration: 150, easing: "ease-in", fill: "forwards" });
+    sp._swapOut = out;
+    const afterOut = () => {
+      if (sp._swapSeq !== seq) return;
+      try { out.cancel(); } catch {}
+      sp._swapOut = null;
+      sp.textContent = title;
+      try {
+        sp._swapIn = sp.animate(
+          [{ opacity: 0, transform: "translateY(7px)" }, { opacity: 1, transform: "translateY(0)" }],
+          { duration: 260, easing: "cubic-bezier(.22,.85,.25,1)" });
+      } catch {}
+    };
+    if (out && out.finished && out.finished.then) out.finished.then(afterOut, afterOut);
+    else afterOut();
+    /* страховка: если анимация «не пошла» (вкладка скрыта/отменена), текст всё равно новый */
+    setTimeout(() => {
+      if (sp._swapSeq !== seq || sp.textContent === title) return;
+      try { out.cancel(); } catch {}
+      sp.textContent = title;
+    }, 600);
+  } catch { sp.textContent = title; }
+}
+function rowEnterAnim(el){
+  try {
+    if (!el || typeof el.animate !== "function" || !histMotionOk()) return;
+    const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    const h = el.getBoundingClientRect ? (el.getBoundingClientRect().height || 0) : 0;
+    const from = { opacity: 0, transform: "translateY(6px)", overflow: "hidden",
+      paddingTop: "0px", paddingBottom: "0px", marginTop: "0px", marginBottom: "0px" };
+    const to = { opacity: 1, transform: "translateY(0)", overflow: "hidden",
+      paddingTop: cs ? cs.paddingTop : "11px", paddingBottom: cs ? cs.paddingBottom : "11px",
+      marginTop: cs ? cs.marginTop : "2px", marginBottom: cs ? cs.marginBottom : "2px" };
+    if (h > 1){ from.height = "0px"; to.height = h + "px"; }   /* плашка раскрывается по высоте */
+    el.animate([from, to], { duration: 380, easing: "cubic-bezier(.22,.85,.25,1)" });
+  } catch {}
+}
+function reviveRow(el){
+  el._leaving = false;
+  try { if (el._leaveTimer) clearTimeout(el._leaveTimer); } catch {}
+  try { if (el._leaveCancel) el._leaveCancel(); } catch {}
+  el._leaveTimer = 0; el._leaveCancel = null;
+  el.classList.remove("leaving");
+  el.style.pointerEvents = "";
+  el.style.opacity = ""; el.style.height = ""; el.style.overflow = "";
+  el.style.paddingTop = ""; el.style.paddingBottom = "";
+}
+function startRowLeave(el){
+  if (el._leaving) return;
+  el._leaving = true;
+  el.classList.add("leaving");
+  try { el.style.pointerEvents = "none"; } catch {}
+  const done = () => {
+    if (!el._leaving) return;
+    el._leaving = false;
+    try { if (el._leaveTimer) clearTimeout(el._leaveTimer); } catch {}
+    el._leaveTimer = 0; el._leaveCancel = null;
+    try { el.remove(); } catch {}
+  };
+  let a = null;
+  try {
+    if (typeof el.animate !== "function" || !histMotionOk()){ done(); return; }
+    const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    const h = el.getBoundingClientRect ? (el.getBoundingClientRect().height || 0) : 0;
+    if (!(h > 1)){ done(); return; }
+    a = el.animate([
+      { opacity: 1, transform: "translateY(0)", overflow: "hidden", height: h + "px",
+        paddingTop: cs ? cs.paddingTop : "11px", paddingBottom: cs ? cs.paddingBottom : "11px",
+        marginTop: cs ? cs.marginTop : "2px", marginBottom: cs ? cs.marginBottom : "2px" },
+      { opacity: 0, transform: "translateY(-4px)", overflow: "hidden", height: "0px",
+        paddingTop: "0px", paddingBottom: "0px", marginTop: "0px", marginBottom: "0px" }
+    ], { duration: 300, easing: "cubic-bezier(.22,.85,.25,1)" });
+    el._leaveCancel = () => { try { a.cancel(); } catch {} };
+    if (a && a.finished && a.finished.then) a.finished.then(done, done);
+    el._leaveTimer = setTimeout(done, 650);   /* страховка, если анимация не доиграла */
+  } catch { done(); }
+}
 function srowEl(s, marks, withTag){
   const row = document.createElement("div");
   row.className = "srow" + (s.id === S.sessionId ? " cur" : "");
   row.dataset.sid = s.id;
   /* проект в общем списке — только цветная полоска слева (справочно, не кнопка);
      точка справа остаётся за статусом «в работе/готово» */
-  const p = withTag ? projOf(s.id) : null;
-  if (p){
-    row.classList.add("proj");
-    row.style.setProperty("--pc", projColor(p));
-    const pn = String(p.name || p.slug || "").trim();
-    if (pn) row.title = pn;
-  }
-  row.innerHTML = `<div class="meta"><div class="t">${escapeHtml(s.title || "Новый чат")}</div></div>
+  syncRowProj(row, s, withTag);
+  row._title = s.title || "Новый чат";
+  row.innerHTML = `<div class="meta"><div class="t"><span class="tl">${escapeHtml(row._title)}</span></div></div>
     <span class="${dotClass(s.id, marks)}"></span>`;
   row.addEventListener("click", async () => {
     closeDrawer();
@@ -5954,15 +6058,69 @@ function srowEl(s, marks, withTag){
   });
   return row;
 }
+/* Обновить уже нарисованную строку (без пересоздания DOM-узла) */
+function updateSrow(el, s, marks, withTag, animate){
+  el.classList.toggle("cur", s.id === S.sessionId);
+  const title = s.title || "Новый чат";
+  if (el._title !== title) rowSwapTitle(el, title, animate);
+  syncRowProj(el, s, withTag);
+  const dot = el.querySelector(".dot");
+  if (dot){
+    const cls = dotClass(s.id, marks);
+    if (dot.className !== cls) dot.className = cls;
+  }
+}
+/* Диф-отрисовка списка по data-sid: существующие строки остаются на месте,
+   новые раскрываются, пропавшие схлопываются. При первом показе вида (и при
+   boot) — без анимаций: просто заполняем список. */
+function paintRowList(box, rows, withTag, view){
+  const marks = loadMarks();
+  const hadRows = box._paintedView === view && !!box.querySelector(".srow[data-sid]");
+  const animate = hadRows && !booting;
+  const want = new Map(rows.map(r => [r.id, r]));
+  const existing = new Map();
+  for (const el of [...box.children]){
+    const sid = el.dataset && el.dataset.sid;
+    if (!sid){ try { el.remove(); } catch {} continue; }     /* заглушка «загрузка…»/«пока пусто» */
+    if (el._leaving){
+      if (want.has(sid)){ reviveRow(el); existing.set(sid, el); }
+      else if (!animate){ reviveRow(el); try { el.remove(); } catch {} }
+      continue;
+    }
+    existing.set(sid, el);
+  }
+  const newNodes = [];
+  rows.forEach((s, i) => {
+    let el = existing.get(s.id);
+    if (!el){
+      el = srowEl(s, marks, withTag);
+      existing.set(s.id, el);
+      newNodes.push(el);
+    } else {
+      updateSrow(el, s, marks, withTag, animate);
+    }
+    const at = box.children[i];
+    if (at !== el) box.insertBefore(el, at || null);
+  });
+  for (const [sid, el] of existing){
+    if (want.has(sid)) continue;
+    if (!animate){ try { el.remove(); } catch {} continue; }
+    startRowLeave(el);
+  }
+  for (const el of newNodes){ if (animate) rowEnterAnim(el); }
+  box._paintedView = view;
+}
 function renderSessions(rows){
   const box = $("sessions");
   const keep = box.scrollTop;
-  box.innerHTML = "";
   box.dataset.view = "all";
   $("dfoot-info").textContent = BUILD;
-  if (!rows.length){ box.innerHTML = `<div class="srow"><div class="meta"><div class="d">пока пусто</div></div></div>`; return; }
-  const marks = loadMarks();
-  for (const s of rows) box.appendChild(srowEl(s, marks, true));
+  if (!rows.length){
+    box.innerHTML = `<div class="srow"><div class="meta"><div class="d">пока пусто</div></div></div>`;
+    box._paintedView = "all";
+    return;
+  }
+  paintRowList(box, rows, true, "all");
   markCurrent();
   box.scrollTop = keep;
 }
@@ -6170,14 +6328,13 @@ function renderProjectRows(){
     .filter(s => (s.message_count || 0) > 0 || s.id === S.sessionId)
     .sort(rowSortCmp);
   box.dataset.view = "project";
-  box.innerHTML = "";
   $("dfoot-info").textContent = BUILD;
   if (!rows.length){
     box.innerHTML = `<div class="srow"><div class="meta"><div class="d">в проекте пока нет сессий</div></div></div>`;
+    box._paintedView = "project";
     return;
   }
-  const marks = loadMarks();
-  for (const s of rows) box.appendChild(srowEl(s, marks, false));
+  paintRowList(box, rows, false, "project");
   markCurrent();
   box.scrollTop = keep;
 }
@@ -6187,7 +6344,16 @@ async function loadProjectSessions(pid, force){
     if (!r.ok) throw new Error("HTTP " + r.status);
     const d = await r.json();
     if (listView !== "project" || viewPid !== pid) return;
-    const rows = Array.isArray(d.sessions) ? d.sessions : [];
+    let rows = Array.isArray(d.sessions) ? d.sessions : [];
+    /* свежесозданный из этого клиента чат серверный список проекта может ещё не
+       содержать — держим его строку, иначе она исчезнет и вернётся (схлопнется и
+       раскроется анимацией второй раз) */
+    if (S.sessionId && !rows.some(x => x && x.id === S.sessionId)){
+      const prev = (projRows || []).find(x => x && x.id === S.sessionId);
+      const mem = projData && projData.membership && projData.membership[String(S.sessionId)];
+      if (prev && prev.source === "local" && (!mem || mem === pid)
+        && Date.now() - (prev._localAt || 0) < 30000) rows = [prev, ...rows];
+    }
     const sig = rows.map(x => [x.id, x.message_count || 0, x.last_active || x.started_at || 0, x.last_user_at || 0, x.title || ""].join(":")).join("|")
       + "|" + (S.sessionId || "");
     const box = $("sessions");
@@ -6216,14 +6382,23 @@ function buildListViewRows(rawRows){
     const t = UT.get(s.id);
     if (t && t > (s.last_user_at || 0)) s.last_user_at = t;
   }
-  const rows = (rawRows || [])
+  let rows = (rawRows || [])
     /* кроны/субагенты/скрытые/архивные — клиент: у REST-списка нет серверного exclude
        (в официальном это делает sidebar-эндпоинт: exclude_sources + min_messages=1) */
     .filter(s => !HIDDEN_SOURCES.has(String(s.source || "").toLowerCase()) && !s.archived && !s.hidden)
     /* брошенные пустые «новые чаты» в список не показываем (кроме текущего) */
     .filter(s => (s.message_count || 0) > 0 || s.id === S.sessionId)
-    .sort(rowSortCmp)
-    .slice(0, 60);
+    .sort(rowSortCmp);
+  /* Только что созданный из этого клиента чат серверный список (или кэш WS-списка
+     возрастом до 10 с) может ещё не содержать: его строку не роняем, иначе она
+     исчезнет и вернётся через несколько секунд — с анимациями это схлопывание и
+     повторное раскрытие. Ждём, пока сервер догонит. */
+  if (S.sessionId && !rows.some(r => r.id === S.sessionId)){
+    const prev = Array.isArray(lastRows) ? lastRows.find(r => r && r.id === S.sessionId) : null;
+    if (prev && prev.source === "local" && !prev.archived && !prev.hidden
+      && Date.now() - (prev._localAt || 0) < 30000) rows.unshift(prev);
+  }
+  rows = rows.slice(0, 60);
   lastRows = rows;
   for (const r of rows) rememberSrc(r.id, r.source);
   for (const [id, ts] of localUserTs){

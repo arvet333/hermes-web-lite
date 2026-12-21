@@ -4317,7 +4317,95 @@ async function s96_history_bubbles_pop_from_sides_on_chat_switch() {
   dom.window.close();
 }
 
+async function s97_session_list_animations() {
+  console.log("\n97. список сессий: новая строка раскрывается, название меняется внутри плашки, удалённая схлопывается");
+  const srv = makeServer();
+  srv.addSession("q1", "Первый", { source: "telegram", started_at: 1000, last_active: 2000 });
+  srv.addMsg("q1", { id: 1, role: "user", content: "раз", timestamp: 1900 });
+  srv.addSession("q2", "Второй", { source: "telegram", started_at: 1500, last_active: 3000 });
+  srv.addMsg("q2", { id: 2, role: "user", content: "два", timestamp: 2900 });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, {
+    url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "q1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: (w) => {
+      gw.install(w);
+      w.eval(`window.__anim = [];
+        Element.prototype.animate = function(kf, opt){
+          const d = (opt && opt.duration) || 0;
+          window.__anim.push({ sid: (this.dataset && this.dataset.sid) || "", cls: String(this.className || ""),
+            dur: d, from: kf && kf[0], to: kf && kf[1] });
+          if (d === 300) return { cancel(){}, finished: new Promise(r => { window.__leaveDone = r; }) };
+          return { cancel(){}, finished: Promise.resolve() };
+        };
+        HTMLElement.prototype.getBoundingClientRect = function(){
+          return { height: 53, width: 200, top: 0, left: 0, right: 200, bottom: 53 };
+        };`);
+    },
+  });
+  const win = W(dom), doc = win.document;
+  await sleep(800);
+  check(doc.querySelectorAll("#sessions .srow[data-sid]").length === 2, "boot: 2 строки в списке");
+  check(win.__anim.length === 0, "boot: список без анимаций появления", win.__anim.length);
+  const q1row = doc.querySelector('#sessions .srow[data-sid="q1"]');
+  const titleOf = (sid) => { const r = doc.querySelector(`#sessions .srow[data-sid="${sid}"] .t`); return r ? r.textContent : ""; };
+  check(titleOf("q1") === "Первый", "строка q1 с названием", titleOf("q1"));
+
+  /* новая сессия: строка раскрывается (height 0 → 53), чужие узлы не тронуты */
+  srv.addSession("q3", "Третий", { source: "telegram", started_at: 4000, last_active: 9999 });
+  srv.addMsg("q3", { id: 3, role: "user", content: "три", timestamp: 9990 });
+  gw.emit({ type: "sessions.changed", payload: { changes: [{ profile: "default", seq: 1, session_ids: ["q3"] }] } });
+  await sleep(900);
+  const order1 = [...doc.querySelectorAll("#sessions .srow[data-sid]")].map(r => r.dataset.sid);
+  check(order1.join(",") === "q3,q2,q1", "новая сессия встала наверх", order1);
+  const a1 = win.__anim.slice();
+  check(a1.length === 1 && a1[0].sid === "q3" && a1[0].dur === 380, "новой строке — анимация появления 380 мс", a1.map(x => [x.sid, x.dur]));
+  check(a1[0] && a1[0].from && a1[0].from.height === "0px" && a1[0].to && a1[0].to.height === "53px",
+    "строка раскрывается по высоте 0→53", a1[0] && [a1[0].from.height, a1[0].to.height]);
+  check(doc.querySelector('#sessions .srow[data-sid="q1"]') === q1row, "старая строка — тот же DOM-узел");
+
+  /* переименование («Новый чат» → заголовок): текст меняется внутри той же плашки */
+  win.eval("window.__anim.length = 0");
+  const oldSpan = doc.querySelector('#sessions .srow[data-sid="q1"] .t .tl');
+  srv.sessions.find(x => x.id === "q1").title = "Сгенерированное название";
+  gw.emit({ type: "sessions.changed", payload: { changes: [{ profile: "default", seq: 2, session_ids: ["q1"] }] } });
+  await sleep(900);
+  const a2 = win.__anim.slice();
+  check(titleOf("q1") === "Сгенерированное название", "текст строки обновился на новое название", titleOf("q1"));
+  check(doc.querySelector('#sessions .srow[data-sid="q1"]') === q1row
+    && doc.querySelector('#sessions .srow[data-sid="q1"] .t .tl') === oldSpan,
+    "переименование без пересоздания строки и текста");
+  check(a2.length === 2 && a2[0].dur === 150 && a2[1].dur === 260 && a2[0].cls === "tl",
+    "смена названия: старый текст уезжает (150 мс), новый въезжает (260 мс)", a2.map(x => [x.sid, x.cls, x.dur]));
+  check(doc.querySelectorAll("#sessions .srow[data-sid]").length === 3, "число строк не изменилось");
+
+  /* удаление: строка помечена .leaving, схлопывается и исчезает по концу анимации */
+  win.eval("window.__anim.length = 0");
+  srv.sessions = srv.sessions.filter(x => x.id !== "q3");
+  gw.emit({ type: "sessions.changed", payload: { changes: [{ profile: "default", seq: 3, deleted_ids: ["q3"] }] } });
+  await sleep(700);
+  const leaveRow = doc.querySelector('#sessions .srow[data-sid="q3"]');
+  const a3 = win.__anim.slice();
+  check(!!leaveRow && leaveRow.classList.contains("leaving"), "удалённая строка сначала схлопывается (.leaving)", !!leaveRow);
+  check(a3.length === 1 && a3[0].sid === "q3" && a3[0].dur === 300 && a3[0].to && a3[0].to.height === "0px",
+    "анимация исчезновения 300 мс, height→0", a3.map(x => [x.sid, x.dur]));
+  win.__leaveDone();
+  await sleep(60);
+  check(!doc.querySelector('#sessions .srow[data-sid="q3"]'), "после анимации строка удалена из DOM");
+  check([...doc.querySelectorAll("#sessions .srow[data-sid]")].map(r => r.dataset.sid).join(",") === "q2,q1",
+    "оставшиеся строки на месте");
+
+  /* повторные рендеры без изменений: ни анимаций, ни новых узлов */
+  win.eval("window.__anim.length = 0");
+  win.eval("renderSessions(lastRows); markCurrent(); 1");
+  await sleep(60);
+  check(win.__anim.length === 0, "тот же список — без анимаций", win.__anim.length);
+  check(doc.querySelector('#sessions .srow[data-sid="q1"]') === q1row, "и без пересоздания строк");
+  dom.window.close();
+}
+
 (async () => {
+  await s97_session_list_animations();
   await s96_history_bubbles_pop_from_sides_on_chat_switch();
   await s94_old_history_final_not_reanimated();
   await s95_reveal_uniform_and_chips_before_text();
