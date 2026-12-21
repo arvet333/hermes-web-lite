@@ -4275,7 +4275,50 @@ async function s95_reveal_uniform_and_chips_before_text() {
   dom.window.close();
 }
 
+
+async function s96_history_bubbles_pop_from_sides_on_chat_switch() {
+  console.log("\n96. открытие/переключение чата: пузыри истории появляются pop со своих сторон (agent слева, user справа), на boot нет, класс снимается");
+  const srv = makeServer();
+  srv.addSession("cur96", "Текущий");
+  srv.addMsg("cur96", { id: 1, role: "user", content: "тут", timestamp: 1000 });
+  srv.addMsg("cur96", { id: 2, role: "assistant", content: "ответ тут", timestamp: 1001 });
+  srv.addSession("hist96", "История");
+  srv.addMsg("hist96", { id: 1, role: "user", content: "вопрос в истории", timestamp: 1000 });
+  srv.addMsg("hist96", { id: 2, role: "assistant", content: "ответ в истории", timestamp: 1001 });
+  srv.addMsg("hist96", { id: 3, role: "user", content: "ещё вопрос", timestamp: 1002 });
+  srv.addMsg("hist96", { id: 4, role: "assistant", content: "ещё ответ", timestamp: 1003 });
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "cur96", hl_sess: "cur96",
+    hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(650);
+  check(doc.querySelectorAll("#log .msg.pop").length === 0, "на boot история не pop-ает");
+  await win.eval("loadSession('hist96'); 1");
+  await sleep(120);
+  const first = JSON.parse(win.eval(`JSON.stringify({
+    pops: document.querySelectorAll('#log .msg.pop').length,
+    msgs: document.querySelectorAll('#log .msg').length,
+    user: document.querySelectorAll('#log .msg.user.pop').length,
+    agent: document.querySelectorAll('#log .msg.agent.pop').length,
+    origUser: (() => { const u = document.querySelector('#log .msg.user'); return u ? getComputedStyle(u).transformOrigin : ''; })(),
+    origAgent: (() => { const a = document.querySelector('#log .msg.agent'); return a ? getComputedStyle(a).transformOrigin : ''; })()
+  })`));
+  check(first.pops >= 4 && first.msgs >= 4, "при открытии чата пузыри истории получили .pop", first);
+  check(first.user >= 2 && first.agent >= 2, "pop и у user, и у agent", first);
+  check(first.origUser !== first.origAgent && !!first.origUser && !!first.origAgent,
+    "origin разный: agent слева-снизу, user справа-снизу", [first.origAgent, first.origUser]);
+  await sleep(900);
+  check(doc.querySelectorAll("#log .msg.pop").length === 0, "класс .pop снят после анимации (не переигрывает при возврате)");
+  /* переключение назад в кэшированный cur96 — тоже мягкий pop истории, без пересоздания живых */
+  await win.eval("loadSession('cur96'); 1");
+  await sleep(120);
+  const back = JSON.parse(win.eval(`JSON.stringify({ pops: document.querySelectorAll('#log .msg.pop').length,
+    msgs: document.querySelectorAll('#log .msg').length })`));
+  check(back.pops >= 2 && back.pops === back.msgs, "возврат в кэшированный чат тоже показывает пузыри с pop", back);
+  dom.window.close();
+}
+
 (async () => {
+  await s96_history_bubbles_pop_from_sides_on_chat_switch();
   await s94_old_history_final_not_reanimated();
   await s95_reveal_uniform_and_chips_before_text();
   await s91_bg_finished_new_chat_history_prefetched();
