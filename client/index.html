@@ -223,7 +223,9 @@ button.act.bad{color:var(--bad)}
 .prow .meta{display:block}
 .srow .meta .t{flex:1 1 auto;min-width:0;font-size:14.5px;line-height:1.3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
 .srow .meta .t .tl{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.srow.leaving{pointer-events:none}
+.srow.leaving{pointer-events:none;cursor:default}
+button:not(:disabled){cursor:pointer}
+button:disabled{cursor:default}
 .srow .meta .d{font-size:11.5px;color:var(--dim);margin-top:3px}
 .dot{flex:0 0 auto;width:8px;height:8px;border-radius:50%;background:transparent}
 .dot.run{background:#e5a50a;box-shadow:0 0 0 3px rgba(229,165,10,.18);animation:dotPulse 1.4s ease-in-out infinite}
@@ -452,7 +454,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 165";
+const BUILD = "v: 166";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -4043,6 +4045,7 @@ async function send(){
     if (me.current && S.sessionId === ""){
       /* всё ещё в новом окне: подставляем настоящий id; введённое в поле не трогаем */
       S.sessionId = sid; localStorage.setItem(LS.sess, sid);
+      consumeDraftRow(sid);            /* черновая строка становится настоящей без второй анимации */
       markCurrent();
       setTitle(s.title || "Новый чат");
       rememberTitle(sid, s.title || "Новый чат");
@@ -4973,6 +4976,11 @@ async function commitRename(){
 let newBusy = false;
 let newPending = null;      /* создание нового чата по первой отправке (идёт в фоне) */
 let newChatCtx = null;      /* пустое окно «Новый чат»: серверная сессия ещё не создана */
+/* Черновая строка «Новый чат» в списке: показывается сразу по кнопке (сессия на сервере
+   ещё не создана), при первой отправке превращается в настоящую строку (data-sid
+   подменяется на реальный id без пересоздания узла), при уходе без отправки — исчезает. */
+const DRAFT_ROW_ID = "__new__";
+let draftRow = null;
 let newSeq = 0;
 async function newSession(projectId){
   if (newBusy) return;
@@ -5003,6 +5011,15 @@ async function newSession(projectId){
        и передумал — в списке не остаётся пустого чата. Запоминаем только контекст
        (проект/cwd), send() создаст сессию при первой отправке. */
     newChatCtx = { projectId: p && p.id ? p.id : "", body, at: Date.now() };
+    /* черновая строка в списке сразу (с анимацией появления), хотя сессия в базе ещё не создана */
+    const nowD = Date.now() / 1000;
+    draftRow = { id: DRAFT_ROW_ID, title: "Новый чат", source: "local", started_at: nowD,
+      last_active: nowD, last_user_at: nowD, message_count: 0, running: false };
+    if (projData && projData.membership){
+      if (p && p.id) projData.membership[String(DRAFT_ROW_ID)] = p.id;
+      else delete projData.membership[String(DRAFT_ROW_ID)];
+    }
+    S.listSig = ""; projSig = "";
     S.sessionId = "";
     localStorage.removeItem(LS.sess);
     restoreDraft("");        /* поле пустое; черновик старого чата уже сохранён за ним */
@@ -5014,6 +5031,8 @@ async function newSession(projectId){
     log.innerHTML = "";
     logOwner = null;
     markCurrent();
+    if (listView === "project" && viewPid) renderProjectRows();
+    else if (listView === "all" && Array.isArray(lastRows)) renderSessions(lastRows);
     updateSendButton();
   } finally { newBusy = false; }
 }
@@ -5113,7 +5132,10 @@ function mergeMsgs(oldList, page){
 /* подпись загруженной истории по сессиям: не перерисовывать ленту, если не изменилось */
 const histSig = {};
 function loadSession(id, opts){
-  if (id) newChatCtx = null;   /* ушли из пустого нового чата — черновик не сохраняем */
+  if (id){
+    if (clearDraftRow()) refreshListIfOpen();   /* ушли из «Нового чата» — черновая строка исчезает */
+    newChatCtx = null;   /* ушли из пустого нового чата — черновик не сохраняем */
+  }
   diagSend({ kind: "loadSession", id: String(id || "").slice(-8), silent: !!(opts && opts.silent),
     forceResume: !!(opts && opts.forceResume), force: true,
     stack: (() => { try { return (new Error()).stack.split("\n").slice(2, 5).map(x => x.trim().replace(/^at /, "")).join(" <- ").slice(0, 220); } catch { return ""; } })() });
@@ -5569,11 +5591,15 @@ async function loadOlder(){
 }
 
 async function deleteCurrent(){
-  if (!S.sessionId) return;
+  const oldSid = S.sessionId;
+  if (!oldSid) return;
   if (!confirm("Удалить чат «" + $("h-title").textContent + "»? Действие необратимо.")) return;
   try {
-    const r = await api(`/api/sessions/${encodeURIComponent(S.sessionId)}`, { method: "DELETE", headers: authHeaders() });
+    const r = await api(`/api/sessions/${encodeURIComponent(oldSid)}`, { method: "DELETE", headers: authHeaders() });
     if (!r.ok && r.status !== 404){ toast("Удаление: HTTP " + r.status); return; }
+    /* строку убираем из списка сразу (схлопывается), не дожидаясь sessions.changed:
+       иначе кэш списка успевает её вернуть и анимация срывается */
+    dropSessionRow(oldSid);
     S.sessionId = ""; localStorage.removeItem(LS.sess); log.innerHTML = "";
     /* переключаемся на самый свежий чат; новый создаём только если других нет */
     let next = null;
@@ -5923,8 +5949,9 @@ async function fetchSessions(){
 
 /* активная сессия в списке: подсветку двигаем при каждом переключении, а не только при перерисовке */
 function markCurrent(){
+  const curId = S.sessionId || (draftRow && newChatCtx ? DRAFT_ROW_ID : "");
   document.querySelectorAll("#sessions .srow").forEach(r => {
-    r.classList.toggle("cur", !!r.dataset.sid && r.dataset.sid === S.sessionId);
+    r.classList.toggle("cur", !!r.dataset.sid && r.dataset.sid === curId);
   });
 }
 
@@ -6024,20 +6051,63 @@ function startRowLeave(el){
     const h = el.getBoundingClientRect ? (el.getBoundingClientRect().height || 0) : 0;
     if (!(h > 1)){ done(); return; }
     a = el.animate([
-      { opacity: 1, transform: "translateY(0)", overflow: "hidden", height: h + "px",
+      { opacity: 1, transform: "translateX(0)", overflow: "hidden", height: h + "px",
         paddingTop: cs ? cs.paddingTop : "11px", paddingBottom: cs ? cs.paddingBottom : "11px",
         marginTop: cs ? cs.marginTop : "2px", marginBottom: cs ? cs.marginBottom : "2px" },
-      { opacity: 0, transform: "translateY(-4px)", overflow: "hidden", height: "0px",
+      { opacity: 0, transform: "translateX(-14px)", overflow: "hidden", height: "0px",
         paddingTop: "0px", paddingBottom: "0px", marginTop: "0px", marginBottom: "0px" }
-    ], { duration: 300, easing: "cubic-bezier(.22,.85,.25,1)" });
+    ], { duration: 380, easing: "cubic-bezier(.4,0,.2,1)" });
     el._leaveCancel = () => { try { a.cancel(); } catch {} };
     if (a && a.finished && a.finished.then) a.finished.then(done, done);
-    el._leaveTimer = setTimeout(done, 650);   /* страховка, если анимация не доиграла */
+    el._leaveTimer = setTimeout(done, 800);   /* страховка, если анимация не доиграла */
   } catch { done(); }
+}
+/* только что удалённые этим клиентом сессии: не даём серверному кэшу списка их «оживить» */
+const recentlyDeleted = new Map();
+function dropSessionRow(sid){
+  if (!sid) return;
+  const key = String(sid);
+  recentlyDeleted.set(key, Date.now());
+  setTimeout(() => { try { recentlyDeleted.delete(key); } catch {} }, 12000);
+  for (const arr of [fullRows, lastRows, projRows]){
+    if (!Array.isArray(arr)) continue;
+    for (let i = arr.length - 1; i >= 0; i--) if (arr[i] && arr[i].id === sid) arr.splice(i, 1);
+  }
+  try { wsDeltaIds.delete(key); wsDeltaDel.delete(key); } catch {}
+  if (draftRow && draftRow.id === sid){ try { clearDraftRow(); } catch {} }
+  S.listSig = ""; projSig = "";
+  const box = $("sessions");
+  const el = box && box.querySelector('.srow[data-sid="' + (window.CSS && CSS.escape ? CSS.escape(key) : key) + '"]');
+  if (el){ if (!booting) startRowLeave(el); else el.remove(); }
+}
+/* черновая строка «Новый чат»: убрать (ушли из нового чата без отправки) */
+function clearDraftRow(){
+  if (!draftRow) return false;
+  draftRow = null;
+  if (projData && projData.membership) delete projData.membership[String(DRAFT_ROW_ID)];
+  S.listSig = ""; projSig = "";
+  /* строку убираем сразу (схлопывается), даже если список сейчас не перерисовывается */
+  const box = $("sessions");
+  const el = box && box.querySelector('.srow[data-sid="' + DRAFT_ROW_ID + '"]');
+  if (el){ if (!booting) startRowLeave(el); else el.remove(); }
+  return true;
+}
+/* черновая строка стала настоящей сессией: тот же DOM-узел получает реальный data-sid
+   (никакого второго появления/анимации — строка просто продолжает жить) */
+function consumeDraftRow(sid){
+  const had = !!draftRow;
+  draftRow = null;
+  if (projData && projData.membership) delete projData.membership[String(DRAFT_ROW_ID)];
+  S.listSig = ""; projSig = "";
+  const box = $("sessions");
+  const el = box && box.querySelector('.srow[data-sid="' + DRAFT_ROW_ID + '"]');
+  if (el && sid){ el.dataset.sid = sid; }
+  return had;
 }
 function srowEl(s, marks, withTag){
   const row = document.createElement("div");
-  row.className = "srow" + (s.id === S.sessionId ? " cur" : "");
+  const isDraft = s.id === DRAFT_ROW_ID;
+  row.className = "srow" + (s.id === S.sessionId || (isDraft && !S.sessionId) ? " cur" : "");
   row.dataset.sid = s.id;
   /* проект в общем списке — только цветная полоска слева (справочно, не кнопка);
      точка справа остаётся за статусом «в работе/готово» */
@@ -6046,21 +6116,26 @@ function srowEl(s, marks, withTag){
   row.innerHTML = `<div class="meta"><div class="t"><span class="tl">${escapeHtml(row._title)}</span></div></div>
     <span class="${dotClass(s.id, marks)}"></span>`;
   row.addEventListener("click", async () => {
+    const id = row.dataset.sid || s.id;   /* id берём в момент клика: черновая строка получает реальный sid */
     closeDrawer();
-    if (s.id === S.sessionId){      /* уже открытый чат: не перерисовываем ленту зря */
-      /* клик по строке открытого чата = открыли его (шторка уже закрыта) — снять
-         зелёную точку; раньше silent-перечитка её не трогала, индикатор залипал */
-      if (document.visibilityState === "visible"){ clearResumeUnreadKeep(s.id); setSessionUnread(s.id, false, { force: true }); }
-      if (!S.runs.has(s.id)) loadSession(s.id, { silent: true });
+    if (id === DRAFT_ROW_ID){             /* клик по черновой строке = мы уже в этом новом чате */
+      try { input.focus({ preventScroll: true }); } catch { try { input.focus(); } catch {} }
       return;
     }
-    await loadSession(s.id);
+    if (id === S.sessionId){      /* уже открытый чат: не перерисовываем ленту зря */
+      /* клик по строке открытого чата = открыли его (шторка уже закрыта) — снять
+         зелёную точку; раньше silent-перечитка её не трогала, индикатор залипал */
+      if (document.visibilityState === "visible"){ clearResumeUnreadKeep(id); setSessionUnread(id, false, { force: true }); }
+      if (!S.runs.has(id)) loadSession(id, { silent: true });
+      return;
+    }
+    await loadSession(id);
   });
   return row;
 }
 /* Обновить уже нарисованную строку (без пересоздания DOM-узла) */
 function updateSrow(el, s, marks, withTag, animate){
-  el.classList.toggle("cur", s.id === S.sessionId);
+  el.classList.toggle("cur", s.id === S.sessionId || (s.id === DRAFT_ROW_ID && !S.sessionId));
   const title = s.title || "Новый чат";
   if (el._title !== title) rowSwapTitle(el, title, animate);
   syncRowProj(el, s, withTag);
@@ -6115,6 +6190,7 @@ function renderSessions(rows){
   const keep = box.scrollTop;
   box.dataset.view = "all";
   $("dfoot-info").textContent = BUILD;
+  if (draftRow && !S.sessionId && newChatCtx && !rows.some(r => r && r.id === draftRow.id)) rows = [draftRow, ...rows];
   if (!rows.length){
     box.innerHTML = `<div class="srow"><div class="meta"><div class="d">пока пусто</div></div></div>`;
     box._paintedView = "all";
@@ -6323,10 +6399,13 @@ function renderProjectRows(){
     const t = UT.get(x.id);
     if (t && t > (x.last_user_at || 0)) x.last_user_at = t;
   }
-  const rows = (projRows || [])
+  let rows = (projRows || [])
     .filter(s => !HIDDEN_SOURCES.has(String(s.source || "").toLowerCase()))
+    .filter(s => !recentlyDeleted.has(String(s.id || "")))
     .filter(s => (s.message_count || 0) > 0 || s.id === S.sessionId)
     .sort(rowSortCmp);
+  if (draftRow && !S.sessionId && newChatCtx && newChatCtx.projectId === viewPid
+    && !rows.some(r => r && r.id === draftRow.id)) rows = [draftRow, ...rows];
   box.dataset.view = "project";
   $("dfoot-info").textContent = BUILD;
   if (!rows.length){
@@ -6386,6 +6465,7 @@ function buildListViewRows(rawRows){
     /* кроны/субагенты/скрытые/архивные — клиент: у REST-списка нет серверного exclude
        (в официальном это делает sidebar-эндпоинт: exclude_sources + min_messages=1) */
     .filter(s => !HIDDEN_SOURCES.has(String(s.source || "").toLowerCase()) && !s.archived && !s.hidden)
+    .filter(s => !recentlyDeleted.has(String(s.id || "")))
     /* брошенные пустые «новые чаты» в список не показываем (кроме текущего) */
     .filter(s => (s.message_count || 0) > 0 || s.id === S.sessionId)
     .sort(rowSortCmp);
@@ -6423,7 +6503,7 @@ async function drawListView(rows){
       const p = projOf(x.id);
       return [x.id, x.message_count || 0, x.last_active || x.started_at || 0, x.last_user_at || 0, x.title || "",
         p ? p.id + ":" + (p.name || "") : ""].join(":");
-    }).join("|");
+    }).join("|") + "|" + (draftRow && !S.sessionId && newChatCtx ? "d:" + (newChatCtx.projectId || "") : "");
     if (sig !== S.listSig || !$("sessions").children.length || $("sessions").dataset.view !== "all"){
       S.listSig = sig;
       renderSessions(rows);

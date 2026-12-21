@@ -1749,3 +1749,28 @@ ctx; тулкол сразу fresh), 93 (syncBubbleNode не обрывает `.
   0→38.8px один раз, автопереименование «Новый чат» → заголовок 150+260 мс на `.tl`,
   удаление через REST — `.srow.cur.leaving`, height 38.8→0 за 300 мс, узел удалён, ошибок
   JS нет. 608 ok.
+## v: 166: удаление заметнее, черновая строка «Новый чат», курсор-указатель на кнопках
+
+- Удаление строки: `startRowLeave` — 380 мс, `cubic-bezier(.4,0,.2,1)`, height/padding/
+  margin/opacity схлопываются + `translateX(-14px)` (старая `cubic-bezier(.22,.85,.25,1)`
+  с 300 мс почти мгновенно «схлопывала» строку в начале — казалось, что анимации нет).
+  Замер в Chrome: высота 39→28→7→1 px на 0/106/206/306 мс, opacity 1→0.73→0.19→0.03.
+- `deleteCurrent`: после успешного DELETE сразу `dropSessionRow(oldSid)` — убирает строку из
+  `fullRows/lastRows/projRows`, стартует схлопывание в DOM и кладёт id в `recentlyDeleted`
+  (12 с), чтобы кэш списка (`fetchSessions`/`/projects/sessions`) не вернул строку и не
+  оборвал анимацию; фильтр в `buildListViewRows`/`renderProjectRows`.
+- Черновая строка «Новый чат» (`DRAFT_ROW_ID = "__new__"`, `draftRow`): `newSession()` сразу
+  показывает её в списке (сверху, `.cur`, с полоской проекта если чат в проекте) с
+  анимацией появления 380 мс, при этом сессия на сервере по-прежнему НЕ создаётся до первой
+  отправки (v138 действует). В `renderSessions`/`renderProjectRows` строка подмешивается
+  при `!S.sessionId && newChatCtx`, в `drawListView` sig учитывает черновик. В `launchRun`
+  `consumeDraftRow(sid)` подменяет `data-sid` у того же DOM-узла — никакой второй анимации.
+  Уход из нового чата без отправки (`loadSession` → `clearDraftRow`) — строка
+  схлопывается. Клик по черновой строке только закрывает шторку и фокусирует поле.
+  Клик по обычной строке берёт id из `row.dataset.sid` в момент клика (не из замыкания).
+- Курсор: `button:not(:disabled){cursor:pointer}` (+ `.srow.leaving{cursor:default}`);
+  проверено computed cursor=pointer у #btn-new2/#btn-projects/#btn-rename/#btn-del/#send/#btn-menu/.srow.
+- Тесты 17, 42 (черновая строка и превращение в реальную), 97 (380 мс, .leaving). Реальный
+  Chrome v166: клик «Новый чат» — строка `__new__` 380 мс height 0→38.8; после отправки тот
+  же DOM-узел с реальным sid, без второй анимации; автопереименование 150+260; удаление
+  кнопкой в шапке (confirm) — `.srow.cur.leaving` 380 мс, узел удалён, ошибок JS нет. 613 ok.

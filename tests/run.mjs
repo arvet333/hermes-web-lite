@@ -904,21 +904,24 @@ async function s17_list_via_ws() {
   check(![...doc.querySelectorAll("#sessions .srow")].some(e => (e.textContent || "").includes("Третий чат")),
     "удалённая сессия пропала из списка");
 
-  /* новый чат: до первой отправки пустой строки в списке нет; после отправки — сразу */
+  /* новый чат: черновая строка «Новый чат» сразу в списке (сессия на сервере ещё не создана),
+     при первой отправке тот же узел получает реальный id */
   await ev(dom, "newSession()");
   check(win.eval("S.sessionId") === "", "новый чат открыт без сессии на сервере");
-  const hasEmptyRow = [...doc.querySelectorAll("#sessions .srow")].some(e => (e.textContent || "").includes("Новый чат"));
-  check(!hasEmptyRow && doc.querySelectorAll("#sessions .srow").length === 2,
-    "пустая строка нового чата не появляется в списке", doc.querySelectorAll("#sessions .srow").length);
+  const draftEl = doc.querySelector('#sessions .srow[data-sid="__new__"]');
+  check(!!draftEl && (draftEl.textContent || "").includes("Новый чат") && draftEl.classList.contains("cur"),
+    "черновая строка «Новый чат» сразу в списке и подсвечена", doc.querySelectorAll("#sessions .srow").length);
+  check(doc.querySelectorAll("#sessions .srow[data-sid]").length === 3,
+    "строк 3: черновая сверху + две старые", doc.querySelectorAll("#sessions .srow[data-sid]").length);
   doc.getElementById("input").textContent = "первое сообщение";
   doc.getElementById("input").dispatchEvent(new win.Event("input", { bubbles: true }));
   doc.getElementById("send").click();
   await sleep(400);
   const sid = win.eval("S.sessionId");
   check(String(sid).startsWith("local-"), "чат создан после первой отправки", sid);
-  const hasRow = [...doc.querySelectorAll("#sessions .srow")].some(e => (e.textContent || "").includes("Новый чат"));
-  check(hasRow && doc.querySelectorAll("#sessions .srow").length === 3,
-    "строка нового чата в списке сразу после отправки", doc.querySelectorAll("#sessions .srow").length);
+  const convEl = doc.querySelector(`#sessions .srow[data-sid="${sid}"]`);
+  check(!!convEl && convEl === draftEl && doc.querySelectorAll("#sessions .srow[data-sid]").length === 3,
+    "черновая строка стала настоящей без дубля и без пересоздания узла", doc.querySelectorAll("#sessions .srow").length);
   dom.window.close();
 }
 
@@ -1830,6 +1833,9 @@ async function s42_new_chat_opens_instantly() {
   check(win.localStorage.getItem("hl_session") === null, "старый id не висит в localStorage");
   check(gw.sent.filter(m => m.method === "session.create").length === 0,
     "просто нажали «Новый чат» и не отправили → сессия на сервере НЕ создана", gw.sent.map(m => m.method));
+  const draftRow = doc.querySelector('#sessions .srow[data-sid="__new__"]');
+  check(!!draftRow && (draftRow.textContent || "").includes("Новый чат") && draftRow.classList.contains("cur"),
+    "черновая строка «Новый чат» уже в списке и подсвечена (сессия при этом не создана)");
   /* человек печатает и жмёт отправить: сессия создаётся только сейчас, сообщение видно сразу */
   const inp = doc.getElementById("input");
   inp.textContent = "привет";
@@ -1850,6 +1856,16 @@ async function s42_new_chat_opens_instantly() {
   check(gw.sent.some(m => m.method === "prompt.submit" && m.params.text === "привет" && m.params.session_id === sid),
     "отправка дождалась создания и ушла уже с настоящим id");
   check(gw.sent.filter(m => m.method === "session.create").length === 1, "создан ровно один чат");
+  const realRow = doc.querySelector('#sessions .srow[data-sid="' + sid + '"]');
+  check(!!realRow && realRow === draftRow, "черновая строка стала строкой сессии (тот же DOM-узел)");
+  /* новый чат без отправки → черновая строка есть; ушли в другой чат → исчезает */
+  await win.eval("newSession(); 1");
+  await sleep(80);
+  check(!!doc.querySelector('#sessions .srow[data-sid="__new__"]'), "черновая строка «Новый чат» появилась сразу");
+  await win.eval("loadSession('oldchat'); 1");
+  await sleep(250);
+  check(!doc.querySelector('#sessions .srow[data-sid="__new__"]'),
+    "ушли из нового чата без отправки — черновая строка исчезла");
   dom.window.close();
 }
 
@@ -4333,9 +4349,10 @@ async function s97_session_list_animations() {
       w.eval(`window.__anim = [];
         Element.prototype.animate = function(kf, opt){
           const d = (opt && opt.duration) || 0;
+          const isLeave = !!(kf && kf[1] && kf[1].height === "0px");
           window.__anim.push({ sid: (this.dataset && this.dataset.sid) || "", cls: String(this.className || ""),
             dur: d, from: kf && kf[0], to: kf && kf[1] });
-          if (d === 300) return { cancel(){}, finished: new Promise(r => { window.__leaveDone = r; }) };
+          if (isLeave) return { cancel(){}, finished: new Promise(r => { window.__leaveDone = r; }) };
           return { cancel(){}, finished: Promise.resolve() };
         };
         HTMLElement.prototype.getBoundingClientRect = function(){
@@ -4387,8 +4404,8 @@ async function s97_session_list_animations() {
   const leaveRow = doc.querySelector('#sessions .srow[data-sid="q3"]');
   const a3 = win.__anim.slice();
   check(!!leaveRow && leaveRow.classList.contains("leaving"), "удалённая строка сначала схлопывается (.leaving)", !!leaveRow);
-  check(a3.length === 1 && a3[0].sid === "q3" && a3[0].dur === 300 && a3[0].to && a3[0].to.height === "0px",
-    "анимация исчезновения 300 мс, height→0", a3.map(x => [x.sid, x.dur]));
+  check(a3.length === 1 && a3[0].sid === "q3" && a3[0].dur === 380 && a3[0].to && a3[0].to.height === "0px",
+    "анимация исчезновения 380 мс, height→0", a3.map(x => [x.sid, x.dur]));
   win.__leaveDone();
   await sleep(60);
   check(!doc.querySelector('#sessions .srow[data-sid="q3"]'), "после анимации строка удалена из DOM");
