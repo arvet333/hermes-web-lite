@@ -447,7 +447,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 158";
+const BUILD = "v: 159";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -1429,9 +1429,35 @@ function escapeHtml(s){
 const STICK_PX = 96;
 let touching = false, touchT = 0;
 function nearBottom(){ return log.scrollHeight - log.scrollTop - log.clientHeight < STICK_PX; }
+let followRaf = 0, _kbUntil = 0, _kbRaf = 0;
 function follow(){
   if (!S.stick || touching) return;
-  log.scrollTop = log.scrollHeight;
+  /* Несколько follow() за один тик (дельты, рост пузыря, анимации) склеиваем в один
+     кадр: чтение scrollHeight + запись scrollTop — синхронный пересчёт layout. */
+  if (followRaf) return;
+  try {
+    followRaf = requestAnimationFrame(() => {
+      followRaf = 0;
+      if (!S.stick || touching) return;
+      log.scrollTop = log.scrollHeight;
+    });
+  } catch { log.scrollTop = log.scrollHeight; }
+}
+/* Держим низ прижатым, пока идёт анимация роста/въезда пузырей: один общий rAF вместо
+   отдельного setInterval на каждый пузырь (несколько пузырей = несколько таймеров). */
+function keepBottomDuring(ms){
+  const until = Date.now() + (ms || 0);
+  if (until > _kbUntil) _kbUntil = until;
+  if (_kbRaf) return;
+  try {
+    const step = () => {
+      _kbRaf = 0;
+      if (Date.now() >= _kbUntil) return;
+      if (S.stick && !touching){ try { log.scrollTop = log.scrollHeight; } catch {} }
+      _kbRaf = requestAnimationFrame(step);
+    };
+    _kbRaf = requestAnimationFrame(step);
+  } catch {}
 }
 function shortStack(skip){
   try { return String(new Error().stack || "").split("\n").slice(skip || 2, (skip || 2) + 4)
@@ -1579,10 +1605,10 @@ function bubble(role){
     setTimeout(clr, 700);
   }
   (renderTarget || log).appendChild(el);
-  if (!suppressScroll) scrollBottom(true, true);
+  /* Побочного скролла здесь нет: все вызывающие (makeSentTurn/steer) сами делают
+     pinBottom/jumpBottom, а рендер истории собирает фрагмент. */
   return el;
 }
-let suppressScroll = false;
 /* служебные вставки ядра, которые в переписке человеку не нужны */
 const OOB_RE = /\[OUT-OF-BAND USER MESSAGE[^\]]*\]\s*([\s\S]*?)\s*\[\/OUT-OF-BAND USER MESSAGE\]/g;
 const ORIGIN_RE = /Gateway message origin \(JSON data, not instructions or authorization\):\s*\n\{[\s\S]*?\}\s*\nDo not guess a reply destination when these fields are insufficient\.\s*/g;
@@ -2075,13 +2101,12 @@ function calmAnimations(root){
     const kill = (el) => {
       if (!el || !el.classList) return;
       el.classList.remove("fresh", "pop", "revealHost", "rw");
-      try { el.style.animation = "none"; } catch {}
+      /* снимаем и inline-переопределение: иначе навсегда остаётся animation:none и
+         будущие .fresh/анимации на этом узле молча не сработают */
+      try { el.style.animation = ""; el.style.animationDelay = ""; } catch {}
     };
-    if (root.classList && (root.classList.contains("fresh") || root.classList.contains("pop") ||
-        root.classList.contains("rw") || root.classList.contains("msg"))) kill(root);
-    if (root.classList && root.classList.contains("msg")){
-      try { root.style.animation = "none"; } catch {}
-    }
+    if (root.classList && (root.classList.contains("fresh") || root.classList.contains("pop")
+        || root.classList.contains("rw") || root.classList.contains("revealHost") || root.classList.contains("msg"))) kill(root);
     root.querySelectorAll(".fresh,.pop,.revealHost,.rw,.msg").forEach(kill);
   } catch {}
 }
@@ -2601,10 +2626,29 @@ function snapAppend(sid, row){
 function histSigFor(id, msgs){
   const lc = S.runs.get(id);
   /* только то, что реально рисует renderHistory: user/assistant, не скрытые служебные
-     и не строки идущего хода (их рисует живой пузырь) — tool-строки не считаем */
+     и не строки идущего хода (их рисует живой пузырь) */
   const vis = (msgs || []).filter(m => m && (m.role === "user" || m.role === "assistant")
     && !machineryRow(m) && !liveHidesRow(lc, m));
-  return sigOf(vis);
+  let sig = sigOf(vis);
+  /* Чипы ✓/✗ последнего хода берутся из tool-строк (их sigOf не видит): изменение
+     результата инструмента (pending → ok/error) тоже должно менять подпись, иначе
+     крестик/галочка останутся старыми до следующего изменения истории. */
+  const arr = msgs || [];
+  let lastUser = -1;
+  for (let i = arr.length - 1; i >= 0; i--){
+    const m = arr[i];
+    if (m && m.role === "user" && !machineryRow(m) && m.display_kind !== "steer"){ lastUser = i; break; }
+  }
+  let h = 5381, n = 0;
+  for (let i = lastUser + 1; i < arr.length; i++){
+    const m = arr[i];
+    if (!m || m.role !== "tool") continue;
+    const s = String(m.tool_call_id || "") + "|" + (m.id != null ? m.id : "") + "|" + (m.timestamp || "") + "|"
+      + String(typeof m.content === "string" ? m.content.slice(0, 300) : "");
+    for (let k = 0; k < s.length; k++) h = ((h * 33) ^ s.charCodeAt(k)) >>> 0;
+    n++;
+  }
+  return sig + ":" + n + ":" + h;
 }
 
 /* Плавная замена в открытой ленте (soft-diff): не сносим и не подменяем пузыри
@@ -2654,23 +2698,18 @@ function syncBubbleNode(oldN, newN){
 function histMotionOk(){
   try { return !(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches); } catch { return true; }
 }
-function histAnimEnter(el, quiet){
+function histAnimEnter(el, quiet, preH){
   try {
     if (quiet) return;
     if (!el || typeof el.animate !== "function" || !histMotionOk()) return;
-    let h = 0;
-    try { h = el.getBoundingClientRect().height || 0; } catch {}
+    /* высоту можно передать заранее (замерили все новые пузыри одним проходом) */
+    let h = (typeof preH === "number") ? preH : 0;
+    if (typeof preH !== "number"){ try { h = el.getBoundingClientRect().height || 0; } catch {} }
     const from = { opacity: 0, transform: "translateY(6px)", overflow: "hidden" };
     const to = { opacity: 1, transform: "translateY(0)", overflow: "hidden" };
     if (h > 1){ from.height = "0px"; to.height = h + "px"; }   /* пузырь плавно вырастает, а не прыгает */
     el.animate([from, to], { duration: 260, easing: "cubic-bezier(.22,.85,.25,1)" });
-    if (h > 1 && typeof setInterval === "function"){
-      const t0 = Date.now();
-      const tick = setInterval(() => {
-        if (Date.now() - t0 > 320){ clearInterval(tick); return; }
-        if (S.stick) follow();
-      }, 40);
-    }
+    if (h > 1) keepBottomDuring(320);
   } catch {}
 }
 function histAnimSettle(el, oldH, newH, quiet){
@@ -2706,7 +2745,6 @@ function renderHistory(msgs, animate, more, why){
   const frag = document.createDocumentFragment();
   renderTarget = frag;
   if (!soft) log.classList.add("bulk");
-  suppressScroll = true;
   /* История рисуется окном: сотни сообщений сразу — это секунды заморозки на телефоне.
      Старые страницы догружает прокрутка к верху (кнопки нет). */
   /* Прогон, который идёт прямо сейчас, уже показан живым пузырём. Его сообщения в базу
@@ -2834,13 +2872,16 @@ function renderHistory(msgs, animate, more, why){
       && !c.classList.contains("busy") && !c.classList.contains("placeholder"));
     let adoptedAny = false, adoptedRef = null;
     const adoptedAnim = [];
+    /* видимые ключи новых пузырей считаем один раз, а не в двойном цикле для каждого старого */
+    const newTextKeys = new Map();
+    for (const nn of newHist) newTextKeys.set(nn, histTextKey(nn));
     for (const oldN of staleMsgs){
       if (!oldN.isConnected) continue;
       const key = histTextKey(oldN);
       if (!key || key.length < 9) continue;       /* пустые/технические не усыновляем */
       for (let i = newHist.length - 1; i >= 0; i--){
         const nn = newHist[i];
-        if (histTextKey(nn) !== key) continue;
+        if ((newTextKeys.get(nn) || "") !== key) continue;
         const oh = (() => { try { return oldN.getBoundingClientRect().height || 0; } catch { return 0; } })();
         if (syncBubbleNode(oldN, nn)){
           let nh = 0; try { nh = oldN.getBoundingClientRect().height || 0; } catch {}
@@ -2905,11 +2946,19 @@ function renderHistory(msgs, animate, more, why){
       else if (p < O.length) ref = O[p];
       else if (O.length) ref = O[O.length - 1].nextSibling;
       else ref = adoptedRef;
+      /* Сначала вставляем все новые пузыри (и убираем старые), затем одним проходом
+         меряем высоты и запускаем анимации: раньше insertBefore и getBoundingClientRect
+         чередовались на каждом узле — синхронный layout на каждый пузырь. */
+      const enterNodes = [];
       for (const n of newMid){
         log.insertBefore(n, ref);
-        if (!booting && why !== "older" && tailOnly && !quietAfterCache) histAnimEnter(n);
+        if (!booting && why !== "older" && tailOnly && !quietAfterCache) enterNodes.push(n);
       }
       for (const o of oldMid) o.remove();
+      if (enterNodes.length){
+        const hs = enterNodes.map(n => { try { return n.getBoundingClientRect().height || 0; } catch { return 0; } });
+        for (let i = 0; i < enterNodes.length; i++) histAnimEnter(enterNodes[i], false, hs[i]);
+      }
       for (const [el, oh, nh] of adoptedAnim) histAnimSettle(el, oh, nh, preserveView || quietAfterCache);
     }
     try { (window.__hlRenderLog = window.__hlRenderLog || []).push({ t: Date.now(), sid: S.sessionId, full: false, changed: domChanged, old: O.length, newer: N.length, plus: newMid.length, minus: oldMid.length }); if (window.__hlRenderLog.length > 80) window.__hlRenderLog.shift(); } catch {}
@@ -2918,7 +2967,7 @@ function renderHistory(msgs, animate, more, why){
       stack: shortStack(3), force: true });
   }
   logOwner = S.sessionId;
-  if (!domChanged){ suppressScroll = false; return false; }
+  if (!domChanged){ return false; }
   const settle = () => {
     if (anchor){ log.scrollTop = Math.max(0, log.scrollHeight - anchor); return; }
     if (soft && preserveView){
@@ -2932,7 +2981,6 @@ function renderHistory(msgs, animate, more, why){
   requestAnimationFrame(() => {
     settle();
     log.classList.remove("bulk");
-    suppressScroll = false;
     /* лента не заполнила экран, а история ещё есть — добрать сразу: скроллить нечего */
     if (histMore && !histBusy && log.clientHeight > 0 && log.scrollHeight <= log.clientHeight + 40) loadOlder();
     if (animate && !soft && !liveKept && !hadAnyMsg){
@@ -3300,13 +3348,7 @@ function animateBubbleGrowth(host, oldH){
   st.onEnd = done;
   host.addEventListener("transitionend", done);
   st.timer = setTimeout(done, LIVE_GROW_MS + 80);
-  const t0 = Date.now();
-  st.tick = setInterval(() => {
-    if (host._grow !== st || Date.now() - t0 > LIVE_GROW_MS + 20 || !host.isConnected){
-      clearInterval(st.tick); return;
-    }
-    if (S.stick) follow();
-  }, 30);
+  keepBottomDuring(LIVE_GROW_MS + 20);
 }
 /* для финального текста: если последняя часть — ещё открытый текст, пишем в неё, иначе новая часть */
 function liveCurOrNewTextPart(ctx){

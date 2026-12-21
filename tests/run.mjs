@@ -2346,7 +2346,7 @@ async function s55_returning_to_chat_does_not_replay_chip_animations() {
   check(after.rootSame === true, "живой пузырь тот же DOM-узел и на месте");
   check(after.nodesSame === true, "уже показанные чипы — те же узлы, ничего не пересоздано", after.chips);
   check(after.fresh === 0, "после возврата нет fresh-классов (анимация не повторяется)", after.fresh);
-  check(after.pop === 0 && after.anim === "none", "пузырь тоже не pop-ает заново", [after.pop, after.anim]);
+  check(after.pop === 0 && after.anim === "", "пузырь тоже не pop-ает заново, inline animation не залипает", [after.pop, after.anim]);
   /* новые события после возврата всё ещё анимируются */
   emit({ type: "tool.start", seq: 3, payload: { tool_id: "T5", name: "terminal", context: "echo 5", args: { command: "echo 5" } } });
   await sleep(120);
@@ -3939,8 +3939,35 @@ async function s87_history_sig_detects_content_edit() {
   dom.window.close();
 }
 
+async function s88_hist_sig_sees_tool_status_change() {
+  console.log("\n88. подпись истории видит смену статуса инструмента (✗→✓ в чипе) без смены id/текста сообщений");
+  const srv = makeServer();
+  srv.addSession("t88", "Статус чипа");
+  srv.addMsg("t88", { id: 1, role: "user", content: "запусти", timestamp: 1000 });
+  srv.addMsg("t88", { id: 2, role: "assistant", content: "", timestamp: 1001,
+    tool_calls: [{ id: "k88", function: { name: "terminal", arguments: '{"command":"ls"}' } }] });
+  srv.addMsg("t88", { id: 3, role: "tool", tool_call_id: "k88", tool_name: "terminal", content: '{"status":"error"}', timestamp: 1002 });
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "t88", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(600);
+  check(!!doc.querySelector("#log .msg.agent .chip .err"), "сначала в чипе ✗ (ошибка инструмента)");
+  /* строка результата та же по id/времени, но результат стал ok */
+  srv.messages.t88.find(m => m.id === 3).content = '{"status":"ok"}';
+  await win.eval("loadSession('t88', {silent:true})");
+  await sleep(400);
+  const res = JSON.parse(win.eval(`JSON.stringify({
+    err: document.querySelectorAll("#log .msg.agent .chip .err").length,
+    tick: document.querySelectorAll("#log .msg.agent .chip .tick").length,
+    agents: document.querySelectorAll("#log .msg.agent").length
+  })`));
+  check(res.err === 0 && res.tick === 1, "чип обновился на ✓ после тихой перечитки", res);
+  check(res.agents === 1, "пузырь остался один (без дублей)", res.agents);
+  dom.window.close();
+}
+
 (async () => {
   await s80_open_chat_first_time_after_final_reveals();
+  await s88_hist_sig_sees_tool_status_change();
   await s87_history_sig_detects_content_edit();
   await s86_snapshot_debounced_unchanged_skipped_bounded();
   await s84_live_answer_deferred_and_revealed_on_finish();
