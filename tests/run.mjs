@@ -3414,6 +3414,28 @@ async function s75_ws_images_and_files() {
   dom.window.close();
 }
 
+async function s80k_open_drawer_hides_keyboard() {
+  console.log("\n80к. открытие списка сессий снимает фокус с поля ввода (клавиатура уходит)");
+  const srv = makeServer();
+  srv.addSession("kb1", "Чат клавиатуры", { source: "telegram" });
+  srv.addMsg("kb1", { id: 1, role: "user", content: "привет", timestamp: 1000 });
+  srv.addMsg("kb1", { id: 2, role: "assistant", content: "ответ", timestamp: 1001 });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "kb1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(650);
+  const inp = doc.getElementById("input");
+  inp.focus();
+  check(doc.activeElement === inp, "поле ввода в фокусе перед открытием списка");
+  doc.getElementById("btn-menu").click();
+  await sleep(200);
+  check(doc.getElementById("drawer").classList.contains("open"), "список сессий открыт");
+  check(doc.activeElement !== inp, "фокус снят с поля ввода (клавиатура закроется)", doc.activeElement && doc.activeElement.id);
+  dom.window.close();
+}
+
 async function s77_chip_meta_for_bridge_and_skill_manage() {
   console.log("\n77. чипы tool_call и skill_manage показывают вложенный инструмент и аргументы");
   const srv = makeServer();
@@ -3720,6 +3742,7 @@ async function s80_open_chat_first_time_after_final_reveals() {
   await s73_hidden_answer_arrived_after_wake_reveals_live();
   await s76_stop_button_ws();
   await s77_chip_meta_for_bridge_and_skill_manage();
+  await s80k_open_drawer_hides_keyboard();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

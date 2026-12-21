@@ -447,7 +447,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 153";
+const BUILD = "v: 154";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -5075,7 +5075,21 @@ async function deleteCurrent(){
 }
 
 /* ---------- меню сессий ---------- */
+function hideKeyboard(){
+  /* на телефоне/планшете при открытии списка сессий прячем клавиатуру:
+     иначе поле ввода остаётся в фокусе под шторкой, клавиатура не уходит,
+     а курсор продолжает мигать посреди экрана */
+  try {
+    const ae = document.activeElement;
+    if (ae && ae !== document.body && typeof ae.blur === "function") ae.blur();
+    const inp = $("input");
+    if (inp && typeof inp.blur === "function") inp.blur();
+    const sel = window.getSelection && window.getSelection();
+    if (sel && sel.removeAllRanges) sel.removeAllRanges();
+  } catch {}
+}
 function openDrawer(){
+  hideKeyboard();
   /* кнопка «Сессии» и свайп слева всегда открывают главный список,
      даже если до этого смотрели проект или список проектов */
   if (listView !== "all" || viewPid || editPid){
