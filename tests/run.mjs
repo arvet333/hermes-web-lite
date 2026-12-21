@@ -3885,8 +3885,64 @@ async function s85_live_final_not_revealed_again_on_return() {
   dom.window.close();
 }
 
+async function s86_snapshot_debounced_unchanged_skipped_bounded() {
+  console.log("\n86. снимок в localStorage: тихие перечитки без изменений не пишут диск, запись отложенная, размер ограничен");
+  const srv = makeServer();
+  srv.addSession("s86", "Чат снимка");
+  srv.addMsg("s86", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
+  srv.addMsg("s86", { id: 2, role: "assistant", content: "длинный ответ для снимка", timestamp: 1001 });
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "s86", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(700 + 250);
+  const getSnap = () => win.eval('localStorage.getItem("hl_hist_v1") || ""');
+  const snap1 = getSnap();
+  check(snap1.includes("длинный ответ для снимка"), "снимок сохранён после загрузки", snap1.length);
+  await sleep(20);
+  await win.eval("loadSession('s86', {silent:true})");
+  await sleep(350);
+  const snap2 = getSnap();
+  check(snap2 === snap1, "повторная тихая перечитка с теми же данными не переписала снимок (t/JSON не менялись)");
+  /* snapAppend пишет диск отложенно: сразу после вызова localStorage ещё старый */
+  win.eval(`snapAppend("s86", { id: "local-86", role: "user", content: "свежий черновик-сообщение", timestamp: Date.now() / 1000 })`);
+  const immediate = getSnap();
+  check(immediate === snap1, "запись отложена: сразу после snapAppend диск не трогаем");
+  await sleep(300);
+  const after = getSnap();
+  check(after !== snap1 && after.includes("свежий черновик-сообщение"), "после задержки снимок обновлён");
+  const capt = win.eval(`(() => { const big = "а".repeat(20000); return snapCompact([{ id: 1, role: "assistant", content: big, timestamp: 1 }])[0].content.length; })()`);
+  check(capt <= 8001, "длинный текст в снимке обрезается до 8000 (+…)", capt);
+  const capped = win.eval(`(() => {
+    const msgs = []; for (let i = 0; i < 70; i++) msgs.push({ id: i + 1, role: "assistant", content: "б".repeat(7800), timestamp: 1000 + i });
+    return JSON.stringify(snapCompact(msgs)).length;
+  })()`);
+  check(capped < 620000, "снимок одной сессии ограничен ~600К символов, а не мегабайтами", capped);
+  dom.window.close();
+}
+
+async function s87_history_sig_detects_content_edit() {
+  console.log("\n87. подпись истории видит правку текста при тех же id (тихая перечитка обновляет пузырь)");
+  const srv = makeServer();
+  srv.addSession("s87", "Правка");
+  srv.addMsg("s87", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
+  srv.addMsg("s87", { id: 2, role: "assistant", content: "старый текст ответа", timestamp: 1001 });
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "s87", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(600);
+  check(doc.getElementById("log").textContent.includes("старый текст ответа"), "исходный текст на экране");
+  /* та же строка (id/время те же), но содержимое в базе поменялось */
+  srv.messages.s87.find(m => m.id === 2).content = "исправленный текст ответа";
+  await win.eval("loadSession('s87', {silent:true})");
+  await sleep(400);
+  const txt = doc.getElementById("log").textContent;
+  check(txt.includes("исправленный текст ответа") && !txt.includes("старый текст ответа"),
+    "тихая перечитка применила изменённый текст (подпись не «слепая»)", txt.slice(-80));
+  dom.window.close();
+}
+
 (async () => {
   await s80_open_chat_first_time_after_final_reveals();
+  await s87_history_sig_detects_content_edit();
+  await s86_snapshot_debounced_unchanged_skipped_bounded();
   await s84_live_answer_deferred_and_revealed_on_finish();
   await s85_live_final_not_revealed_again_on_return();
   await s81_markdown_cache_no_reparse();

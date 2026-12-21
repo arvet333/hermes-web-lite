@@ -447,7 +447,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 157";
+const BUILD = "v: 158";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -1121,10 +1121,18 @@ function sseFromRun(run, lastSeq, signal){
         if (signal.aborted) return close();
         signal.addEventListener("abort", close, { once: true });
       }
+      const firstAfter = (seq) => {
+        let lo = 0, hi = run.frames.length;
+        while (lo < hi){ const mid = (lo + hi) >> 1; if (run.frames[mid].seq <= seq) lo = mid + 1; else hi = mid; }
+        return lo;
+      };
       (async () => {
         while (alive){
-          const pend = run.frames.filter(f => f.seq > cursor);
-          if (pend.length){
+          /* seq кадров растёт монотонно: ищем первый непрочитанный двоичным поиском,
+             а не фильтруем весь массив (до 6000 кадров) на каждом пробуждении */
+          const start = firstAfter(cursor);
+          if (start < run.frames.length){
+            const pend = run.frames.slice(start);
             for (const f of pend){
               cursor = f.seq;
               if (!alive) break;
@@ -2450,6 +2458,67 @@ function rememberHist(sid, msgs, more){
    идут resume/REST. Раньше в этот момент «пропадало» последнее сообщение и не было
    ни ответа, ни «печатает» — выглядело, будто ничего не отправляли. */
 const SNAP_KEY = "hl_hist_v1";
+/* Снимок — только последний экран для холодного старта. Раньше он писался синхронно
+   (JSON.parse+stringify всего блоба, до мегабайт) на каждый тихий loadSession и на
+   каждую отправку: фризы на телефоне и риск квоты localStorage. Теперь разобранный
+   блоб живёт в памяти, подпись сравнивается (те же данные — диск не трогаем),
+   запись отложенная (один stringify на пачку), объём ограничен. */
+const SNAP_MAX_SESSIONS = 3;
+const SNAP_MAX_CHARS = 700000;     /* суммарный бюджет (символов) на все сессии снимка */
+const SNAP_DEBOUNCE_MS = 120;
+let _snapBlob = null, _snapTimer = 0;
+const _snapSig = new Map();
+function _snapLoadBlob(){
+  if (_snapBlob) return _snapBlob;
+  try {
+    const o = JSON.parse(localStorage.getItem(SNAP_KEY) || "{}");
+    _snapBlob = (o && typeof o === "object" && !Array.isArray(o)) ? o : {};
+  } catch { _snapBlob = {}; }
+  return _snapBlob;
+}
+function _snapEntryChars(e){
+  let n = 0;
+  for (const m of (e && e.msgs) || []){
+    n += 120;
+    if (typeof m.content === "string") n += m.content.length;
+    if (Array.isArray(m.tool_calls)) for (const c of m.tool_calls)
+      n += String((c && c.function && c.function.arguments) || "").length + 40;
+  }
+  return n;
+}
+function _snapSigOf(msgs){
+  if (!Array.isArray(msgs) || !msgs.length) return "";
+  const f = msgs[0], l = msgs[msgs.length - 1];
+  let n = 0;
+  for (const m of msgs) n += 1 + (typeof m.content === "string" ? m.content.length : 0);
+  return msgs.length + ":" + (f.id != null ? f.id : "") + ":" + (l.id != null ? l.id : "")
+    + ":" + (l.timestamp || "") + ":" + n;
+}
+function _snapFlush(){
+  clearTimeout(_snapTimer); _snapTimer = 0;
+  if (!_snapBlob) return;
+  try { localStorage.setItem(SNAP_KEY, JSON.stringify(_snapBlob)); } catch {}
+}
+function _snapSchedule(){
+  if (_snapTimer) return;
+  _snapTimer = setTimeout(_snapFlush, SNAP_DEBOUNCE_MS);
+}
+function _snapTrim(all, keepSid){
+  const ks = Object.keys(all).sort((a, b) => (all[b].t || 0) - (all[a].t || 0));
+  let total = ks.reduce((n, k) => n + _snapEntryChars(all[k]), 0);
+  for (let i = ks.length - 1; i >= 0 && total > SNAP_MAX_CHARS; i--){
+    const k = ks[i], e = all[k];
+    if (!e || !Array.isArray(e.msgs)) continue;
+    while (e.msgs.length > 12 && total > SNAP_MAX_CHARS){
+      const drop = e.msgs.shift();
+      total -= _snapEntryChars({ msgs: [drop] });
+    }
+    if (total > SNAP_MAX_CHARS && k !== keepSid){
+      total -= _snapEntryChars(e);
+      delete all[k];
+    }
+  }
+}
 function snapCompact(msgs){
   const out = [];
   for (const m of (msgs || []).slice(-90)){
@@ -2463,7 +2532,7 @@ function snapCompact(msgs){
       continue;
     }
     let content = typeof m.content === "string" ? m.content : "";
-    const lim = role === "assistant" ? 16000 : 8000;
+    const lim = role === "assistant" ? 8000 : 4000;
     if (content.length > lim) content = content.slice(0, lim) + "…";
     const o = { id: m.id, role, content, timestamp: m.timestamp };
     if (m.display_kind) o.display_kind = m.display_kind;
@@ -2484,33 +2553,45 @@ function snapCompact(msgs){
 function saveSnap(sid, msgs){
   if (!sid || !Array.isArray(msgs) || !msgs.length) return;
   try {
-    let all = {};
-    try { all = JSON.parse(localStorage.getItem(SNAP_KEY) || "{}") || {}; } catch { all = {}; }
     /* в снимок кладём ТОЛЬКО то, что реально видно в ленте: строки идущего хода
        (они уже в живом пузыре) не дублируем — иначе при холодном открытии снимок
        рисует их историей, а через 0.1 с подключается живой пузырь → вспышка дублей */
     const lc = S.runs.get(sid);
     const vis = (lc && !lc.done) ? msgs.filter(m => !liveHidesRow(lc, m)) : msgs;
-    all[sid] = { t: Date.now(), msgs: snapCompact(vis) };
+    const compact = snapCompact(vis);
+    if (!compact.length) return;
+    const sig = _snapSigOf(compact);
+    if (_snapSig.get(sid) === sig) return;      /* те же данные — диск не трогаем */
+    const all = _snapLoadBlob();
+    all[sid] = { t: Date.now(), msgs: compact };
+    _snapSig.set(sid, sig);
     const ks = Object.keys(all).sort((a, b) => (all[b].t || 0) - (all[a].t || 0));
-    while (ks.length > 3) delete all[ks.pop()];
-    localStorage.setItem(SNAP_KEY, JSON.stringify(all));
+    while (ks.length > SNAP_MAX_SESSIONS) delete all[ks.pop()];
+    _snapTrim(all, sid);
+    /* реальные изменения истории пишем сразу (один stringify из памяти, без JSON.parse
+       всего блоба): холодное открытие сразу видит последний экран; одинаковые данные
+       отсекаются подписью выше */
+    _snapFlush();
   } catch {}
 }
 function loadSnap(sid){
   try {
-    const all = JSON.parse(localStorage.getItem(SNAP_KEY) || "{}") || {};
-    const e = all[sid];
+    const e = _snapLoadBlob()[sid];
     if (!e || !Array.isArray(e.msgs) || !e.msgs.length) return null;
-    return { msgs: e.msgs, more: false };
+    return { msgs: e.msgs.slice(), more: false };
   } catch { return null; }
 }
 function snapAppend(sid, row){
   if (!sid || !row) return;
   try {
-    const cur = loadSnap(sid);
-    const base = (cur && cur.msgs) ? cur.msgs : ((histSid === sid && Array.isArray(histMsgs)) ? histMsgs : []);
-    saveSnap(sid, base.concat([row]));
+    const all = _snapLoadBlob();
+    const cur = (all[sid] && Array.isArray(all[sid].msgs)) ? all[sid].msgs : [];
+    const base = cur.length ? cur : ((histSid === sid && Array.isArray(histMsgs)) ? histMsgs : []);
+    const compact = snapCompact(base.concat([row]));
+    if (!compact.length) return;
+    all[sid] = { t: Date.now(), msgs: compact };
+    _snapSig.set(sid, _snapSigOf(compact));
+    _snapSchedule();
   } catch {}
 }
 
@@ -3210,9 +3291,11 @@ function animateBubbleGrowth(host, oldH){
     host.style.transition = "height " + (LIVE_GROW_MS / 1000) + "s cubic-bezier(.22,.85,.25,1)";
     host.style.height = newH + "px";
   });
-  const done = () => {
+  const done = (e) => {
+    /* transitionend всплывает от детей (mark/чипов) — слушаем только свой height */
+    if (e && e.target && e.target !== host) return;
     if (host._grow === st){ clearBubbleGrowthStyles(host); host._grow = null; }
-    try { host.removeEventListener("transitionend", done); } catch {}
+    try { host.removeEventListener("transitionend", st.onEnd); } catch {}
   };
   st.onEnd = done;
   host.addEventListener("transitionend", done);
@@ -3499,16 +3582,25 @@ const ICON_SEND = '<svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></s
 /* Иконка зависит только от того, идёт ли прогон в ТОЙ сессии, что открыта сейчас.
    Раньше рисовали по последнему setRunning(): уйдёшь из работающего чата в другой
    и там висит «стоп», хотя кнопка на самом деле отправляет. */
+let _sendBtnOn = null, _sendBtnTitle = "";
 function updateSendButton(){
   const live = !!(S.sessionId && S.runs.has(S.sessionId));
   /* «стоп» — только когда отправлять нечего. Начал печатать — на её месте «отправить»,
      и текст уходит в идущий прогон как уточнение на ходу (/steer). */
   const hasPayload = !!getText() || !!pending;
   const on = live && !hasPayload;
-  sendBtn.classList.toggle("stop", on);
-  sendBtn.innerHTML = on ? ICON_STOP : ICON_SEND;
-  sendBtn.title = on ? "Остановить" : (live ? "Дослать на ходу" : "Отправить");
-  sendBtn.setAttribute("aria-label", on ? "Остановить" : "Отправить");
+  /* innerHTML/иконку меняем только при реальной смене состояния (не дёргаем DOM на каждом syncLive) */
+  if (_sendBtnOn !== on){
+    _sendBtnOn = on;
+    sendBtn.classList.toggle("stop", on);
+    sendBtn.innerHTML = on ? ICON_STOP : ICON_SEND;
+  }
+  const title = on ? "Остановить" : (live ? "Дослать на ходу" : "Отправить");
+  if (_sendBtnTitle !== title || sendBtn.title !== title){
+    _sendBtnTitle = title;
+    sendBtn.title = title;
+    sendBtn.setAttribute("aria-label", on ? "Остановить" : "Отправить");
+  }
 }
 function setRunning(){
   updateSendButton();
@@ -4693,6 +4785,7 @@ async function newSession(projectId){
    пузырь пользователя — в чате появлялся дубль и ломался порядок. */
 const loadPending = new Map();
 const loadAgain = new Set();
+const loadAgainOpts = new Map();
 
 /* Окно истории. Запросы идут с include_compacted=1 (view=display): иначе API отдаёт
    только ACTIVE-строки (после автосжатия их 276), и старые сообщения до сжатия не
@@ -4749,7 +4842,24 @@ let renderAnchor = 0;    /* px от низа ленты до верха окна
 
 function sigOf(msgs){
   const f = msgs[0] || {}, l = msgs[msgs.length - 1] || {};
-  return msgs.length + ":" + (f.id != null ? f.id : "") + ":" + (l.id != null ? l.id : "") + ":" + (l.role || "");
+  /* Хэш содержимого: правка текста/аргументов tool_calls при тех же id должна менять
+     подпись, иначе тихая перечитка решит «история та же» и оставит старый текст. */
+  let h = 5381;
+  for (const m of (msgs || [])){
+    if (!m) continue;
+    let c = "";
+    if (typeof m.content === "string") c = m.content;
+    else if (Array.isArray(m.content)){ try { c = JSON.stringify(m.content); } catch { c = String(m.content.length); } }
+    let tc = "";
+    if (Array.isArray(m.tool_calls)) tc = m.tool_calls.map(x => {
+      const fn = (x && x.function) || {};
+      return String((x && x.id) || "") + ":" + String(fn.name || "") + ":" + String(fn.arguments || "");
+    }).join(",");
+    const s = (m.role || "") + "|" + (m.id != null ? m.id : "") + "|" + (m.timestamp || "") + "|"
+      + (m.display_kind || "") + "|" + (m.tool_call_id || "") + "|" + tc + "|" + c;
+    for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+  }
+  return msgs.length + ":" + (f.id != null ? f.id : "") + ":" + (l.id != null ? l.id : "") + ":" + (l.role || "") + ":" + h;
 }
 /* новые сообщения приходят сверху стека — склеиваем по id, страница важнее старой копии */
 function mergeMsgs(oldList, page){
@@ -4772,11 +4882,17 @@ function loadSession(id, opts){
   if (!id) return Promise.resolve();
   if (loadPending.has(id)){
     loadAgain.add(id);
+    /* осознанный повторный заход важнее фонового: не теряем forceResume/revealFinal/silent */
+    if (opts && (!loadAgainOpts.has(id) || !opts.silent)) loadAgainOpts.set(id, opts);
     return loadPending.get(id);
   }
   const p = loadSessionNow(id, opts || {}).catch(() => {}).finally(() => {
     loadPending.delete(id);
-    if (loadAgain.delete(id)) loadSession(id);
+    if (loadAgain.delete(id)){
+      const o = loadAgainOpts.get(id) || undefined;
+      loadAgainOpts.delete(id);
+      loadSession(id, o);
+    } else loadAgainOpts.delete(id);
   });
   loadPending.set(id, p);
   return p;
@@ -6436,7 +6552,7 @@ async function boot(){
   loadSessionList();
 
   window.addEventListener("pageshow", (e) => diagSend({ kind: "pageshow", persisted: !!e.persisted, force: true }));
-  window.addEventListener("pagehide", () => diagSend({ kind: "pagehide", force: true }));
+  window.addEventListener("pagehide", () => { _snapFlush(); diagSend({ kind: "pagehide", force: true }); });
   /* вернулись из фона (блокировка экрана) — подхватываем прогоны, которых уже нет в памяти */
   document.addEventListener("visibilitychange", () => {
     diagSend({ kind: "vis", force: true });
@@ -6490,6 +6606,7 @@ async function boot(){
     } else {
       /* запоминаем, какой финальный ответ был на экране до ухода в фон */
       hiddenBase = { sid: S.sessionId || "", key: assistantFinalKey(histMsgs) };
+      _snapFlush();   /* отложенный снимок не теряем на уходе в фон */
       /* уходя в фон, отпускаем SSE: iOS всё равно его усыпит, а так цикл сразу начнёт переподключение */
       for (const ctx of S.runs.values()){ if (ctx.abort){ try { ctx.abort.abort(); } catch {} } }
     }
