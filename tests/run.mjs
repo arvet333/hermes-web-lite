@@ -3313,12 +3313,14 @@ async function s74_hidden_tool_chips_reveal_on_wake() {
   const hid = JSON.parse(win.eval(`(() => {
     const chips = [...document.querySelectorAll('#log .msg.agent .chip')];
     return JSON.stringify({ n: chips.length, fresh: chips.filter(c => c.classList.contains("fresh")).length,
+      pend: chips.filter(c => c.classList.contains("pend")).length,
       delays: chips.map(c => c.style.animationDelay), animNone: chips.map(c => c.style.animation) });
   })()`));
   check(hid.n === 2, "догнанные чипы созданы в живом пузыре", hid);
   check(hid.fresh === 2, "на возврате чипы с fresh-анимацией", hid);
   check(hid.delays[0] === "0ms" && hid.delays[1] === "70ms", "появляются по очереди: 0мс и 70мс", hid.delays);
   check(hid.animNone.every(a => a !== "none"), "возврат/calmAnimations не погасили свежую анимацию", hid.animNone);
+  check(hid.pend === 0, "после проявления .pend снят (чипы видимы)", hid.pend);
   win.eval("window.__chips74 = [...document.querySelectorAll('#log .msg.agent .chip')]; 1");
   /* серия тулколов на виду тоже идёт по очереди */
   for (let i = 3; i <= 4; i++) {
@@ -3347,19 +3349,21 @@ async function s74_hidden_tool_chips_reveal_on_wake() {
     const last = chips[chips.length - 1];
     const ctx = S.runs.get('r74');
     const p = ctx && ctx.parts && ctx.parts.find(x => x && x.id === "h5");
-    return JSON.stringify({ n: chips.length, fresh: last && last.classList.contains("fresh"), pending: !!(p && p._pendingChipReveal) });
+    return JSON.stringify({ n: chips.length, fresh: last && last.classList.contains("fresh"),
+      pend: !!(last && last.classList.contains("pend")), pending: !!(p && p._pendingChipReveal) });
   })()`));
-  check(away.n === 5 && away.fresh === false && away.pending === true,
-    "пока пузырь не на экране — чип без fresh и помечен pending", away);
+  check(away.n === 5 && away.fresh === false && away.pending === true && away.pend === true,
+    "пока пузырь не на экране — чип без fresh, скрыт .pend и помечен pending", away);
   win.eval("S.runs.get('r74').detached = false; flushPendingReveals(S.runs.get('r74')); 1");
   await sleep(60);
   const back = JSON.parse(win.eval(`(() => {
     const chips = [...document.querySelectorAll('#log .msg.agent .chip')];
     const last = chips[chips.length - 1];
-    return JSON.stringify({ n: chips.length, fresh: last && last.classList.contains("fresh"), delay: last && last.style.animationDelay });
+    return JSON.stringify({ n: chips.length, fresh: last && last.classList.contains("fresh"),
+      pend: !!(last && last.classList.contains("pend")), delay: last && last.style.animationDelay });
   })()`));
-  check(back.n === 5 && back.fresh === true && back.delay === "0ms",
-    "после возврата отложенный чип получает fresh-анимацию", back);
+  check(back.n === 5 && back.fresh === true && back.delay === "0ms" && back.pend === false,
+    "после возврата отложенный чип получает fresh-анимацию (.pend снят)", back);
   dom.window.close();
 }
 
@@ -3965,7 +3969,95 @@ async function s88_hist_sig_sees_tool_status_change() {
   dom.window.close();
 }
 
+async function s89_history_turn_chips_stagger_on_first_open() {
+  console.log("\n89. первый вход в чат после финала в фоне: чипы последнего хода появляются по очереди и не сбрасываются soft-diff'ом");
+  const srv = makeServer();
+  srv.addSession("o89", "Другой");
+  srv.addMsg("o89", { id: 1, role: "user", content: "тут", timestamp: 900 });
+  srv.addSession("h89", "Фон-финал");
+  srv.addMsg("h89", { id: 1, role: "user", content: "сделай", timestamp: 1000 });
+  for (let i = 1; i <= 3; i++){
+    srv.addMsg("h89", { id: 10 + i, role: "assistant", content: "", timestamp: 1000 + i,
+      tool_calls: [{ id: "k89" + i, function: { name: "terminal", arguments: JSON.stringify({ command: "echo " + i }) } }] });
+    srv.addMsg("h89", { id: 20 + i, role: "tool", tool_call_id: "k89" + i, tool_name: "terminal",
+      content: '{"status":"ok"}', timestamp: 1000 + i + 0.1 });
+  }
+  srv.addMsg("h89", { id: 30, role: "assistant",
+    content: "Готово: все три шага проверены, ответ записан в историю пока чат был закрыт.", timestamp: 1010 });
+  srv.resumeFor = () => ({ running: false, pending: [] });
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "o89", hl_sess: "o89",
+    hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  await win.eval("loadSession('h89')");
+  await sleep(500);
+  const o = JSON.parse(win.eval(`(() => {
+    const chips = [...document.querySelectorAll('#log .msg.agent[data-hist="1"] .chip')];
+    window.__h89 = chips;
+    return JSON.stringify({ n: chips.length, fresh: chips.filter(c => c.classList.contains("fresh")).length,
+      pend: chips.filter(c => c.classList.contains("pend")).length,
+      delays: chips.map(c => c.style.animationDelay),
+      rw: document.querySelectorAll('#log .msg.agent[data-hist="1"] .rw').length });
+  })()`));
+  check(o.n === 3 && o.rw > 0, "история последнего хода: 3 чипа + раскрытый финал", o);
+  check(o.fresh === 3 && o.pend === 0, "чипы последнего хода тоже с fresh (не выскочили разом)", o);
+  check(o.delays[0] === "0ms" && o.delays[1] === "70ms" && o.delays[2] === "140ms", "чипы идут по очереди", o.delays);
+  /* тихая перечитка/soft-diff не считает fresh изменением и не сбрасывает анимацию */
+  win.eval("renderHistory(histMsgs, false, histMore, 'test'); 1");
+  await sleep(120);
+  const after = JSON.parse(win.eval(`(() => {
+    const chips = [...document.querySelectorAll('#log .msg.agent[data-hist="1"] .chip')];
+    return JSON.stringify({ n: chips.length,
+      same: chips.length === window.__h89.length && chips.every((c, i) => c === window.__h89[i]),
+      fresh: chips.filter(c => c.classList.contains("fresh")).length,
+      rw: document.querySelectorAll('#log .msg.agent[data-hist="1"] .rw').length });
+  })()`));
+  check(after.n === 3 && after.same === true, "soft-diff сохранил те же узлы чипов", after);
+  check(after.fresh === 3 && after.rw > 0, "fresh/rw не сброшены (ключ пузыря не зависит от классов анимации)", after);
+  dom.window.close();
+}
+
+async function s90_stale_resume_no_false_typing_placeholder() {
+  console.log("\n90. протухший resumeInfo (ход кончился, пока чат был закрыт) не показывает пустой пузырь с точками");
+  const srv = makeServer();
+  srv.addSession("cur90", "Текущий");
+  srv.addMsg("cur90", { id: 1, role: "user", content: "тут", timestamp: 1000 });
+  srv.addSession("old90", "Фон");
+  srv.addMsg("old90", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
+  srv.addMsg("old90", { id: 2, role: "assistant", content: "Ответ давно готов и лежит в истории, пока чат был закрыт.", timestamp: 1001 });
+  let resumeCalls = 0;
+  srv.resumeFor = (sid) => sid === "old90"
+    ? (resumeCalls++ === 0
+      ? { running: true, pending: [{ admission_id: "adm90", status: "started", display_kind: null }], execution_generation: 3 }
+      : { running: false, pending: [] })
+    : {};
+  const gw = makeGateway(srv);
+  gw.resumeDelay = 600;
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "cur90", hl_sess: "cur90", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  await win.eval("wsSub('old90', true)");   /* в кэше resume остался running=true */
+  win.eval("WST.resumeAt.set('old90', Date.now() - 120000); 1");  /* а ход давно закончился */
+  win.eval("loadSession('old90'); 1");
+  await sleep(140);
+  check(doc.querySelectorAll("#log .pending-typing").length === 0,
+    "по протухшему resume пустой пузырь с точками не появляется", doc.getElementById("log").innerHTML.slice(0, 200));
+  await sleep(1000);
+  const o = JSON.parse(win.eval(`JSON.stringify({
+    ph: document.querySelectorAll('#log .pending-typing, #log .msg.busy.placeholder').length,
+    text: document.getElementById('log').textContent.includes('Ответ давно готов'),
+    rw: document.querySelectorAll('#log .msg.agent .rw').length
+  })`));
+  check(o.ph === 0, "временный плейсхолдер не остался", o);
+  check(o.text === true && o.rw > 0, "после ответа resume/истории ответ на месте и плавно раскрыт", o);
+  dom.window.close();
+}
+
 (async () => {
+  await s89_history_turn_chips_stagger_on_first_open();
+  await s90_stale_resume_no_false_typing_placeholder();
   await s80_open_chat_first_time_after_final_reveals();
   await s88_hist_sig_sees_tool_status_change();
   await s87_history_sig_detects_content_edit();

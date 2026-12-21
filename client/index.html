@@ -114,6 +114,9 @@ header{display:flex;align-items:center;gap:4px;
 .chip b{color:var(--text);font-weight:600;opacity:.8;flex:0 0 auto}
 .chip .pv{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:0 1 auto}
 .chip .mark{transition:color .2s}
+/* чип, пришедший в фоне/скрытой вкладке: не виден, пока не «проявим» fresh-анимацией
+   (иначе при возврате он на миг появляется и тут же моргает, начиная fresh с нуля) */
+.chip.pend{opacity:0}
 /* Плавное «дописывание» после сна/фона: новые чипы и текстовые части, догруженные
    из истории в живой пузырь, появляются по очереди, а не подменяют весь пузырь разом */
 @keyframes chipIn{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
@@ -447,7 +450,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 159";
+const BUILD = "v: 160";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -497,10 +500,21 @@ const WST = {
   sreq: new Map(),          /* id серверного запроса -> {id, kind, sid, qid, questions} */
   execGen: new Map(),       /* session_id -> execution_generation (нужен session.steer/respond) */
   resumeInfo: new Map(),    /* session_id -> результат session.resume (running/pending — «ход идёт») */
+  resumeAt: new Map(),      /* session_id -> когда resumeInfo получен/подтверждён (свежесть) */
   svcAdm: new Set(),        /* admission_id сервисных ходов (internal_notification и пр.) — в ленту не рисуем */
   doneAdm: new Set(),       /* уже завершённые admission: запоздавший resume/реплей не должен
                                заводить новый пустой живой пузырь поверх истории (дубль) */
 };
+const RESUME_FRESH_MS = 15000;   /* session.resume running=true свеж, пока ход шлёт события */
+/* Протухший resumeInfo (ход закончился, пока чат был закрыт/вкладка спала) не должен
+   считаться «в работе»: иначе при входе в чат показывается пустой пузырь с точками
+   и зря пропускается кэш истории, а через секунду приходит готовый ответ. */
+function knownRunFresh(sid){
+  const ri = WST.resumeInfo && WST.resumeInfo.get(sid);
+  if (!ri || !ri.running) return false;
+  const at = (WST.resumeAt && WST.resumeAt.get(sid)) || 0;
+  return Date.now() - at < RESUME_FRESH_MS;
+}
 
 function wsUrl(){
   return (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws";
@@ -682,8 +696,7 @@ function applyBusySet(ids){
   }
   S.busyPrev = busy;
   if (pendingTypingSid && !busy.has(pendingTypingSid) && !S.runs.has(pendingTypingSid)){
-    const kr = WST.resumeInfo && WST.resumeInfo.get(pendingTypingSid);
-    if (!(kr && kr.running)) clearPendingTyping();
+    if (!knownRunFresh(pendingTypingSid)) clearPendingTyping();
   }
   syncBusyMark(prev);
   updateSendButton();
@@ -701,6 +714,7 @@ function wsDown(){
   WST.pend.clear();
   WST.subs.clear();   /* подписка живёт только в пределах соединения */
   WST.resumeInfo.clear();
+  if (WST.resumeAt) WST.resumeAt.clear();
   WST.sreq.clear();
   if (wasUp) wsRetry(); else WST.triesInRow = (WST.triesInRow || 0) + 1;
   /* ни разу не поднялись за две попытки — сокета тут нет, работаем старым путём */
@@ -800,6 +814,9 @@ function runFinish(run, status, output, extra){
   const name = status === "failed" ? "run.failed" : status === "cancelled" ? "run.cancelled" : "run.completed";
   frame(run, name, Object.assign({ output: output || run.text || "" }, extra || {}));
   if (WST.bySid.get(run.sid) === run.runId) WST.bySid.delete(run.sid);
+  /* финиш: resumeInfo больше не «running», иначе возврат в чат покажет фальшивый пузырь с точками */
+  const ri = WST.resumeInfo && WST.resumeInfo.get(run.sid);
+  if (ri && ri.running){ ri.running = false; if (WST.resumeAt) WST.resumeAt.set(run.sid, Date.now()); }
 }
 function termOf(outcome){
   const o = String(outcome || "").toLowerCase();
@@ -873,6 +890,7 @@ function wsForeignRun(sid, admissionId, admissionText){
       setTimeout(() => { if (S.sessionId === sid && !ctx.done) loadSession(sid, { silent: true }); }, 300);
     }
     log.appendChild(agentEl); if (S.stick) follow(); setRunning(true); flushCards();
+    flushPendingReveals(ctx);   /* чипы из записанных шагов — сразу с поочерёдной анимацией */
   }
   wsForeignFinish(ctx, admissionId, textEl, toolsEl, typingEl);
 }
@@ -941,6 +959,8 @@ async function wsForeignFinish(ctx, runId, textEl, toolsEl, typingEl){
   const watching = sid === S.sessionId && !$("drawer").classList.contains("open")
     && document.visibilityState === "visible" && !ctx.detached;
   S.finishedAt.set(sid, Date.now());
+  const riF = WST.resumeInfo && WST.resumeInfo.get(sid);
+  if (riF && riF.running){ riF.running = false; if (WST.resumeAt) WST.resumeAt.set(sid, Date.now()); }
   finishMark(sid, watching);
   clearBusyMark();
   refreshListIfOpen();
@@ -984,6 +1004,7 @@ function wsOnEvent(ev){
   const s = typeof ev.seq === "number" ? ev.seq : 0;
   if (s && s <= run.gwSeq) return;
   if (s) run.gwSeq = s;
+  if (WST.resumeInfo && WST.resumeInfo.has(sid) && WST.resumeAt) WST.resumeAt.set(sid, Date.now());
   if (typeof ev.execution_generation === "number") WST.execGen.set(sid, ev.execution_generation);
   const p = ev.payload || {};
   if (t === "message.delta"){
@@ -1015,8 +1036,10 @@ function wsOnEvent(ev){
     else runFinish(run, "cancelled", out);
   } else if (t === "session.info"){
     /* message.complete мог не дойти (обрыв) — тогда финал виден по running:false */
-    if (p.running === false && Array.isArray(p.pending) && p.pending.length === 0 && !run.done){
-      runFinish(run, "completed", run.text);
+    if (p.running === false){
+      const riI = WST.resumeInfo && WST.resumeInfo.get(sid);
+      if (riI && riI.running){ riI.running = false; if (WST.resumeAt) WST.resumeAt.set(sid, Date.now()); }
+      if (Array.isArray(p.pending) && p.pending.length === 0 && !run.done) runFinish(run, "completed", run.text);
     }
   }
 }
@@ -1157,11 +1180,15 @@ function sseFromRun(run, lastSeq, signal){
 async function wsSub(sid, force){
   /* force: при осознанном открытии/переключении чата перечитываем resume — кэш
      (running/pending) мог устареть, пока ход закончился или начался новый */
-  if (WST.subs.has(sid) && !force) return WST.resumeInfo.get(sid) || null;
+  if (WST.subs.has(sid) && !force){
+    const cached = WST.resumeInfo.get(sid) || null;
+    if (cached && cached.running && !knownRunFresh(sid)) return null;   /* протух running — перечитаем при force/открытии */
+    return cached;
+  }
   try {
     const r = await rpc("session.resume", { session_id: sid, omit_messages: true, defer_history: true }, 30000);
     WST.subs.add((r && r.session_id) || sid);
-    if (r) WST.resumeInfo.set(sid, r);
+    if (r){ WST.resumeInfo.set(sid, r); if (WST.resumeAt) WST.resumeAt.set(sid, Date.now()); }
     if (r && typeof r.execution_generation === "number") WST.execGen.set(sid, r.execution_generation);
     return r || null;
   } catch (e){
@@ -1727,7 +1754,7 @@ function applyChipFresh(ctx, chip, delayMs){
   chip._freshAt = Date.now();
   try { chip.style.animation = ""; } catch {}
   chip.style.animationDelay = Math.max(0, delayMs || 0) + "ms";
-  chip.classList.remove("fresh");
+  chip.classList.remove("fresh", "pend");
   /* перезапуск CSS-анимации с новым delay (после calmAnimations/невзведённого pending) */
   try { void chip.offsetWidth; } catch {}
   chip.classList.add("fresh");
@@ -1750,7 +1777,8 @@ function revealPendingChips(ctx){
   if (!ctx || !ctx.parts || !textPartInView(ctx)) return;
   const pend = [];
   for (const p of ctx.parts)
-    if (p && p.t === "tool" && p._pendingChipReveal && p.el && p.el.isConnected) pend.push(p);
+    if (p && p.t === "tool" && p.el && p.el.isConnected
+        && (p._pendingChipReveal || (p.el.classList && p.el.classList.contains("pend")))) pend.push(p);
   if (!pend.length) return;
   let n = 0;
   for (const p of pend){
@@ -1768,6 +1796,19 @@ function flushPendingReveals(ctx){
       revealLivePart(ctx, p, 0);
   }
 }
+/* Чипы последнего хода в истории (пришли, пока чат был закрыт/в фоне) появляются
+   по очереди, как и чипы живого пузыря. Класс fresh не влияет на канонический ключ
+   пузыря (histBubbleKey смотрит текст чипов), поэтому следующий soft-diff их не сотрёт. */
+function revealHistoryChips(agentEl){
+  try {
+    if (!agentEl || !agentEl.querySelectorAll) return 0;
+    const chips = [...agentEl.querySelectorAll(".tools .chip")];
+    chips.forEach((chip, i) => applyChipFresh(null, chip, Math.min(i, 14) * 70));
+    if (chips.length) diagSend({ kind: "reveal", action: "history_chips",
+      sid: String(S.sessionId || "").slice(-8), n: chips.length, force: true });
+    return chips.length;
+  } catch { return 0; }
+}
 function revealLastHistoryFinal(){
   try {
     const agents = [...log.querySelectorAll('.msg.agent[data-hist="1"]')];
@@ -1779,6 +1820,7 @@ function revealLastHistoryFinal(){
       if (!target) continue;
       if (target._revealing) return false;
       revealDoneText(target, 0);
+      revealHistoryChips(el);
       diagSend({ kind: "reveal", action: "history", chars: String(target.textContent || "").length,
         rw: target.querySelectorAll(".rw").length, force: true });
       return true;
@@ -2162,6 +2204,9 @@ function wsSyncCtxChips(ctx, msgs){
         const mp = Object.assign({}, pp, { el: dup.el });
         if (pp.t === "text" && pp.done && dup.t === "text" && !dup.done && !textPartInView(ctx))
           mp._pendingReveal = true;
+        /* отложенное появление чипа переживает слияние: иначе el с .pend остаётся
+           скрытым, а флаг _pendingChipReveal теряется и flush его уже не покажет */
+        if (pp.t === "tool" && dup._pendingChipReveal) mp._pendingChipReveal = true;
         merged.push(mp);
       }
     } else {
@@ -2304,7 +2349,7 @@ function wsSyncCtxChips(ctx, msgs){
             placeNew(curBox, idx);
           }
           if (textPartInView(ctx)) freshClass(chip);
-          else p._pendingChipReveal = true;
+          else { p._pendingChipReveal = true; chip.classList.add("pend"); }
           curBox.appendChild(chip);
           p.el = chip;
         } else {
@@ -2353,8 +2398,12 @@ function wsSyncCtxChips(ctx, msgs){
       if (!p.done){ openText = p; ctx.curTextPart = p; ctx.curToolsBox = null; ctx.text = p.text; }
     } else {
       if (!curBox){ curBox = document.createElement("div"); curBox.className = "tools"; host.appendChild(curBox); }
+      const hadEl = !!p.el;
       curBox.insertAdjacentHTML("beforeend", chipHtml({ name: p.name, pv: p.pv, ok: p.ok }));
       p.el = curBox.lastElementChild;
+      if (p._pendingChipReveal || (!hadEl && !textPartInView(ctx))){
+        p._pendingChipReveal = true; p.el.classList.add("pend");
+      }
       ctx.tools.push(p);
       if (p.id) ctx.toolIds.add(p.id);
     }
@@ -2679,7 +2728,8 @@ function histBubbleKey(el){
   if (!role) return "";
   let k = role + (el.classList.contains("steer") ? "s" : "");
   for (const c of el.children){
-    if (c.classList && c.classList.contains("tools")) k += "\u0001T:" + c.innerHTML;
+    if (c.classList && c.classList.contains("tools"))
+      k += "\u0001T:" + [...c.children].map(ch => String(ch.textContent || "")).join("\u0002");
     else k += "\u0001X:" + (c._srcText != null ? c._srcText : String(c.textContent || ""));
   }
   return k;
@@ -3562,8 +3612,10 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
           animateBubbleGrowth(growHost, growOldH);
         } else {
           /* пришло, пока приложение скрыто / пузырь не на экране: не проигрываем
-             анимацию в фоне, а откладываем до возврата (flushPendingReveals) */
+             анимацию в фоне, а откладываем до возврата (flushPendingReveals);
+             .pend держит чип невидимым, чтобы на возврате он не мигнул дважды */
           tp._pendingChipReveal = true;
+          chip.classList.add("pend");
         }
       } else if (event === "tool.completed" || event === "tool.failed"){
         const bad = event === "tool.failed" || ev.error;
@@ -4527,7 +4579,7 @@ function showPendingTyping(sid){
   if (!sid || S.sessionId !== sid) return;
   const live = S.runs.get(sid);
   if (live && !live.done){ clearPendingTyping(); return; }
-  const knownRun = !!(WST.resumeInfo && WST.resumeInfo.get(sid) && WST.resumeInfo.get(sid).running);
+  const knownRun = knownRunFresh(sid);
   const wsRun = [...(WST.runs ? WST.runs.values() : [])].some(r => r && r.sid === sid && !r.done);
   if (!((S.busy && S.busy.has(sid)) || knownRun || wsRun)){ clearPendingTyping(); return; }
   /* после финиша resumeInfo/busy могут быть ещё «running» (аренда/кэш): не показывать
@@ -5006,8 +5058,11 @@ async function loadSessionNow(id, opts){
        кэш гарантированно устарел (нет новых сообщений/хода). Не показываем его, чтобы не
        было «старое → через секунду моргнуло новым»; ждём resume+REST и рисуем один раз
        сразу с живым пузырём и «печатает» */
-    const knownRun = !!(WST.resumeInfo && WST.resumeInfo.get(id) && WST.resumeInfo.get(id).running);
-    const waitLive = WS_API && !WST.off && ((S.busy && S.busy.has(id)) || knownRun)
+    const knownRun = knownRunFresh(id);
+    /* только что закончившийся у нас ход не считается «в работе», даже если busy/resume ещё не обновились */
+    const recentFinish = Date.now() - (S.finishedAt.get(id) || 0) < BUSY_SUPPRESS_MS;
+    const waitLive = WS_API && !WST.off && !recentFinish
+      && ((S.busy && S.busy.has(id)) || knownRun)
       && (!liveHere || liveHere.done);
     if (cached && cached.msgs && cached.msgs.length && (!waitLive || booting)){
       /* кэш тоже прогоняем через локальные pending-сообщения: иначе при возврате в
@@ -5034,6 +5089,8 @@ async function loadSessionNow(id, opts){
         calmAnimations(liveEarly.agentEl);
         log.appendChild(liveEarly.agentEl);
       }
+      /* отложенные чипы (пришли, пока чат был не на экране) проявляем сразу, не ждём REST */
+      revealPendingChips(liveEarly);
       liveSetTyping(liveEarly, true);   /* индикатор сразу, не ждём следующего события */
       if (earlyDetached) wsCatchUpRun(liveEarly);
       setRunning(true);
@@ -5175,7 +5232,8 @@ async function loadSessionNow(id, opts){
          частями — один пузырь на ход, как в официальном; плюс виден процесс сразу */
       let livePre = S.runs.get(id);
       if (!livePre || livePre.done){
-        const rinfo = resumeR || WST.resumeInfo.get(id) || null;
+        /* протухший resumeInfo (running из старого кэша) не должен заводить пустой живой пузырь */
+        const rinfo = resumeR || (knownRunFresh(id) ? WST.resumeInfo.get(id) : null) || null;
         if (rinfo) wsResumeAdopt(id, rinfo);
         livePre = S.runs.get(id);
       }
@@ -6605,6 +6663,7 @@ async function boot(){
       if (WS_API && S.sessionId){
         const c = S.runs.get(S.sessionId);
         if (c && !c.done) wsCatchUpRun(c);   /* догоняем события, пропущенные пока вкладка спала */
+        if (c && !c.done) revealPendingChips(c);   /* .pend-чипы — сразу при возврате, без ожидания REST */
       }
       if (!WS_API || WST.off) syncLive();
       /* вернулись из фона: висящий поток переустанавливаем */

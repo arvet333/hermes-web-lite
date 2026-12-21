@@ -1582,4 +1582,32 @@ WS-события + jsdom-страницу, пока агент работал):
 - `histSigFor` добавляет хэш tool-строк последнего хода: смена результата инструмента
   (error→ok) обновляет ✓/✗ в чипе при тихой перечитке (тест 88).
 - `histTextKey` для новых пузырей считается один раз (`Map`) в цикле усыновления.
-- Тест 55 обновлён (inline animation пуст). 554 ok.
+- Тест 55 обновлён (inline animation пуст). 554 ok.## v: 160: чипы в фоне/истории без «мигнул и перерисовался», протухший resume без пустого пузыря
+
+- Симптом: при возврате во вкладку/чат в живом пузыре уже видны 3 тулкола, затем они
+  «моргают» и плавно появляются заново. Причина: пока вкладка скрыта/чат detached, чипы
+  создавались без `fresh` (видны сразу), а `flushPendingReveals` на возврате навешивал
+  `fresh` (анимация начинается с opacity:0) → скачок в невидимость и повторное появление.
+  Фикс: отложенные чипы получают класс `.pend{opacity:0}` (в `streamEvents` tool.started,
+  в `wsSyncCtxChips` новых чипах и fallback-пересборке); `applyChipFresh` снимает `pend`
+  и вешает `fresh`; `revealPendingChips` ловит и `_pendingChipReveal`, и `.pend`.
+- `wsSyncCtxChips` переносит `_pendingChipReveal` с live-части на merged-дубль (`pp.t==="tool"`):
+  иначе после слияния с историей флаг терялся, а `.pend`-чип оставался скрытым.
+- Отложенные чипы проявляются сразу, без ожидания REST: `revealPendingChips` на раннем
+  reattach живого пузыря в hardOpen, в `wsForeignRun` после append (`flushPendingReveals`),
+  и в `visibilitychange` (visible) для текущего ctx.
+- История: `revealLastHistoryFinal` после `.rw` финала вызывает `revealHistoryChips(el)` —
+  чипы последнего хода (пришли, пока чат был закрыт) получают `fresh` с задержками 0/70/140…
+  (diag `reveal/history_chips`). `histBubbleKey` теперь сравнивает tools-бокс по тексту
+  чипов (`textContent`), а не `innerHTML`: классы `fresh`/`pend` больше не делают пузырь
+  «изменённым» и soft-diff не сбрасывает анимацию (тест 89).
+- Протухший `WST.resumeInfo` (`running:true` остался с момента, когда чат смотрели, а ход
+  уже закончился, пока было закрыто приложение/другой чат) давал пустой пузырь с точками
+  на ~1 с и пропуск кэша истории. Введён `WST.resumeAt` + `knownRunFresh(sid)` (15 с,
+  продлевается принятыми событиями хода; `wsSub` кладёт время, `wsDown` чистит): им
+  пользуются `showPendingTyping`, `waitLive`, `applyBusySet` (pendingTyping), выбор
+  `rinfo` в `loadSessionNow` и кэш-ветка `wsSub`. `waitLive` дополнительно не считает
+  «в работе» только что финишировавший у нас ход (`S.finishedAt` < BUSY_SUPPRESS_MS).
+  `runFinish`/`wsForeignFinish`/`session.info running:false` сбрасывают `running=false`.
+  Тест 90 (протухший resume не показывает placeholder, ответ раскрывается `.rw`).
+- Тест 74 дополнен проверкой `.pend` (скрыт в фоне, снят после проявления). 563 ok.
