@@ -450,7 +450,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 161";
+const BUILD = "v: 162";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -1655,6 +1655,36 @@ function cleanText(t){
    текст уже отрендерен (markdown), оборачиваем куски слов в inline-спаны .rw с растущей
    задержкой (opacity 0→1). DOM-структура/разметка не меняется, высота пузыря тоже (без
    прыжков вёрстки), код/ссылки/таблицы остаются целыми. */
+const CHIP_FRESH_MS = 380;       /* длительность chipIn — синхронна с CSS .chip.fresh */
+const CHIP_STEP_MS = 70;         /* шаг появления чипов */
+const CHIP_WAVE_SPAN_MS = 400;   /* большую пачку сжимаем по шагу, чтобы хвост не тянулся */
+const REVEAL_GAP_MS = 40;        /* пауза после последнего чипа перед финальным текстом */
+function chipWaveDelay(i, n){
+  const step = n > 1 ? Math.max(8, Math.min(CHIP_STEP_MS, Math.floor(CHIP_WAVE_SPAN_MS / (n - 1)))) : CHIP_STEP_MS;
+  return Math.max(0, i) * step;
+}
+function chipWaveTailMs(n){
+  return n > 0 ? chipWaveDelay(n - 1, n) + CHIP_FRESH_MS + REVEAL_GAP_MS : 0;
+}
+/* Сколько ещё будут появляться чипы, уже анимирующиеся в этом пузыре: финальный текст
+   должен начинать раскрываться ПОСЛЕ них (сверху вниз), а не одновременно с ними. */
+function chipRevealTailMs(ctx){
+  try {
+    const host = ctx && ctx.agentEl;
+    if (!host || !host.querySelectorAll) return 0;
+    const now = Date.now();
+    let tail = 0;
+    for (const ch of host.querySelectorAll(".chip")){
+      if (!ch.classList || !ch.classList.contains("fresh")) continue;
+      const at = ch._freshAt || 0;
+      if (!at) continue;
+      const delay = parseFloat(ch.style.animationDelay) || 0;
+      const remain = delay + CHIP_FRESH_MS - (now - at);
+      if (remain > 0) tail = Math.max(tail, remain + REVEAL_GAP_MS);
+    }
+    return tail;
+  } catch { return 0; }
+}
 function revealDoneText(el, baseDelayMs){
   try {
     if (!el || el._revealing) return;
@@ -1666,33 +1696,41 @@ function revealDoneText(el, baseDelayMs){
     const nodes = [];
     while (wsp.nextNode()){
       const n = wsp.currentNode;
-      if (n.nodeValue && /\S/.test(n.nodeValue)){ nodes.push(n); words += (n.nodeValue.match(/\S+/g) || []).length; }
+      if (n.nodeValue && /\S/.test(n.nodeValue)){
+        nodes.push(n);
+        words += (n.nodeValue.match(/\S+/g) || []).length;
+      }
     }
     if (!nodes.length || words < 8) return;
     const maxChunks = 24;
     const perChunk = Math.max(2, Math.ceil(words / maxChunks));
-    const chunksTotal = Math.max(1, Math.ceil(words / perChunk));
-    const tick = Math.max(16, Math.min(42, Math.floor(560 / chunksTotal)));
     const base = Math.max(0, parseFloat(baseDelayMs) || 0);
-    let idx = 0;
+    /* Общая длительность «дописывания»: короткий абзац ~150 мс, длинный до 650 мс.
+       Задержка куска — пропорционально числу уже пройденных слов (равномерно сверху
+       вниз независимо от того, как markdown разбил текст на DOM-узлы/разметку).
+       Раньше задержка считалась по номеру куска с потолком 900 мс: на тексте с кучей
+       inline-узлов хвост кусков получал одинаковую задержку и «выскакивал» разом. */
+    const span = Math.min(650, Math.max(150, words * 18));
+    let idx = 0, seenWords = 0;
     for (const n of nodes){
       const parts = String(n.nodeValue || "").match(/\s+|\S+/g) || [];
       const frag = document.createDocumentFragment();
-      let chunk = "", w = 0;
+      let chunk = "", w = 0, chunkWordStart = seenWords;
       const flush = () => {
         if (!chunk) return;
         if (/^\s+$/.test(chunk)){ frag.appendChild(document.createTextNode(chunk)); chunk = ""; return; }
         const sp = document.createElement("span");
         sp.className = "rw";
-        sp.style.animationDelay = Math.min(900, base + idx * tick) + "ms";
+        const frac = Math.min(1, chunkWordStart / Math.max(1, words));
+        sp.style.animationDelay = Math.round(base + span * frac) + "ms";
         sp.textContent = chunk;
         frag.appendChild(sp);
-        idx++; chunk = ""; w = 0;
+        idx++; chunk = ""; w = 0; chunkWordStart = seenWords;
       };
       for (const part of parts){
         chunk += part;
         if (/^\s+$/.test(part)) continue;
-        w++;
+        w++; seenWords++;
         if (w >= perChunk) flush();
       }
       flush();
@@ -1742,7 +1780,8 @@ function revealLivePart(ctx, part, baseMs){
   if (part._revealed && part.el.querySelectorAll(".rw").length) return;
   part._pendingReveal = false;
   try { part.el.classList.remove("fresh"); part.el.classList.add("revealHost"); } catch {}
-  revealDoneText(part.el, baseMs || 0);
+  /* текст — после чипов этого пузыря (сверху вниз: сначала тулколы, потом текст) */
+  revealDoneText(part.el, Math.max(baseMs || 0, chipRevealTailMs(ctx)));
   part._revealed = part.el.querySelectorAll(".rw").length > 0;
   if (!part._revealed){
     /* короткий текст не режется на куски .rw — показываем мягким появлением части */
@@ -1782,21 +1821,23 @@ function revealPendingChips(ctx){
   for (const p of ctx.parts)
     if (p && p.t === "tool" && p.el && p.el.isConnected
         && (p._pendingChipReveal || (p.el.classList && p.el.classList.contains("pend")))) pend.push(p);
-  if (!pend.length) return;
+  if (!pend.length) return 0;
   let n = 0;
+  const total = pend.length;
   for (const p of pend){
-    applyChipFresh(ctx, p.el, Math.min(n, 14) * 70);
+    applyChipFresh(ctx, p.el, chipWaveDelay(n, total));
     p._pendingChipReveal = false;
     n++;
   }
   diagSend({ kind: "reveal", action: "chips", sid: String(ctx.sid || "").slice(-8), n, force: true });
+  return chipWaveTailMs(total);
 }
 function flushPendingReveals(ctx){
   if (!ctx || !ctx.parts || !textPartInView(ctx)) return;
-  revealPendingChips(ctx);
+  const base = revealPendingChips(ctx);
   for (const p of ctx.parts){
     if (p && p.t === "text" && p._pendingReveal && p.done && p.el && p.el.isConnected)
-      revealLivePart(ctx, p, 0);
+      revealLivePart(ctx, p, base);
   }
 }
 /* Чипы последнего хода в истории (пришли, пока чат был закрыт/в фоне) появляются
@@ -1806,10 +1847,10 @@ function revealHistoryChips(agentEl){
   try {
     if (!agentEl || !agentEl.querySelectorAll) return 0;
     const chips = [...agentEl.querySelectorAll(".tools .chip")];
-    chips.forEach((chip, i) => applyChipFresh(null, chip, Math.min(i, 14) * 70));
+    chips.forEach((chip, i) => applyChipFresh(null, chip, chipWaveDelay(i, chips.length)));
     if (chips.length) diagSend({ kind: "reveal", action: "history_chips",
       sid: String(S.sessionId || "").slice(-8), n: chips.length, force: true });
-    return chips.length;
+    return chipWaveTailMs(chips.length);   /* сколько ждать до старта текста */
   } catch { return 0; }
 }
 function revealLastHistoryFinal(){
@@ -1822,8 +1863,9 @@ function revealLastHistoryFinal(){
       const target = parts[parts.length - 1];
       if (!target) continue;
       if (target._revealing) return false;
-      revealDoneText(target, 0);
-      revealHistoryChips(el);
+      /* сверху вниз: сначала чипы тулколов, после них — финальный текст */
+      const chipsTail = revealHistoryChips(el);
+      revealDoneText(target, chipsTail);
       diagSend({ kind: "reveal", action: "history", chars: String(target.textContent || "").length,
         rw: target.querySelectorAll(".rw").length, force: true });
       return true;
@@ -1834,6 +1876,31 @@ function revealLastHistoryFinal(){
 /* какой финальный ответ уже видели на этом устройстве (по сессии) — чтобы .rw
    раскрывался только при первом открытии после нового финала, а не каждый раз */
 const FINAL_SEEN_LS = "hl_final_seen";
+const ANIM_SINCE_LS = "hl_anim_since";
+/* Момент, с которого этому устройству позволено анимировать «невиденный» финал.
+   Ставится один раз при первом запуске версии: всё, что сгенерировано раньше (старая
+   история, которую мы никогда не отслеживали), должно открываться сразу, а не
+   «дописываться» заново. Более поздние ответы (пока чат был не на экране) получают ts
+   больше baseline и анимируются при первом открытии (если их ещё не показал лайв). */
+function animSinceAt(){
+  try {
+    let v = parseFloat(localStorage.getItem(ANIM_SINCE_LS) || "0");
+    if (!(v > 0)){ v = Date.now() / 1000; localStorage.setItem(ANIM_SINCE_LS, String(v)); }
+    return v;
+  } catch { return 0; }
+}
+try { animSinceAt(); } catch {}
+function assistantFinalTs(msgs){
+  for (let i = (msgs || []).length - 1; i >= 0; i--){
+    const m = msgs[i];
+    if (!m || machineryRow(m) || m.role !== "assistant") continue;
+    const raw = typeof m.content === "string" ? m.content
+      : (Array.isArray(m.content) ? m.content.map(p => p && p.text ? p.text : "").join("\n") : "");
+    const text = cleanText(raw);
+    if (text) return Number(m.timestamp) || 0;
+  }
+  return 0;
+}
 function loadFinalSeen(){
   try { const o = JSON.parse(localStorage.getItem(FINAL_SEEN_LS) || "{}"); return (o && typeof o === "object") ? o : {}; }
   catch { return {}; }
@@ -1856,9 +1923,18 @@ function maybeRevealUnseenFinal(sid){
   if (!sid || S.sessionId !== sid || document.visibilityState !== "visible") return false;
   if ($("drawer") && $("drawer").classList.contains("open")) return false;
   const k = assistantFinalKey(histMsgs);
-  if (!k || finalSeenKey(sid) === k) return false;
+  const seen = finalSeenKey(sid);
+  if (!k || seen === k) return false;
   /* этот финал уже показан в лайве на экране (с раскрытием при финише) — не раскрываем заново */
   if (liveFinalAlreadyShown(sid, histMsgs)){ markFinalSeen(sid, k); return false; }
+  /* чат, который на этом устройстве ещё не открывали (записи нет): старую историю
+     не анимируем — только финал, появившийся после baseline (сгенерирован, пока
+     сессия была не на экране). Иначе первое открытие любой старой сессии выглядело
+     бы как «ответ только что сгенерирован». */
+  if (seen == null){
+    const ts = assistantFinalTs(histMsgs);
+    if (!ts || ts < animSinceAt() - 5){ markFinalSeen(sid, k); return false; }
+  }
   const lc = S.runs.get(sid);
   if (lc && !lc.done) return false;   /* идёт живой поток — историю не трогаем */
   const ok = revealLastHistoryFinal();
@@ -1878,12 +1954,27 @@ function assistantFinalKey(msgs){
 }
 /* Финальный ответ, уже показанный в лайве на этом экране: если потом тот же текст приезжает
    из истории при переоткрытии/возврате, не раскрываем его .rw второй раз. */
+const LIVE_FINAL_TEXT_LS = "hl_final_text";
 const liveFinalSeenText = new Map();   /* sid -> нормализованный текст показанного финала */
+try {
+  const o = JSON.parse(localStorage.getItem(LIVE_FINAL_TEXT_LS) || "{}");
+  if (o && typeof o === "object")
+    for (const [k, v] of Object.entries(o).slice(-100)) if (k && typeof v === "string") liveFinalSeenText.set(k, v);
+} catch {}
+function saveLiveFinalSeen(){
+  try {
+    const o = {};
+    for (const [k, v] of [...liveFinalSeenText.entries()].slice(-100)) o[k] = v;
+    localStorage.setItem(LIVE_FINAL_TEXT_LS, JSON.stringify(o));
+  } catch {}
+}
 function markLiveFinalShown(sid, text){
   const t = String(text || "").replace(/\s+/g, " ").trim();
   if (!sid || !t) return;
+  liveFinalSeenText.delete(sid);
   liveFinalSeenText.set(sid, t);
   while (liveFinalSeenText.size > 100) liveFinalSeenText.delete(liveFinalSeenText.keys().next().value);
+  saveLiveFinalSeen();
 }
 function assistantFinalNorm(msgs){
   for (let i = (msgs || []).length - 1; i >= 0; i--){
@@ -2323,7 +2414,7 @@ function wsSyncCtxChips(ctx, msgs){
                но если экран сейчас скрыт/чат не на экране — отложим до возврата */
             if (textPartInView(ctx)){
               el.classList.add("revealHost");
-              revealDoneText(el, el.style.animationDelay);
+              revealDoneText(el, Math.max(parseFloat(el.style.animationDelay) || 0, chipRevealTailMs(ctx)));
               p._revealed = true;
             } else {
               p._pendingReveal = true;

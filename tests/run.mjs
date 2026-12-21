@@ -3731,7 +3731,7 @@ async function s82_rw_spans_survive_soft_history_update() {
   srv.addMsg("rw82", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
   srv.addMsg("rw82", { id: 2, role: "assistant",
     content: "Это длинный финальный ответ, который должен раскрыться кусками после открытия чата, чтобы проверить сохранение анимации при следующем обновлении истории.",
-    timestamp: 1001 });
+    timestamp: Date.now() / 1000 - 2 });
   const dom = await boot(srv, { prefillLocalStorage: { hl_session: "cur82", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
   const win = W(dom), doc = win.document;
   await sleep(600);
@@ -3740,8 +3740,8 @@ async function s82_rw_spans_survive_soft_history_update() {
   const before = win.eval("window.__rwBefore");
   check(before > 0, "финал раскрыт спанами .rw при открытии чата", before);
   /* в чате появились новые сообщения — история меняется, идёт мягкое обновление */
-  srv.addMsg("rw82", { id: 3, role: "user", content: "ещё вопрос", timestamp: 1010 });
-  srv.addMsg("rw82", { id: 4, role: "assistant", content: "ещё ответ", timestamp: 1011 });
+  srv.addMsg("rw82", { id: 3, role: "user", content: "ещё вопрос", timestamp: Date.now() / 1000 + 1 });
+  srv.addMsg("rw82", { id: 4, role: "assistant", content: "ещё ответ", timestamp: Date.now() / 1000 + 2 });
   await win.eval("loadSession('rw82')"); await sleep(500);
   const res = JSON.parse(win.eval(`JSON.stringify({
     sameNode: document.querySelector('#log .msg.agent') === window.__rwNode,
@@ -3975,15 +3975,16 @@ async function s89_history_turn_chips_stagger_on_first_open() {
   srv.addSession("o89", "Другой");
   srv.addMsg("o89", { id: 1, role: "user", content: "тут", timestamp: 900 });
   srv.addSession("h89", "Фон-финал");
-  srv.addMsg("h89", { id: 1, role: "user", content: "сделай", timestamp: 1000 });
+  const t89 = Date.now() / 1000 - 2;
+  srv.addMsg("h89", { id: 1, role: "user", content: "сделай", timestamp: t89 });
   for (let i = 1; i <= 3; i++){
-    srv.addMsg("h89", { id: 10 + i, role: "assistant", content: "", timestamp: 1000 + i,
+    srv.addMsg("h89", { id: 10 + i, role: "assistant", content: "", timestamp: t89 + i,
       tool_calls: [{ id: "k89" + i, function: { name: "terminal", arguments: JSON.stringify({ command: "echo " + i }) } }] });
     srv.addMsg("h89", { id: 20 + i, role: "tool", tool_call_id: "k89" + i, tool_name: "terminal",
-      content: '{"status":"ok"}', timestamp: 1000 + i + 0.1 });
+      content: '{"status":"ok"}', timestamp: t89 + i + 0.1 });
   }
   srv.addMsg("h89", { id: 30, role: "assistant",
-    content: "Готово: все три шага проверены, ответ записан в историю пока чат был закрыт.", timestamp: 1010 });
+    content: "Готово: все три шага проверены, ответ записан в историю пока чат был закрыт.", timestamp: t89 + 5 });
   srv.resumeFor = () => ({ running: false, pending: [] });
   const dom = await boot(srv, { prefillLocalStorage: { hl_session: "o89", hl_sess: "o89",
     hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
@@ -3997,11 +3998,14 @@ async function s89_history_turn_chips_stagger_on_first_open() {
     return JSON.stringify({ n: chips.length, fresh: chips.filter(c => c.classList.contains("fresh")).length,
       pend: chips.filter(c => c.classList.contains("pend")).length,
       delays: chips.map(c => c.style.animationDelay),
-      rw: document.querySelectorAll('#log .msg.agent[data-hist="1"] .rw').length });
+      rw: document.querySelectorAll('#log .msg.agent[data-hist="1"] .rw').length,
+      rwDelays: [...document.querySelectorAll('#log .msg.agent[data-hist="1"] .rw')].map(e => parseFloat(e.style.animationDelay) || 0) });
   })()`));
   check(o.n === 3 && o.rw > 0, "история последнего хода: 3 чипа + раскрытый финал", o);
   check(o.fresh === 3 && o.pend === 0, "чипы последнего хода тоже с fresh (не выскочили разом)", o);
   check(o.delays[0] === "0ms" && o.delays[1] === "70ms" && o.delays[2] === "140ms", "чипы идут по очереди", o.delays);
+  check(o.rwDelays.length > 0 && Math.min(...o.rwDelays) >= 140 + 380 + 40,
+    "текст начинает раскрываться ПОСЛЕ чипов (сверху вниз), не одновременно", o.rwDelays.slice(0, 5));
   /* тихая перечитка/soft-diff не считает fresh изменением и не сбрасывает анимацию */
   win.eval("renderHistory(histMsgs, false, histMore, 'test'); 1");
   await sleep(120);
@@ -4024,7 +4028,7 @@ async function s90_stale_resume_no_false_typing_placeholder() {
   srv.addMsg("cur90", { id: 1, role: "user", content: "тут", timestamp: 1000 });
   srv.addSession("old90", "Фон");
   srv.addMsg("old90", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
-  srv.addMsg("old90", { id: 2, role: "assistant", content: "Ответ давно готов и лежит в истории, пока чат был закрыт.", timestamp: 1001 });
+  srv.addMsg("old90", { id: 2, role: "assistant", content: "Ответ давно готов и лежит в истории, пока чат был закрыт.", timestamp: Date.now() / 1000 - 2 });
   let resumeCalls = 0;
   srv.resumeFor = (sid) => sid === "old90"
     ? (resumeCalls++ === 0
@@ -4063,7 +4067,7 @@ async function s91_bg_finished_new_chat_history_prefetched() {
   srv.addMsg("cur91", { id: 1, role: "user", content: "тут", timestamp: 900 });
   srv.addSession("bg91", "Фон-новый");
   srv.addMsg("bg91", { id: 1, role: "user", content: "вопрос фоновый", timestamp: 1000 });
-  srv.addMsg("bg91", { id: 2, role: "assistant", content: "ответ bg91 из базы: длинный финальный текст для проверки плавного раскрытия при первом открытии.", timestamp: 1001 });
+  srv.addMsg("bg91", { id: 2, role: "assistant", content: "ответ bg91 из базы: длинный финальный текст для проверки плавного раскрытия при первом открытии.", timestamp: Date.now() / 1000 - 2 });
   srv.resumeFor = () => ({ running: false, pending: [] });
   let slowMsgs = false;
   const orig = srv.fetch;
@@ -4183,7 +4187,97 @@ async function s93_history_sync_does_not_cut_live_final_reveal() {
   dom.window.close();
 }
 
+
+async function s94_old_history_final_not_reanimated() {
+  console.log("\n94. старая сессия без записи в hl_final_seen при первом открытии не «дописывается» заново (только новые после базовой отметки)");
+  const srv = makeServer();
+  srv.addSession("cur94", "Текущий");
+  srv.addMsg("cur94", { id: 1, role: "user", content: "тут", timestamp: 900 });
+  srv.addSession("old94", "Старая");
+  srv.addMsg("old94", { id: 1, role: "user", content: "старый вопрос", timestamp: 1000 });
+  srv.addMsg("old94", { id: 2, role: "assistant", content: "", timestamp: 1001,
+    tool_calls: [{ id: "k94", function: { name: "terminal", arguments: '{"command":"ls"}' } }] });
+  srv.addMsg("old94", { id: 3, role: "tool", tool_call_id: "k94", tool_name: "terminal", content: '{"status":"ok"}', timestamp: 1002 });
+  srv.addMsg("old94", { id: 4, role: "assistant",
+    content: "Это старый длинный финальный ответ, который уже был прочитан давно и не должен анимироваться при первом открытии чата в новой версии клиента.", timestamp: 1003 });
+  srv.resumeFor = () => ({ running: false, pending: [] });
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "cur94", hl_sess: "cur94",
+    hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(650);
+  check(win.eval("!!localStorage.getItem('hl_anim_since')") === true, "базовая отметка времени создана при запуске");
+  await win.eval("loadSession('old94')");
+  await sleep(450);
+  const o = JSON.parse(win.eval(`JSON.stringify({
+    rw: document.querySelectorAll('#log .msg.agent .rw').length,
+    fresh: document.querySelectorAll('#log .msg.agent .chip.fresh').length,
+    pend: document.querySelectorAll('#log .msg.agent .chip.pend').length,
+    chips: document.querySelectorAll('#log .msg.agent .chip').length,
+    text: document.getElementById('log').textContent,
+    seen: JSON.parse(localStorage.getItem('hl_final_seen') || '{}').old94 || ''
+  })`));
+  check(o.chips === 1 && o.text.includes("старый длинный финальный ответ"), "старая история и чип на месте", o.chips);
+  check(o.rw === 0 && o.fresh === 0 && o.pend === 0, "старый финал/чип показаны сразу, без .rw/fresh-анимации", o);
+  check(String(o.seen) === "4", "старый финал помечен виденным (baseline), повторно не анимируется", o.seen);
+  dom.window.close();
+}
+
+async function s95_reveal_uniform_and_chips_before_text() {
+  console.log("\n95. раскрытие текста равномерно по словам (без залёта хвоста в 900 мс) и после чипов");
+  const srv = makeServer();
+  srv.addSession("t95", "Анимация");
+  srv.addMsg("t95", { id: 1, role: "user", content: "старт", timestamp: 1000 });
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "t95", hl_sess: "t95",
+    hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom);
+  await sleep(600);
+  /* много inline-узлов (раньше номер куска с потолком 900 мс давал «выскочивший» хвост) */
+  const uni = JSON.parse(win.eval(`(() => {
+    const el = document.createElement('div');
+    let html = '';
+    for (let i = 1; i <= 40; i++) html += (i % 2 ? '<b>слово' + i + '</b> ' : '<i>ещё' + i + '</i> ');
+    el.innerHTML = html + 'конец фразы для длинного ответа проверяем равномерность появления кусков.';
+    document.body.appendChild(el);
+    revealDoneText(el, 0);
+    const ds = [...el.querySelectorAll('.rw')].map(s => parseFloat(s.style.animationDelay) || 0);
+    el.remove();
+    const max = Math.max(...ds), min = Math.min(...ds);
+    return JSON.stringify({ n: ds.length, min, max,
+      atMax: ds.filter(x => x === max).length,
+      mono: ds.every((v, i) => !i || v >= ds[i - 1]),
+      distinct: new Set(ds).size });
+  })()`));
+  check(uni.n >= 15 && uni.mono === true, "кусков много, задержки идут по возрастанию", uni);
+  check(uni.max <= 650 && uni.atMax <= 2, "нет залёта хвоста кусков на 900 мс и пачки одновременно", uni);
+  check(uni.distinct >= 14 && uni.max - uni.min >= 250, "появление растянуто равномерно по тексту", uni);
+  /* чипы уже появились/появляются — текст стартует после них */
+  const seq = JSON.parse(win.eval(`(() => {
+    const host = document.createElement('div'); host.className = 'msg agent';
+    const tools = document.createElement('div'); tools.className = 'tools';
+    const chip = document.createElement('div'); chip.className = 'chip';
+    chip.innerHTML = '<span>⚙</span><b>terminal</b><span class="pv">echo</span><span class="tick">✓</span>';
+    tools.appendChild(chip); host.appendChild(tools);
+    const textEl = document.createElement('div');
+    textEl.textContent = 'Готовый ответ после инструмента: сначала должен появиться чип, а уже затем текст ответа кусками.';
+    host.appendChild(textEl);
+    document.getElementById('log').appendChild(host);
+    applyChipFresh(null, chip, 0);
+    const ctx = { sid: S.sessionId, agentEl: host };
+    const part = { t: 'text', text: textEl.textContent, el: textEl, done: true };
+    revealLivePart(ctx, part, 0);
+    const rw = [...textEl.querySelectorAll('.rw')].map(s => parseFloat(s.style.animationDelay) || 0);
+    const out = { rw: rw.length, first: rw.length ? Math.min(...rw) : -1 };
+    host.remove();
+    return JSON.stringify(out);
+  })()`));
+  check(seq.rw > 0 && seq.first >= 400,
+    "текст в живом пузыре начинается после появления чипа (не одновременно)", seq);
+  dom.window.close();
+}
+
 (async () => {
+  await s94_old_history_final_not_reanimated();
+  await s95_reveal_uniform_and_chips_before_text();
   await s91_bg_finished_new_chat_history_prefetched();
   await s93_history_sync_does_not_cut_live_final_reveal();
   await s92_silent_reload_keeps_live_bubble_attached();
