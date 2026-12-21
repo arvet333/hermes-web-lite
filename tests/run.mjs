@@ -3662,8 +3662,48 @@ async function s80_open_chat_first_time_after_final_reveals() {
   dom.window.close();
 }
 
+async function s81_markdown_cache_no_reparse() {
+  console.log("\n81. кэш markdown/чипов: возврат в чат из кэша не парсит сообщения заново");
+  const srv = makeServer();
+  srv.addSession("ca81", "Чат A");
+  srv.addMsg("ca81", { id: 1, role: "user", content: "вопрос **жирный**", timestamp: 1000 });
+  srv.addMsg("ca81", { id: 2, role: "assistant", content: "делаю", timestamp: 1005,
+    tool_calls: [{ id: "c81", function: { name: "read_file", arguments: '{"path":"/root/кэш.txt"}' } }] });
+  srv.addMsg("ca81", { id: 3, role: "tool", tool_call_id: "c81", tool_name: "read_file", content: '{"content":"ok"}', timestamp: 1006 });
+  srv.addMsg("ca81", { id: 4, role: "assistant", content: "готово, **итог** и `код`", timestamp: 1007 });
+  srv.addSession("cb81", "Чат B");
+  srv.addMsg("cb81", { id: 1, role: "user", content: "просто вопрос", timestamp: 1100 });
+  srv.addMsg("cb81", { id: 2, role: "assistant", content: "просто ответ", timestamp: 1101 });
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "ca81", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom), doc = win.document;
+  await sleep(600);
+  check(doc.getElementById("log").innerHTML.includes("<strong>жирный</strong>"), "markdown в первом открытии отрисован");
+  /* считаем вызовы marked.parse после прогрева кэша */
+  win.eval("window.__pc = 0; const __mp = marked.parse; marked.parse = function(){ window.__pc++; return __mp.apply(this, arguments); };");
+  await win.eval("loadSession('cb81')"); await sleep(500);
+  const pcB = win.eval("window.__pc");
+  win.eval("window.__pc = 0");
+  await win.eval("loadSession('ca81')"); await sleep(500);
+  const pcBack = win.eval("window.__pc");
+  const state = JSON.parse(win.eval(`JSON.stringify({
+    text: document.getElementById("log").textContent,
+    strong: document.querySelectorAll("#log .msg strong").length,
+    chip: (document.querySelector("#log .msg.agent .chip") || {}).textContent || ""
+  })`));
+  check(pcB > 0, "чат B при первом открытии парсится как обычно", pcB);
+  check(pcBack === 0, "возврат в A из кэша — ноль повторных marked.parse", pcBack);
+  check(state.text.includes("готово, итог и код") && state.strong >= 2, "markdown из кэша отрисован (жирный/итог)", state.strong);
+  check(state.chip.includes("read_file") && state.chip.includes("/root/кэш.txt"), "чип из истории тоже восстановлен из кэша", state.chip);
+  /* mdCached: тот же текст второй раз не парсится */
+  win.eval("window.__pc = 0");
+  const same = win.eval(`(() => { const a = mdCached("**кэш-тест**"); const b = mdCached("**кэш-тест**"); return a === b && window.__pc >= 1; })()`);
+  check(same === true, "mdCached повторно отдаёт тот же html без второго разбора", win.eval("window.__pc"));
+  dom.window.close();
+}
+
 (async () => {
   await s80_open_chat_first_time_after_final_reveals();
+  await s81_markdown_cache_no_reparse();
   await s79_final_while_hidden_keeps_unread_dot();
   await s78_cache_duplicate_user_and_steer_oob();
   await s75_ws_images_and_files();

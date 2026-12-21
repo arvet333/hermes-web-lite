@@ -447,7 +447,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 154";
+const BUILD = "v: 155";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -1519,6 +1519,35 @@ function md(text){
   try { return safeHTML(marked.parse(text || "")); }
   catch { return "<p>" + escapeHtml(text) + "</p>"; }
 }
+/* Кэш готового markdown: один и тот же текст (сообщение истории, свой пузырь, финал)
+   не парсится и не санитизируется заново при каждом рендере и переключении чата.
+   Только для готовых текстов: живой стрим сюда не попадает — там каждая дельта
+   уникальна и заполнила бы кэш мусором. Ключ — сам текст; объём ограничен,
+   чтобы длинные ответы не съели память (вытесняется самый старый). */
+const mdCache = new Map();       /* raw text -> html */
+let mdCacheChars = 0;
+const MD_CACHE_MAX = 400, MD_CACHE_CHARS = 1500000;
+function mdCached(text){
+  const raw = String(text || "");
+  const hit = mdCache.get(raw);
+  if (hit !== undefined){
+    mdCache.delete(raw); mdCache.set(raw, hit);      /* LRU: освежаем порядок */
+    return hit;
+  }
+  const html = md(raw);
+  if (raw.length <= 60000){
+    mdCache.set(raw, html);
+    mdCacheChars += raw.length + html.length;
+    while (mdCache.size > MD_CACHE_MAX || mdCacheChars > MD_CACHE_CHARS){
+      const k = mdCache.keys().next().value;
+      const v = mdCache.get(k);
+      mdCache.delete(k);
+      mdCacheChars -= k.length + (v ? v.length : 0);
+      if (k === raw) break;                          /* только что добавленный не выкидываем */
+    }
+  }
+  return html;
+}
 /* индикатор «печатает»: точки + секунды, чтобы долгий холодный старт не выглядел пустотой */
 function typingNode(){
   const el = document.createElement("div");
@@ -1909,35 +1938,70 @@ function toolChipMeta(name, args){
   }
   return { name: nm, pv: "" };
 }
+/* Кэш разбора tool_calls для истории: каждый рендер/тихая перечитка заново делала
+   JSON.parse аргументов и summarizeShellCommand по всем вызовам. Ключ — id, время,
+   имена и сырые строки аргументов (правка аргументов при том же id даёт новый ключ). */
+const chipParseCache = new Map();   /* base key -> [{id,name,pv}] без ok */
+const chipOkCache = new Map();      /* tool_call_id|content -> ok */
+const CHIP_CACHE_MAX = 800;
+function _chipCachePut(map, k, v){
+  map.set(k, v);
+  while (map.size > CHIP_CACHE_MAX) map.delete(map.keys().next().value);
+}
+function _chipsBaseKey(m){
+  let k = String(m && m.id != null ? m.id : "") + "|" + ((m && m.timestamp) || "") + "|";
+  for (const c of ((m && Array.isArray(m.tool_calls)) ? m.tool_calls : [])){
+    const f = (c && c.function) || {};
+    let a = f.arguments;
+    if (typeof a !== "string"){ try { a = JSON.stringify(a == null ? "" : a); } catch { a = ""; } }
+    k += String((c && c.id) || "") + ":" + String(f.name || "") + ":" + String(a || "") + "\u0002";
+  }
+  return k;
+}
+function _chipsBaseFor(m){
+  const key = _chipsBaseKey(m);
+  const hit = chipParseCache.get(key);
+  if (hit){ chipParseCache.delete(key); chipParseCache.set(key, hit); return hit; }
+  const base = m.tool_calls.map(c => {
+    const f = (c && c.function) || {};
+    let args = f.arguments;
+    if (typeof args !== "string"){ try { args = JSON.stringify(args || ""); } catch { args = ""; } }
+    /* показываем то же, что видно в живых чипах: команду, путь, шаблон — а не весь JSON */
+    let pvRaw = args || "";
+    let nm = f.name || "tool";
+    try {
+      const a = JSON.parse(args || "{}") || {};
+      const meta = toolChipMeta(nm, a);
+      if (meta.name) nm = meta.name;
+      if (meta.pv) pvRaw = meta.pv;
+      else pvRaw = localToolPreview(f.name, a) || a.command || a.code || a.path || a.pattern || a.query || a.url
+        || a.id_or_url || Object.values(a).find(v => typeof v === "string") || "";
+    } catch {}
+    const pv = String(pvRaw).replace(/\s+/g, " ").trim().slice(0, 110);
+    const id = c && c.id ? String(c.id) : "";
+    return { id, name: nm, pv };
+  });
+  _chipCachePut(chipParseCache, key, base);
+  return base;
+}
 function chipsFromHistory(msgs){
   const res = new Map();     /* tool_call_id -> ok */
   for (const m of msgs || []){
     if (m.role !== "tool" || !m.tool_call_id) continue;
     const c = typeof m.content === "string" ? m.content.slice(0, 300) : "";
-    res.set(String(m.tool_call_id), !/"status"\s*:\s*"error"|^\s*Error\b|Traceback \(most recent/.test(c));
+    const key = String(m.tool_call_id) + "|" + c;
+    let ok = chipOkCache.get(key);
+    if (ok === undefined){
+      ok = !/"status"\s*:\s*"error"|^\s*Error\b|Traceback \(most recent/.test(c);
+      _chipCachePut(chipOkCache, key, ok);
+    }
+    res.set(String(m.tool_call_id), ok);
   }
   const out = new Map();     /* id ассистентского сообщения -> чипы */
   for (const m of msgs || []){
     if (m.role !== "assistant" || !Array.isArray(m.tool_calls) || !m.tool_calls.length) continue;
-    out.set(String(m.id), m.tool_calls.map(c => {
-      const f = (c && c.function) || {};
-      let args = f.arguments;
-      if (typeof args !== "string"){ try { args = JSON.stringify(args || ""); } catch { args = ""; } }
-      /* показываем то же, что видно в живых чипах: команду, путь, шаблон — а не весь JSON */
-      let pvRaw = args || "";
-      let nm = f.name || "tool";
-      try {
-        const a = JSON.parse(args || "{}") || {};
-        const meta = toolChipMeta(nm, a);
-        if (meta.name) nm = meta.name;
-        if (meta.pv) pvRaw = meta.pv;
-        else pvRaw = localToolPreview(f.name, a) || a.command || a.code || a.path || a.pattern || a.query || a.url
-          || a.id_or_url || Object.values(a).find(v => typeof v === "string") || "";
-      } catch {}
-      const pv = String(pvRaw).replace(/\s+/g, " ").trim().slice(0, 110);
-      const id = c && c.id ? String(c.id) : "";
-      return { id, name: nm, pv, ok: res.has(id) ? res.get(id) : null };
-    }));
+    out.set(String(m.id), _chipsBaseFor(m).map(c =>
+      ({ id: c.id, name: c.name, pv: c.pv, ok: res.has(c.id) ? res.get(c.id) : null })));
   }
   return out;
 }
@@ -2545,7 +2609,7 @@ function renderHistory(msgs, animate, more, why){
   };
   const addTextPart = (el, text) => {
     const tEl = document.createElement("div");
-    tEl.innerHTML = md(text);
+    tEl.innerHTML = mdCached(text);
     el.appendChild(tEl);
   };
   /* Сворачивание хода опирается на ВСЕ шаги (chipsAll), а рисуются чипы только последнего
@@ -2886,7 +2950,9 @@ function mdMorphChildren(oldP, newP, animate){
 function mdRender(el, text, animateNew){
   const raw = String(text || "");
   if (el._mdText === raw && el.childNodes.length) return;
-  const html = md(raw);
+  /* готовый текст (animateNew=false — финал/история) берём из кэша: повторный рендер
+     того же сообщения не парсит и не санитизирует его заново */
+  const html = animateNew ? md(raw) : mdCached(raw);
   if (!el.childNodes.length){
     el.innerHTML = html;
     el._mdText = raw;
@@ -3400,7 +3466,7 @@ async function steer(text, att){
   addLocalPendingUser(sid, { content: text, display_kind: "steer", timestamp: localRowT.timestamp });
   const el = bubble("user");
   el.classList.add("steer");
-  el.innerHTML = md(text);
+  el.innerHTML = mdCached(text);
   jumpBottom();
   updateSendButton();
   toast("Дослал на ходу", 2000);
@@ -3416,7 +3482,7 @@ function makeSentTurn(sid, text, att){
   const attHtml = !att ? "" : att.kind === "image"
     ? `<img class="sent-img" src="${escapeHtml(att.dataUrl)}" alt="">`
     : `<div class="sent-file"><span>📎</span><span>${escapeHtml(att.name || "файл")}</span></div>`;
-  userEl.innerHTML = attHtml + (text ? md(text) : "");
+  userEl.innerHTML = attHtml + (text ? mdCached(text) : "");
   const agentEl = bubble("agent");
   const toolsEl = document.createElement("div"); toolsEl.className = "tools";
   const textEl = document.createElement("div");
