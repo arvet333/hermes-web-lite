@@ -4406,6 +4406,13 @@ async function s97_session_list_animations() {
   check(!!leaveRow && leaveRow.classList.contains("leaving"), "удалённая строка сначала схлопывается (.leaving)", !!leaveRow);
   check(a3.length === 1 && a3[0].sid === "q3" && a3[0].dur === 380 && a3[0].to && a3[0].to.height === "0px",
     "анимация исчезновения 380 мс, height→0", a3.map(x => [x.sid, x.dur]));
+  /* перерисовка во время схлопывания не двигает уходящую строку и не запускает лишних анимаций */
+  const animCountBefore = win.__anim.length;
+  win.eval("renderSessions(lastRows); 1");
+  await sleep(30);
+  check(win.__anim.length === animCountBefore, "перерисовка во время удаления без лишних анимаций", win.__anim.length);
+  check(doc.querySelector("#sessions .srow") === leaveRow && leaveRow.classList.contains("leaving"),
+    "уходящая строка осталась на месте (не прыгнула в конец списка)");
   win.__leaveDone();
   await sleep(60);
   check(!doc.querySelector('#sessions .srow[data-sid="q3"]'), "после анимации строка удалена из DOM");

@@ -454,7 +454,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 166";
+const BUILD = "v: 167";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -6019,7 +6019,11 @@ function rowEnterAnim(el){
       paddingTop: cs ? cs.paddingTop : "11px", paddingBottom: cs ? cs.paddingBottom : "11px",
       marginTop: cs ? cs.marginTop : "2px", marginBottom: cs ? cs.marginBottom : "2px" };
     if (h > 1){ from.height = "0px"; to.height = h + "px"; }   /* плашка раскрывается по высоте */
-    el.animate([from, to], { duration: 380, easing: "cubic-bezier(.22,.85,.25,1)" });
+    const anim = el.animate([from, to], { duration: 380, easing: "cubic-bezier(.22,.85,.25,1)" });
+    el._enterAnim = anim;
+    try {
+      if (anim && anim.finished && anim.finished.then) anim.finished.then(() => { if (el._enterAnim === anim) el._enterAnim = null; }, () => {});
+    } catch {}
   } catch {}
 }
 function reviveRow(el){
@@ -6050,6 +6054,10 @@ function startRowLeave(el){
     const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
     const h = el.getBoundingClientRect ? (el.getBoundingClientRect().height || 0) : 0;
     if (!(h > 1)){ done(); return; }
+    /* строка могла ещё доигрывать появление: гасим его, но схлопывание стартует с
+       измеренной сейчас высоты/отступов — без скачка и без двух конфликтующих анимаций */
+    try { if (el._enterAnim) el._enterAnim.cancel(); } catch {}
+    el._enterAnim = null;
     a = el.animate([
       { opacity: 1, transform: "translateX(0)", overflow: "hidden", height: h + "px",
         paddingTop: cs ? cs.paddingTop : "11px", paddingBottom: cs ? cs.paddingBottom : "11px",
@@ -6165,7 +6173,8 @@ function paintRowList(box, rows, withTag, view){
     existing.set(sid, el);
   }
   const newNodes = [];
-  rows.forEach((s, i) => {
+  const desired = [];
+  rows.forEach((s) => {
     let el = existing.get(s.id);
     if (!el){
       el = srowEl(s, marks, withTag);
@@ -6174,13 +6183,23 @@ function paintRowList(box, rows, withTag, view){
     } else {
       updateSrow(el, s, marks, withTag, animate);
     }
-    const at = box.children[i];
-    if (at !== el) box.insertBefore(el, at || null);
+    desired.push(el);
   });
+  /* Сначала помечаем уходящие строки (.leaving) — ДО расстановки: иначе при этой же
+     перерисовке удаляемая строка ещё считается обычной и её выталкивает в конец списка
+     (верхние строки резко прыгают вверх, а схлопывание идёт уже внизу — визуально
+     «анимация оборвалась»). */
   for (const [sid, el] of existing){
     if (want.has(sid)) continue;
     if (!animate){ try { el.remove(); } catch {} continue; }
     startRowLeave(el);
+  }
+  /* Расстановка по порядку, НЕ считая и НЕ трогая схлопывающиеся (.leaving) строки. */
+  let cursor = box.firstElementChild;
+  for (const el of desired){
+    while (cursor && cursor._leaving) cursor = cursor.nextElementSibling;
+    if (cursor === el){ cursor = el.nextElementSibling; continue; }
+    box.insertBefore(el, cursor || null);
   }
   for (const el of newNodes){ if (animate) rowEnterAnim(el); }
   box._paintedView = view;
