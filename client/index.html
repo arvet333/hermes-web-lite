@@ -190,6 +190,13 @@ button.act.bad{color:var(--bad)}
   color:var(--dim);display:grid;place-items:center}
 #attach-clear svg{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2.4;stroke-linecap:round}
 .msg .sent-img{display:block;max-width:100%;border-radius:12px;margin:0 0 6px}
+/* MEDIA:-вложения из ответа агента (локальные файлы через /media) */
+.msg img.md-img{display:block;max-width:100%;height:auto;border-radius:12px;margin:6px 0;
+  border:1px solid var(--line);cursor:zoom-in}
+.msg a.md-media-link{display:inline-block;max-width:100%}
+.msg video.md-video{display:block;max-width:100%;max-height:70vh;border-radius:12px;margin:6px 0;background:#000}
+.msg audio.md-audio{display:block;width:100%;max-width:420px;margin:6px 0}
+.msg a.sent-file{text-decoration:none}
 #composer[hidden],#setup[hidden]{display:none}
 #input{flex:1;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:20px;
   padding:8px 14px;font:inherit;overflow-y:auto;max-height:132px;min-height:20px;outline:none;
@@ -454,7 +461,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 167";
+const BUILD = "v: 168";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
@@ -1544,10 +1551,13 @@ marked.setOptions({ gfm: true, breaks: true });
    чтобы нарисовать в чате фальшивую форму входа и отправить введённое на чужой сервер. */
 const ALLOWED_TAGS = new Set(["p","br","hr","strong","b","em","i","u","s","del","ins","mark","small","sub","sup",
   "code","pre","blockquote","a","ul","ol","li","h1","h2","h3","h4","h5","h6","table","thead","tbody","tfoot",
-  "tr","th","td","img","span","div","dl","dt","dd","figure","figcaption","kbd","abbr","cite","q","details","summary"]);
+  "tr","th","td","img","span","div","dl","dt","dd","figure","figcaption","kbd","abbr","cite","q","details","summary",
+  "video","audio"]);
 const ALLOWED_ATTRS = {
-  a: new Set(["href", "title"]),
-  img: new Set(["src", "alt", "title", "width", "height"]),
+  a: new Set(["href", "title", "class", "download"]),
+  img: new Set(["src", "alt", "title", "width", "height", "class", "loading"]),
+  video: new Set(["src", "controls", "preload", "playsinline", "poster", "class"]),
+  audio: new Set(["src", "controls", "preload", "class"]),
   th: new Set(["colspan", "rowspan", "align"]),
   td: new Set(["colspan", "rowspan", "align"]),
   ol: new Set(["start"]),
@@ -1583,8 +1593,59 @@ function safeHTML(html){
   });
   return tpl.innerHTML;
 }
+/* MEDIA:/abs/path — договорённость Hermes с каналами: в Telegram/десктопе
+   такой строкой агент прикрепляет файл. Веб-клиент раньше показывал её
+   текстом; теперь рисуем сами: картинки/видео/аудио прямо в пузыре, прочее —
+   карточкой-ссылкой на скачивание (serve.py отдаёт только кеш Hermes).
+   Превращаем ДО markdown: строка заменяется готовым HTML-абзацем, marked его
+   пропускает, safeHTML фильтрует как обычно. Внутри ```/~~~ и в inline-коде
+   не трогаем — там MEDIA: может быть примером в тексте. */
+const MEDIA_IMG_EXT = new Set(["png","jpg","jpeg","gif","webp","avif","bmp"]);
+const MEDIA_VID_EXT = new Set(["mp4","webm","mov"]);
+const MEDIA_AUD_EXT = new Set(["mp3","m4a","wav","ogg","flac"]);
+function mediaDirectiveHtml(path){
+  const p = String(path || "").trim();
+  if (!/^\/[^\s"'<>]+$/.test(p)) return "";
+  const u = "/media?path=" + encodeURIComponent(p);
+  const base = p.slice(p.lastIndexOf("/") + 1) || "файл";
+  const dot = base.lastIndexOf(".");
+  const ext = dot > 0 ? base.slice(dot + 1).toLowerCase() : "";
+  const name = escapeHtml(base);
+  if (MEDIA_IMG_EXT.has(ext))
+    return `<p><a class="md-media-link" href="${u}" target="_blank"><img class="md-img" src="${u}" alt="${name}" loading="lazy"></a></p>`;
+  if (MEDIA_VID_EXT.has(ext))
+    return `<p><video class="md-video" src="${u}" controls preload="metadata" playsinline></video></p>`;
+  if (MEDIA_AUD_EXT.has(ext))
+    return `<p><audio class="md-audio" src="${u}" controls preload="metadata"></audio></p>`;
+  return `<p><a class="sent-file" href="${u}" download="${name}">📎 ${name}</a></p>`;
+}
+function expandMediaDirectives(text){
+  const s = String(text || "");
+  if (s.indexOf("MEDIA:") < 0) return s;       /* быстрый выход: у большинства ответов тегов нет */
+  const lines = s.split("\n");
+  const out = [];
+  let fence = null;                            /* символ открытого ``` / ~~~ */
+  for (const line of lines){
+    const fm = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fm){
+      const ch = fm[1][0];
+      if (!fence) fence = ch; else if (fence === ch) fence = null;
+      out.push(line);
+      continue;
+    }
+    if (!fence){
+      const m = line.match(/^\s*MEDIA:\s*(\/\S+)\s*$/);
+      if (m){
+        const html = mediaDirectiveHtml(m[1]);
+        if (html){ out.push("", html, ""); continue; }
+      }
+    }
+    out.push(line);
+  }
+  return out.join("\n");
+}
 function md(text){
-  try { return safeHTML(marked.parse(text || "")); }
+  try { return safeHTML(marked.parse(expandMediaDirectives(text || ""))); }
   catch { return "<p>" + escapeHtml(text) + "</p>"; }
 }
 /* Кэш готового markdown: один и тот же текст (сообщение истории, свой пузырь, финал)

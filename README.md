@@ -83,6 +83,7 @@ Everything has sensible defaults; override with environment variables:
 | `LIVE_FILE` | `./live_runs.json` | Shared registry of live runs |
 | `DEBUG_LOG` | `./live_debug.log` | Small request log |
 | `UI_DIAG` | `./ui-diag.log` | Client-side diagnostics log (`POST /diag`) |
+| `HERMES_MEDIA_ALLOW_DIRS` | empty | Extra directories that `GET /media` may serve besides the Hermes cache dirs (separated by `:` / `,`) |
 
 ## Security notes
 
@@ -90,6 +91,7 @@ Everything has sensible defaults; override with environment variables:
 - `/session.json` returns the API key only to loopback/private-network clients; public requests get `403`.
 - Do not publish port 8080 to the open internet as is. If you need remote access, use a VPN (Tailscale/WireGuard) or an HTTPS reverse proxy.
 - Rendered model output is sanitized with an allowlist of tags and attributes.
+- `GET /media?path=…` (local network only) serves agent attachments (`MEDIA:/abs/path` lines in replies) from the Hermes cache dirs only — resolved real paths must stay inside those roots, credential-like names (`.env*`, `*.db`, `*.pem`, `*.key`) are refused. Only raster images, audio and video are served inline; everything else is sent as `attachment` so an agent-written HTML page can never open on the client's origin.
 
 ## What's in the repo
 

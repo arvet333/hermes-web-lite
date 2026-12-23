@@ -71,6 +71,38 @@ SEARCH_MIN_CHARS = 3
 # без ORDER BY rank: на коротких/частых запросах rank-сортировка идёт до 0.8 с,
 # а обычный скан hits с отсечкой в Python — ~0.03-0.1 с (замер на 91k сообщений)
 SEARCH_HIT_SCAN = 240
+# MEDIA:-вложения. Раздаём браузеру только кеш Hermes (и то, что оператор явно
+# разрешил в HERMES_MEDIA_ALLOW_DIRS), а не весь диск: путь приходит из текста
+# ответа модели и мог бы оказаться /etc/shadow или ~/.hermes/.env. Реальные
+# пути (после realpath) обязаны лежать внутри разрешённого корня — так
+# симлинк из кеша на секрет тоже не пролезет.
+MEDIA_ALLOW_ROOTS = tuple(os.path.join(HERMES_HOME_DIR, d) for d in (
+    "cache", "image_cache", "audio_cache", "video_cache", "document_cache", "browser_screenshots"))
+INLINE_MEDIA_TYPES = {
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".gif": "image/gif", ".webp": "image/webp", ".avif": "image/avif", ".bmp": "image/bmp",
+    ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime",
+    ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".wav": "audio/wav", ".ogg": "audio/ogg", ".flac": "audio/flac",
+}
+_BAD_MEDIA_NAME = re.compile(r"^(\.env(\..*)?|\.envrc|.*\.(pem|key|db|sqlite|sqlite3))$", re.I)
+
+
+def media_payload(raw_path: str):
+    """(abs path, 200, "") для /media или (None, код, причина)."""
+    if not raw_path or "\x00" in raw_path:
+        return None, 400, "bad path"
+    real = os.path.realpath(os.path.expanduser(raw_path))
+    roots = list(MEDIA_ALLOW_ROOTS)
+    extra = os.environ.get("HERMES_MEDIA_ALLOW_DIRS", "")
+    roots += [os.path.realpath(os.path.expanduser(x.strip()))
+              for x in extra.split(os.pathsep) if x.strip()]
+    if not any(real == r or real.startswith(r.rstrip("/") + "/") for r in roots):
+        return None, 403, "not allowed"
+    if _BAD_MEDIA_NAME.match(os.path.basename(real)):
+        return None, 403, "not allowed"
+    if not os.path.isfile(real):
+        return None, 404, "not found"
+    return real, 200, ""
 
 _RUN_ID_RE = re.compile(r"^run_[0-9a-fA-F]{8,64}$")
 _SESSION_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,200}$")
@@ -1167,7 +1199,64 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     f"runs={len(body.get('runs', []))} busy={len(body.get('busy', []))}")
             self._json(body)
             return
+        if path == "/media":
+            # MEDIA:-вложения ответа: локальный файл с диска отдаём только своей сети.
+            if not self._local_only():
+                return
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            fp, code, why = media_payload((qs.get("path") or [""])[0])
+            if fp is None:
+                self._json({"error": why}, code)
+                return
+            self._send_media(fp)
+            return
         super().do_GET()
+
+    def _send_media(self, fp: str) -> None:
+        """Отдать файл из кеша. HTML/SVG/прочее непонятное — только скачиванием
+        (application/octet-stream + attachment): иначе страница агента открылась бы
+        на нашем origin и получила доступ к localStorage клиента."""
+        import mimetypes
+        try:
+            st = os.stat(fp)
+        except OSError:
+            self._json({"error": "not found"}, 404)
+            return
+        ext = os.path.splitext(fp)[1].lower()
+        inline = INLINE_MEDIA_TYPES.get(ext)
+        if inline:
+            ctype = inline
+            disp = "inline"
+        else:
+            ctype = mimetypes.guess_type(fp)[0] or "application/octet-stream"
+            disp = "attachment"
+        name = os.path.basename(fp)
+        etag = '"%x-%x"' % (int(st.st_mtime), st.st_size)
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "private, max-age=300")
+            self.end_headers()
+            return
+        self._cache_done = True
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(st.st_size))
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", "private, max-age=300")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Disposition",
+                         f"{disp}; filename*=UTF-8''{urllib.parse.quote(name)}")
+        self.end_headers()
+        try:
+            with open(fp, "rb") as fh:
+                while True:
+                    chunk = fh.read(64 * 1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass                       # вкладку закрыли посреди картинки — не шум
 
     def do_POST(self):
         self._cache_done = False

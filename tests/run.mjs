@@ -4333,6 +4333,51 @@ async function s96_history_bubbles_pop_from_sides_on_chat_switch() {
   dom.window.close();
 }
 
+async function s98_media_directives_render() {
+  console.log("\n98. MEDIA:/путь в ответе агента рисуется картинкой/видео/аудио/файлом, в коде остаётся текстом");
+  const srv = makeServer();
+  srv.addSession("md1", "Вложения", { source: "telegram", started_at: 1000, last_active: 2000 });
+  srv.addMsg("md1", { id: 1, role: "user", content: "покажи схему", timestamp: 1500 });
+  srv.addMsg("md1", { id: 2, role: "assistant", timestamp: 1600, content:
+    "Вот схема:\n\nMEDIA:/root/.hermes/cache/scratch/mi8_edl_zoom.png\n\n" +
+    "Видео:\nMEDIA:/root/.hermes/cache/videos/demo.mp4\n" +
+    "Звук:\nMEDIA:/root/.hermes/cache/audio/voice.mp3\n" +
+    "Документ:\nMEDIA:/root/.hermes/cache/documents/report.pdf\n\n" +
+    "Пример в коде:\n```\nMEDIA:/root/.hermes/cache/scratch/example.png\n```\n" +
+    "Относительный путь не трогаем: MEDIA:relative.png" });
+  const dom = await boot(srv, { prefillLocalStorage: { hl_sess: "md1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  await ev(dom, "loadSession('md1')");
+  await sleep(500);
+  const doc = W(dom).document;
+  const bubble = [...doc.querySelectorAll("#log .msg.agent")].pop();
+  check(!!bubble, "пузырь агента отрисован");
+  const img = bubble && bubble.querySelector("img.md-img");
+  const enc = "/media?path=" + encodeURIComponent("/root/.hermes/cache/scratch/mi8_edl_zoom.png");
+  check(!!img && img.getAttribute("src") === enc, "MEDIA-картинка стала <img src=/media?path=…>", img && img.getAttribute("src"));
+  check(!!img && img.closest("a.md-media-link") && img.closest("a").getAttribute("href") === enc
+    && img.getAttribute("alt") === "mi8_edl_zoom.png", "картинка в ссылке на полный размер, alt — имя файла");
+  check(!bubble.textContent.includes("MEDIA:/root/.hermes/cache/scratch/mi8_edl_zoom.png"),
+    "строка MEDIA с картинкой не осталась текстом");
+  const vid = bubble.querySelector("video.md-video");
+  check(!!vid && vid.getAttribute("src") === "/media?path=" + encodeURIComponent("/root/.hermes/cache/videos/demo.mp4")
+    && vid.hasAttribute("controls"), "MEDIA-видео стало <video controls>");
+  const aud = bubble.querySelector("audio.md-audio");
+  check(!!aud && aud.getAttribute("src") === "/media?path=" + encodeURIComponent("/root/.hermes/cache/audio/voice.mp3")
+    && aud.hasAttribute("controls"), "MEDIA-аудио стало <audio controls>");
+  const file = bubble.querySelector("a.sent-file");
+  check(!!file && file.getAttribute("href") === "/media?path=" + encodeURIComponent("/root/.hermes/cache/documents/report.pdf")
+    && file.getAttribute("download") === "report.pdf" && file.textContent.includes("report.pdf"),
+    "прочий файл — карточка-ссылка на скачивание", file && file.outerHTML);
+  check(bubble.querySelectorAll("img.md-img").length === 1, "картинка из примера в ``` не превращается в <img> (одна картинка)");
+  check(bubble.textContent.includes("MEDIA:/root/.hermes/cache/scratch/example.png"),
+    "MEDIA внутри кода осталась текстом (пример)");
+  check(bubble.textContent.includes("MEDIA:relative.png"), "MEDIA с относительным путём осталась текстом");
+  /* самодостаточность md(): то же в чистом вызове (кэш/живой финал идут через md) */
+  const direct = W(dom).eval("md('текст\\n\\nMEDIA:/root/.hermes/cache/images/a.webp\\n')");
+  check(/<img class="md-img" src="\/media\?path=[^"]*a\.webp"/.test(direct), "md() сам разворачивает MEDIA-директиву", direct);
+  dom.window.close();
+}
+
 async function s97_session_list_animations() {
   console.log("\n97. список сессий: новая строка раскрывается, название меняется внутри плашки, удалённая схлопывается");
   const srv = makeServer();
@@ -4429,6 +4474,7 @@ async function s97_session_list_animations() {
 }
 
 (async () => {
+  await s98_media_directives_render();
   await s97_session_list_animations();
   await s96_history_bubbles_pop_from_sides_on_chat_switch();
   await s94_old_history_final_not_reanimated();
