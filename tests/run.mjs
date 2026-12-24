@@ -4310,6 +4310,53 @@ async function s96_history_bubbles_pop_from_sides_on_chat_switch() {
   dom.window.close();
 }
 
+async function s101_statuses_and_request_coalescing() {
+  console.log("\n101. статусы строк как у официала (needs-input/working/unread/idle) + склейка одинаковых GET истории в полёте");
+  const srv = makeServer();
+  srv.addSession("st1", "Текущий", { source: "local", last_active: 9000 });
+  srv.addMsg("st1", { id: 1, role: "user", content: "тут", timestamp: 1000 });
+  srv.addSession("st2", "Ждёт ответа", { source: "local", last_active: 8000 });
+  srv.addMsg("st2", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
+  srv.addSession("st3", "Непрочитан", { source: "local", last_active: 7000 });
+  srv.addMsg("st3", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
+  srv.readUnread.st3 = true; srv.readAt.st3 = 0;
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "st1", hl_sess: "st1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(800);
+  check(win.eval("sessionStatus('st1')") === "idle", "открытый прочитанный чат — idle", win.eval("sessionStatus('st1')"));
+  check(win.eval("sessionStatus('st3')") === "unread" && win.eval("dotClass('st3')") === "dot done", "row.unread → статус unread и зелёная точка");
+  /* сервер просит clarify по неоткрытой сессии: строка становится needs-input (янтарная точка) */
+  const rid = gw.request("clarify", { session_id: "st2", prompt_id: 900, question: "Продолжать?",
+    choices: ["да", "нет"], questions: [{ qid: "q0", question: "Продолжать?", choices: ["да", "нет"] }] });
+  await sleep(300);
+  check(win.eval("sessionStatus('st2')") === "needs-input" && win.eval("dotClass('st2')") === "dot ask",
+    "открытый вопрос clarify → needs-input, янтарная точка", win.eval("[sessionStatus('st2'), dotClass('st2')]"));
+  gw.emit({ type: "request.cancel", session_id: "st2", payload: { id: rid } });
+  await sleep(300);
+  check(win.eval("sessionStatus('st2')") === "idle", "вопрос снят → статус снова idle", win.eval("sessionStatus('st2')"));
+  /* «в работе» старше needs-input по ранжированию, busy → working */
+  win.eval("S.busy.add('st2'); refreshDots(); 1");
+  check(win.eval("sessionStatus('st2')") === "working" && win.eval("dotClass('st2')") === "dot run", "busy → working/жёлтая пульсирующая");
+  win.eval("S.busy.delete('st2'); 1");
+  check(win.eval("JSON.stringify(STATUS_RANK)") === JSON.stringify({ "needs-input": 0, working: 1, unread: 2, draft: 3, idle: 4 }),
+    "порядок статусов как у официала", win.eval("STATUS_RANK"));
+  /* coalescing: два одинаковых GET /messages в одном тике → один сетевой запрос */
+  const path = "/api/sessions/st1/messages?limit=120&order=latest&include_compacted=1&tool_preview_chars=2048";
+  const before = srv.requests.filter(r => r.path === "/api/sessions/st1/messages").length;
+  const both = JSON.parse(await win.eval(`(async () => {
+    const [a, b] = await Promise.all([fetchMessagesJson(${JSON.stringify("/api/sessions/st1/messages?limit=120&order=latest&include_compacted=1&tool_preview_chars=2048")}), fetchMessagesJson(${JSON.stringify("/api/sessions/st1/messages?limit=120&order=latest&include_compacted=1&tool_preview_chars=2048")})]);
+    return JSON.stringify({ a: a.ok, b: b.ok, same: a === b, n: (a.data.messages || []).length });
+  })()`));
+  await sleep(100);
+  const after = srv.requests.filter(r => r.path === "/api/sessions/st1/messages").length;
+  check(after - before === 1 && both.a && both.b && both.same && both.n >= 1,
+    "два одновременных одинаковых GET истории склеились в один запрос", { before, after, both });
+  dom.window.close();
+}
+
 async function s100_history_official_params_and_cursor() {
   console.log("\n100. история: limit=120 + tool_preview_chars=2048 как у официала, догрузка старых по before_cursor (не offset)");
   const srv = makeServer();
@@ -4625,6 +4672,7 @@ async function s97_session_list_animations() {
   await s80k_open_drawer_hides_keyboard();
   await s99_unread_survives_compression_lineage();
   await s100_history_official_params_and_cursor();
+  await s101_statuses_and_request_coalescing();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

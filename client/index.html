@@ -236,6 +236,7 @@ button:disabled{cursor:default}
 .srow .meta .d{font-size:11.5px;color:var(--dim);margin-top:3px}
 .dot{flex:0 0 auto;width:8px;height:8px;border-radius:50%;background:transparent}
 .dot.run{background:#e5a50a;box-shadow:0 0 0 3px rgba(229,165,10,.18);animation:dotPulse 1.4s ease-in-out infinite}
+.dot.ask{background:#e5a50a;box-shadow:0 0 0 3px rgba(229,165,10,.18)}
 .dot.done{background:#2fa84f;box-shadow:0 0 0 3px rgba(47,168,79,.16)}
 @keyframes dotPulse{0%,100%{opacity:1}50%{opacity:.35}}
 .srow .meta .d{display:flex;align-items:center;gap:4px;min-width:0}
@@ -461,7 +462,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 171";
+const BUILD = "v: 172";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || (/^https?:$/.test(location.protocol) ? location.origin : "http://127.0.0.1:8080"),
@@ -1121,6 +1122,7 @@ function wsOnRequestCancel(p){
 }
 function hidePromptById(id){
   if (!id) return;
+  setTimeout(refreshDots, 0);
   for (const [sid, q] of [...S.cards]){
     const left = q.filter(it => !(it.ev && String(it.ev.prompt_id) === id));
     if (left.length) S.cards.set(sid, left); else S.cards.delete(sid);
@@ -2657,10 +2659,9 @@ function prefetchHistCache(id, force){
     if (!cur && !force) return;
     try {
       const lim = HIST_OPEN;   /* фиксированное окно — не растёт от длины кэша */
-      const r = await api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${lim}&order=latest&include_compacted=1&tool_preview_chars=${HIST_TOOL_PREVIEW}`,
-        { headers: authHeaders() });
+      const r = await fetchMessagesJson(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${lim}&order=latest&include_compacted=1&tool_preview_chars=${HIST_TOOL_PREVIEW}`);
       if (!r || !r.ok) return;
-      const d = await r.json();
+      const d = r.data || {};
       const page = d.messages || d.data || [];
       if (!page.length) return;
       const pg = d.pagination || {};
@@ -4159,6 +4160,7 @@ function approvalCard(ctx, runId, ev, kind){
   const sig = ev._sig || (k + ":" + (ev.prompt_id || ev.timestamp));
   if (S.approvals.has(sig)) return;
   S.approvals.add(sig);
+  refreshDots();
   /* Карточка принадлежит сессии: прогон в другом чате (или мы из него ушли) — в очередь,
      покажем при открытии; событийные local/gui карточки (ctx=null) тоже сюда. */
   const sid = (ctx && ctx.sid) || ev.session_id || S.sessionId || "";
@@ -4180,6 +4182,7 @@ function dropCards(ctx){
     const left = q.filter(it => it.ctx !== ctx);
     if (left.length) S.cards.set(sid, left); else S.cards.delete(sid);
   }
+  refreshDots();
 }
 
 /* отложенные вопросы: рисуем, когда человек зашёл в свой чат */
@@ -4319,6 +4322,25 @@ async function stopRun(){
   } finally {
     ctx.stopping = false;
   }
+}
+
+/* Один GET /messages на одинаковый URL, пока он в полёте (как coalescing официала:
+   click-prefetch + resume-prefetch в одном тике не шлют два одинаковых запроса). */
+const msgJsonInflight = new Map();
+function fetchMessagesJson(path){
+  const hit = msgJsonInflight.get(path);
+  if (hit) return hit;
+  const p = (async () => {
+    try {
+      const r = await api(path, { headers: authHeaders() });
+      if (!r) return { ok: false, status: 0, data: null };
+      let data = null;
+      try { data = await r.json(); } catch {}
+      return { ok: !!r.ok, status: r.status || 0, data };
+    } catch (e){ return { ok: false, status: 0, data: null, error: (e && e.message) || "" }; }
+  })().finally(() => { msgJsonInflight.delete(path); });
+  msgJsonInflight.set(path, p);
+  return p;
 }
 
 async function lastAssistantText(){
@@ -4875,8 +4897,32 @@ function listShown(){
 function refreshListIfOpen(){
   if (listShown()) loadSessionList();
 }
+/* Статусы строки как у официала (session-dot-state): working > needs-input > unread > draft > idle.
+   needs-input = открытая карточка clarify/approval (ждёт ответа пользователя); точка статичная
+   янтарная, «в работе» — пульсирующая. Порядок списка остаётся нашим (по моему последнему
+   сообщению), статус — только тай-брейк при равных отметках. */
+const STATUS_RANK = { "needs-input": 0, working: 1, unread: 2, draft: 3, idle: 4 };
+function needsInput(sid){
+  if (!sid) return false;
+  const q = S.cards && S.cards.get(sid);
+  if (q && q.length) return true;
+  if (sid === S.sessionId && logOwner === sid){
+    try { return !!log.querySelector(".card"); } catch { return false; }
+  }
+  return false;
+}
+function sessionStatus(sid){
+  if (S.runs.has(sid) || S.busy.has(sid)) return "working";
+  if (needsInput(sid)) return "needs-input";
+  if (sid === DRAFT_ROW_ID) return "draft";
+  const row = unreadRowOf(sid);
+  const g = unreadGuardValue(unreadKeyOf(sid, row), sid, row);
+  if (g === true || hasUnreadMark(sid, row) || (row && row.unread === true)) return "unread";
+  return "idle";
+}
 function dotClass(sid, marks){
   if (S.runs.has(sid) || S.busy.has(sid)) return "dot run";
+  if (needsInput(sid)) return "dot ask";
   if (sid === S.sessionId && chatReadableNow()) return "dot";
   const row = unreadRowOf(sid);
   const key = unreadKeyOf(sid, row);
@@ -5372,7 +5418,7 @@ async function loadSessionNow(id, opts){
         }
       } catch {}
     }).catch(() => {});
-    const r = await api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${pageSize}&order=latest&include_compacted=1&tool_preview_chars=${HIST_TOOL_PREVIEW}`, { headers: authHeaders() }).catch(() => null);
+    const r = await fetchMessagesJson(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${pageSize}&order=latest&include_compacted=1&tool_preview_chars=${HIST_TOOL_PREVIEW}`).catch(() => null);
     /* Не держим пустой экран, если session.resume тормозит (локальная сессия/занятый гейтвей:
        по логам resume задерживал первую отрисовку на 2–3 с при уже готовой истории). Ждём
        resume короткое окно; если не успел — рисуем историю, а живой пузырь/подсказки
@@ -5414,7 +5460,7 @@ async function loadSessionNow(id, opts){
       toast("История: HTTP " + r.status);
       if (hardOpen){ log.innerHTML = ""; logOwner = null; }
     } else {
-      const data = await r.json();
+      const data = r.data || {};
       let page = data.messages || data.data || [];
       const pg = data.pagination || {};
       let cur = (typeof pg.next_cursor === "string") ? pg.next_cursor : "";
@@ -5433,9 +5479,9 @@ async function loadSessionNow(id, opts){
           const qO = cur
             ? `limit=${HIST_PAGE}&before_cursor=${encodeURIComponent(cur)}&include_compacted=1&tool_preview_chars=${HIST_TOOL_PREVIEW}`
             : `limit=${HIST_PAGE}&offset=${rawGot}&order=latest&include_compacted=1&tool_preview_chars=${HIST_TOOL_PREVIEW}`;
-          const ro = await api(`/api/sessions/${encodeURIComponent(id)}/messages?${qO}`, { headers: authHeaders() });
+          const ro = await fetchMessagesJson(`/api/sessions/${encodeURIComponent(id)}/messages?${qO}`);
           if (!ro || !ro.ok) break;
-          const dO = await ro.json();
+          const dO = ro.data || {};
           const older = dO.messages || dO.data || [];
           if (!older.length){ more = false; break; }
           page = older.concat(page);
@@ -5639,9 +5685,9 @@ async function loadOlder(){
       const q = cur
         ? `limit=${HIST_PAGE}&before_cursor=${encodeURIComponent(cur)}&include_compacted=1&tool_preview_chars=${HIST_TOOL_PREVIEW}`
         : `limit=${HIST_PAGE}&offset=${histMsgs.length}&order=latest&include_compacted=1&tool_preview_chars=${HIST_TOOL_PREVIEW}`;
-      const r = await api(`/api/sessions/${encodeURIComponent(sid)}/messages?${q}`, { headers: authHeaders() });
+      const r = await fetchMessagesJson(`/api/sessions/${encodeURIComponent(sid)}/messages?${q}`);
       if (!r.ok){ toast("Раньше: HTTP " + r.status); break; }
-      const d = await r.json();
+      const d = r.data || {};
       const page = d.messages || d.data || [];
       if (!page.length){ more = false; break; }
       const pgo = d.pagination || {};
@@ -6518,9 +6564,13 @@ async function openProject(pid){
   await loadProjectSessions(pid, true);
 }
 function rowSortCmp(a, b){
-  return ((Math.max(b.last_user_at || 0, localUserTs.get(b.id) || 0))
-    - (Math.max(a.last_user_at || 0, localUserTs.get(a.id) || 0)))
-    || ((b.last_active || b.started_at || 0) - (a.last_active || a.started_at || 0));
+  const ut = (r) => Math.max(r.last_user_at || 0, localUserTs.get(r.id) || 0);
+  const du = ut(b) - ut(a);
+  if (du) return du;
+  const la = (b.last_active || b.started_at || 0) - (a.last_active || a.started_at || 0);
+  if (la) return la;
+  /* равные отметки — порядок как у официала: needs-input → working → unread → draft → idle */
+  return (STATUS_RANK[sessionStatus(a.id)] ?? 9) - (STATUS_RANK[sessionStatus(b.id)] ?? 9);
 }
 function renderProjectRows(){
   const box = $("sessions");
