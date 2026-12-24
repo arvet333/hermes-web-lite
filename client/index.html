@@ -462,7 +462,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 172";
+const BUILD = "v: 173";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || (/^https?:$/.test(location.protocol) ? location.origin : "http://127.0.0.1:8080"),
@@ -496,7 +496,7 @@ const WS_API = typeof WebSocket !== "undefined";
 const WS_VER = String(BUILD || "1").replace(/[^0-9A-Za-z._-]/g, "") || "1";
 /* Источник сессии (local/telegram/api_server/...) — только для справки/отладки.
    Ход в ЛЮБУЮ сессию идёт сокетом: старый путь через api_server чужие сессии больше
-   не принимает (после обновления /v1/runs отвечает 409 permission_denied), а откат на
+   не принимает (после обновления гейтвей отвечает 409 permission_denied), а откат на
    REST остаётся лишь там, где сам сокет отказал (старые api_* — not_found). */
 const SRC = {};
 function rememberSrc(id, src){ if (id && src) SRC[String(id)] = String(src).toLowerCase(); }
@@ -840,7 +840,7 @@ function termOf(outcome){
    ход с другого устройства виден не был — чипы и текст появлялись разом после конца.
    Теперь открытый чат держит подписку (wsSub в loadSessionNow), а первое событие чужого
    хода (message.start/tool.start/…) заводит такой же живой прогон, как у своего хода:
-   тот же mkRun + streamUntilDone, только без POST /v1/runs. */
+   тот же mkRun + streamUntilDone, только сразу по WS-событиям. */
 const FOREIGN_EVENTS = new Set(["message.start", "message.delta", "tool.start", "tool.complete",
   "message.complete", "message.interim", "agent.step", "status.update"]);
 function wsForeignAdopt(ev){
@@ -1268,9 +1268,6 @@ async function wsOnReady(){
   wsEverUp = true;
 }
 
-function jres(obj, status){
-  return new Response(JSON.stringify(obj), { status: status || 200, headers: { "Content-Type": "application/json" } });
-}
 function wsNewId(){
   return (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + "-" + Math.random()).replace(/[^a-zA-Z0-9]/g, "").slice(0, 32) + String(Date.now()).slice(-6);
 }
@@ -1304,152 +1301,132 @@ function wsParseDataUrl(url){
   const m = /^data:([^;,]*)(?:;[^,]*)?;base64,([\s\S]+)$/i.exec(String(url || ""));
   return m ? { mime: (m[1] || "").toLowerCase(), b64: m[2].replace(/\s+/g, "") } : null;
 }
-function wsIntercept(path, method){
-  const p = path.split("?")[0];
-  if (p === "/api/sessions" && method === "POST") return true;
-  if (p === "/v1/runs" && method === "POST") return true;
-  if (/^\/v1\/runs\/[^/]+\/events$/.test(p) && method === "GET") return true;
-  if (/^\/v1\/runs\/[^/]+$/.test(p) && method === "GET") return true;
-  if (/^\/v1\/runs\/[^/]+\/(stop|steer|clarify|approval)$/.test(p) && method === "POST") return true;
-  return false;
+/* Прямые вызовы протокола гейтвея (hermes-gateway-v1) — без REST-фасада
+   /v1/runs и /api/sessions POST. api() теперь только обычный fetch. */
+async function wsCreateSession(body){
+  const cp = { source: "gui", client: { name: "hermes-lite", version: WS_VER, kind: "desktop" } };
+  if (body && typeof body.project_id === "string" && body.project_id) cp.project_id = body.project_id;
+  if (body && typeof body.cwd === "string" && body.cwd) cp.cwd = body.cwd;
+  const r = await rpc("session.create", cp, 30000);
+  const sid = r && (r.stored_session_id || r.session_id);
+  if (!sid) throw new Error("нет id сессии");
+  WST.subs.add(sid);
+  rememberSrc(sid, "local");
+  return { id: sid, title: (r.info && r.info.title) || null, message_count: 0, source: "local" };
 }
-async function wsApi(path, method, opts){
-  const p = path.split("?")[0];
-  let body = null;
-  if (opts && opts.body){ try { body = JSON.parse(opts.body); } catch { body = null; } }
 
-  if (p === "/api/sessions" && method === "POST"){
-    const cp = { source: "gui", client: { name: "hermes-lite", version: WS_VER, kind: "desktop" } };
-    /* чат в проекте: гейтвей сам пишет project_id в строку и ставит рабочую папку проекта */
-    if (body && typeof body.project_id === "string" && body.project_id) cp.project_id = body.project_id;
-    if (body && typeof body.cwd === "string" && body.cwd) cp.cwd = body.cwd;
-    const r = await rpc("session.create", cp, 30000);
-    const sid = r.stored_session_id || r.session_id;
-    WST.subs.add(sid);
-    rememberSrc(sid, "local");
-    return jres({ session: { id: sid, title: (r.info && r.info.title) || null, message_count: 0, source: "local" } }, 201);
+/* Отправка хода: вложения (image.attach_bytes / file.attach) → prompt.submit с
+   submission_id. Повтор с тем же submission_id безопасен (гейтвей дедуплицирует). */
+async function wsStartRun(sid, text, att, submissionId){
+  if (!sid) throw new Error("нет session_id");
+  await wsSub(sid);
+  let t = text || "";
+  if (att && att.kind === "image"){
+    const du = wsParseDataUrl(att.dataUrl);
+    if (!du || !/^image\//.test(du.mime)) throw new Error("Плохое изображение");
+    const ext = ({ "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" })[du.mime.toLowerCase()] || "";
+    await rpc("image.attach_bytes", { session_id: sid, content_base64: du.b64,
+      filename: att.name || ("image" + (ext ? "." + ext : "")), ext }, 120000);
+  } else if (att && att.kind === "file"){
+    const r = await rpc("file.attach", { session_id: sid, data_url: att.dataUrl,
+      name: att.name || "file" }, 180000);
+    const ref = r && r.ref_text;
+    if (ref) t = t ? t + "\n" + ref : ref;
   }
+  const r = await rpc("prompt.submit", { session_id: sid, text: t,
+    submission_id: submissionId || wsNewId() }, 60000);
+  const rid = r && (r.admission_id || (r.receipt && r.receipt.admission_id));
+  if (!rid) throw new Error("гейтвей не вернул admission_id");
+  mkRun(sid, rid);
+  return { runId: rid, sid };
+}
 
-  if (p === "/v1/runs" && method === "POST"){
-    const sid = body && body.session_id;
-    if (!sid) throw new Error("нет session_id");
-    let text = wsInputText(body.input);
-    let att = body && body.attachment;
-    /* старый путь с image_url в input — тоже стейджим в image.attach_bytes */
-    if (!att && body && wsHasImage(body.input)){
-      const dataUrl = wsExtractImageUrl(body.input);
-      if (dataUrl) att = { kind: "image", name: "image", dataUrl };
+async function wsRunEvents(runId, lastId, signal){
+  let run = WST.runs.get(runId);
+  if (!run) run = await wsAdopt(runId);
+  if (!run) return new Response("", { status: 404 });
+  return sseFromRun(run, lastId || 0, signal);
+}
+
+/* Статус/исход прогона: локальный run → prompt.receipt (никакого /v1/runs/{id}). */
+async function wsRunReceipt(runId){
+  const run = WST.runs.get(runId);
+  if (run) return { status: run.done ? run.status : "running", outcome: run.outcome || "" };
+  const sid = wsSidOfRun(runId);
+  if (!sid) return null;
+  try {
+    const rec = await rpc("prompt.receipt", { session_id: sid, admission_id: runId }, 15000);
+    if (!rec || rec.status === "unknown") return null;
+    if (rec.status === "terminal") return { status: termOf(rec.outcome), outcome: rec.outcome || "" };
+    return { status: rec.status === "queued" ? "queued" : "running", outcome: rec.outcome || "" };
+  } catch { return null; }
+}
+async function wsRunState(runId){
+  const run = WST.runs.get(runId);
+  if (run) return run.done ? run.status : "running";
+  const rec = await wsRunReceipt(runId);
+  return rec ? rec.status : null;
+}
+
+async function wsStopRun(runId){
+  const sid = wsSidOfRun(runId);
+  if (!sid) return { ok: false, error: "run not found" };
+  /* гейтвей принимает session.interrupt только с актуальным execution_generation
+     (без него — stale_generation и ход не остановится) */
+  const callStop = async (forceSub) => {
+    if (forceSub || !WST.execGen.has(sid)) await wsSub(sid, !!forceSub).catch(() => {});
+    const params = { session_id: sid };
+    if (WST.execGen.has(sid)) params.execution_generation = WST.execGen.get(sid);
+    return rpc("session.interrupt", params, 20000);
+  };
+  try {
+    const r = await callStop(false);
+    return { ok: true, status: (r && r.status) || "interrupted" };
+  } catch (e){
+    if (e && (e.code === 4001 || /stale_generation/i.test(e.message || ""))){
+      try { const r = await callStop(true); return { ok: true, status: (r && r.status) || "interrupted" }; }
+      catch (e2){ return { ok: false, error: String((e2 && e2.message) || e2) }; }
     }
-    await wsSub(sid);
-    if (att && att.kind === "image"){
-      const du = wsParseDataUrl(att.dataUrl);
-      if (!du || !/^image\//.test(du.mime)) throw new Error("Плохое изображение");
-      const ext = ({ "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" })[du.mime.toLowerCase()] || "";
-      await rpc("image.attach_bytes", { session_id: sid, content_base64: du.b64,
-        filename: att.name || ("image" + (ext ? "." + ext : "")), ext }, 120000);
-    } else if (att && att.kind === "file"){
-      const r = await rpc("file.attach", { session_id: sid, data_url: att.dataUrl,
-        name: att.name || "file" }, 180000);
-      const ref = r && r.ref_text;
-      if (ref) text = text ? text + "\n" + ref : ref;
-    }
-    const r = await rpc("prompt.submit", { session_id: sid, text,
-      submission_id: wsNewId() }, 60000);
-    const rid = r.admission_id || (r.receipt && r.receipt.admission_id);
-    mkRun(sid, rid);
-    return jres({ run_id: rid, session_id: sid, status: "queued" }, 201);
+    return { ok: false, error: String((e && e.message) || e) };
   }
+}
 
-  let m = p.match(/^\/v1\/runs\/([^/]+)\/events$/);
-  if (m && method === "GET"){
-    const rid = decodeURIComponent(m[1]);
-    let run = WST.runs.get(rid);
-    if (!run) run = await wsAdopt(rid);
-    if (!run) return new Response("", { status: 404 });
-    const hdrs = (opts && opts.headers) || {};
-    const lastId = Number(hdrs["Last-Event-ID"] || hdrs["last-event-id"] || 0) || 0;
-    return sseFromRun(run, lastId, opts && opts.signal);
+async function wsSteerRun(runId, text){
+  const sid = wsSidOfRun(runId);
+  if (!sid) return { ok: false, accepted: false, status: 404, error: "run not found" };
+  const params = { session_id: sid, text: text || "" };
+  if (!WST.execGen.has(sid)) await wsSub(sid).catch(() => {});   /* resume отдаёт generation */
+  if (WST.execGen.has(sid)) params.execution_generation = WST.execGen.get(sid);
+  try {
+    const r = await rpc("session.steer", params, 20000);
+    if (r && r.status === "rejected" && r.delivered === false)
+      return { ok: false, accepted: false, status: 409, error: "run_not_accepting" };
+    return { ok: true, accepted: true, status: (r && r.status) || "queued" };
+  } catch (e){
+    return { ok: false, accepted: false, status: 409, error: String((e && e.message) || e) };
   }
+}
 
-  m = p.match(/^\/v1\/runs\/([^/]+)$/);
-  if (m && method === "GET"){
-    const rid = decodeURIComponent(m[1]);
-    const run = WST.runs.get(rid);
-    if (run) return jres({ id: rid, status: run.done ? run.status : "running" });
-    const sid = wsSidOfRun(rid);
-    if (!sid) return new Response("", { status: 404 });
-    try {
-      const rec = await rpc("prompt.receipt", { session_id: sid, admission_id: rid }, 15000);
-      if (!rec || rec.status === "unknown") return new Response("", { status: 404 });
-      if (rec.status === "terminal") return jres({ id: rid, status: termOf(rec.outcome) });
-      return jres({ id: rid, status: rec.status === "queued" ? "queued" : "running" });
-    } catch { return new Response("", { status: 404 }); }
+/* Ответ на серверный запрос clarify/approval (числовой JSON-RPC id из open_requests). */
+function wsRespondRequest(act, payload){
+  const reqId = payload && payload.request_id;
+  const req = WST.sreq.get(reqId);
+  if (!req) return { ok: false, status: 404, error: "request not found" };
+  let result;
+  if (act === "clarify"){
+    const answers = {};
+    for (const q of (req.questions || [])) answers[q.qid] = null;
+    if (req.qid != null) answers[req.qid] = (payload && payload.answer != null) ? payload.answer : null;
+    result = { answers, outcome: "submitted" };
+  } else {
+    result = { choice: payload && payload.choice };
   }
-
-  m = p.match(/^\/v1\/runs\/([^/]+)\/(stop|steer|clarify|approval)$/);
-  if (m && method === "POST"){
-    const rid = decodeURIComponent(m[1]);
-    const act = m[2];
-    const sid = wsSidOfRun(rid);
-    if (act === "clarify" || act === "approval"){
-      const reqId = body && body.request_id;
-      const req = WST.sreq.get(reqId);
-      if (!req) return jres({ ok: false }, 404);
-      let result;
-      if (act === "clarify"){
-        const answers = {};
-        for (const q of (req.questions || [])) answers[q.qid] = null;
-        if (req.qid != null) answers[req.qid] = (body && body.answer != null) ? body.answer : null;
-        result = { answers, outcome: "submitted" };
-      } else {
-        result = { choice: body && body.choice };
-      }
-      wsSend({ jsonrpc: "2.0", id: req.id, result });
-      WST.sreq.delete(reqId);
-      return jres({ ok: true });
-    }
-    if (!sid) return jres({ error: "run not found" }, 404);
-    if (act === "stop"){
-      /* гейтвей принимает session.interrupt только с актуальным execution_generation
-         (без него — отказ stale_generation и ход не остановится) */
-      const callStop = async (forceSub) => {
-        if (forceSub || !WST.execGen.has(sid)) await wsSub(sid, !!forceSub).catch(() => {});
-        const params = { session_id: sid };
-        if (WST.execGen.has(sid)) params.execution_generation = WST.execGen.get(sid);
-        return rpc("session.interrupt", params, 20000);
-      };
-      let r;
-      try { r = await callStop(false); }
-      catch (e){
-        if (e && (e.code === 4001 || /stale_generation/i.test(e.message || ""))){
-          try { r = await callStop(true); }
-          catch (e2){ return jres({ error: String((e2 && e2.message) || e2) }, 502); }
-        } else {
-          return jres({ error: String((e && e.message) || e) }, 502);
-        }
-      }
-      return jres({ status: (r && r.status) || "interrupted" });
-    }
-    const steerParams = { session_id: sid, text: (body && body.input) || "" };
-    if (!WST.execGen.has(sid)) await wsSub(sid).catch(() => {});   /* resume отдаёт generation */
-    if (WST.execGen.has(sid)) steerParams.execution_generation = WST.execGen.get(sid);
-    const r = await rpc("session.steer", steerParams, 20000).catch((e) => e);
-    if (r instanceof Error || (r && r.status === "rejected" && r.delivered === false))
-      return jres({ accepted: false, error: String((r && r.message) || r) }, 409);
-    return jres({ accepted: true, status: (r && r.status) || "queued" });
-  }
-  throw new Error("ws route not found");
+  wsSend({ jsonrpc: "2.0", id: req.id, result });
+  WST.sreq.delete(reqId);
+  return { ok: true };
 }
 
 function api(path, opts){
-  opts = opts || {};
-  const method = String(opts.method || "GET").toUpperCase();
-  if (wsIntercept(path, method)){
-    /* отката на REST api_server больше нет: ошибка сокета возвращается клиенту как есть */
-    return wsApi(path, method, opts).catch((e) => new Response(
-      JSON.stringify({ error: { message: String((e && e.message) || e) } }),
-      { status: 503, headers: { "Content-Type": "application/json" } }));
-  }
   return fetch(S.srv.replace(/\/$/, "") + path, opts);
 }
 function escapeHtml(s){
@@ -3726,11 +3703,9 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
   if (!ctx) return;
   textEl = ctx.textEl || textEl; toolsEl = ctx.toolsEl || toolsEl; typingEl = ctx.typingEl || typingEl;
   const ctrl = new AbortController(); ctx.abort = ctrl;
-  const hdrs = authHeaders();
-  if (ctx.seq >= 0) hdrs["Last-Event-ID"] = String(ctx.seq);
   let res;
   try {
-    res = await api(`/v1/runs/${runId}/events`, { headers: hdrs, signal: ctrl.signal });
+    res = await wsRunEvents(runId, ctx.seq >= 0 ? ctx.seq : 0, ctrl.signal);
   } catch (e) {
     if (!ctrl.signal.aborted){
       /* не пугаем, если прогон уже закончился: слушать нечего, ответ будет из истории */
@@ -3738,9 +3713,9 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
     }
     return;
   }
-  if (!res.ok || !res.body){
+  if (!res || !res.ok || !res.body){
     /* 404 = прогон уже закрыт, это не ошибка: молчим */
-    if (res.status !== 404) streamToast("Поток событий: HTTP " + res.status);
+    if (!res || res.status !== 404) streamToast("Поток событий: HTTP " + ((res && res.status) || "нет связи"));
     return;
   }
   textEl = ctx.textEl || textEl; toolsEl = ctx.toolsEl || toolsEl; typingEl = ctx.typingEl || typingEl;
@@ -3897,26 +3872,23 @@ function setRunning(){
 }
 
 /* /steer: вклинить уточнение в идущий прогон, не дожидаясь ответа.
-   Сервер: POST /v1/runs/{id}/steer {"input": "..."} → 200 accepted | 409 run_not_accepting |
-   400 пустой текст. Мы уже проверили текст на клиенте. */
+   Протокол: rpc session.steer {session_id, text, execution_generation} → queued | rejected.
+   Мы уже проверили текст на клиенте. */
 async function steer(text, att){
   const sid = S.sessionId, ctx = S.runs.get(sid);
   if (!ctx){ toast("Прогон уже закончился — отправь как обычное сообщение"); return; }
   if (att){ toast("Вложение можно отправить после ответа"); return; }
   if (!ctx.runId){ toast("Прогон ещё запускается — попробуй через секунду"); return; }
   let r;
-  try {
-    r = await api(`/v1/runs/${encodeURIComponent(ctx.runId)}/steer`, {
-      method: "POST",
-      headers: authHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ input: text })
-    });
-  } catch (e){ toast("Не дослал: " + e.message); return; }
-  if (r.status === 409){ toast("Прогон уже не принимает уточнения — отправь обычным сообщением"); return; }
-  if (!r.ok){ toast("Не дослал: HTTP " + r.status); return; }
-  let accepted = true;
-  try { const d = await r.json(); accepted = d.accepted !== false; } catch {}
-  if (!accepted){ toast("Агент не принял уточнение — попробуй ещё раз"); return; }
+  try { r = await wsSteerRun(ctx.runId, text); }
+  catch (e){ toast("Не дослал: " + e.message); return; }
+  if (!r.ok || !r.accepted){
+    if (r.status === 409 && r.error === "run_not_accepting")
+      toast("Прогон уже не принимает уточнения — отправь обычным сообщением");
+    else if (r.status === 409) toast("Агент не принял уточнение — попробуй ещё раз");
+    else toast("Не дослал: " + (r.error || "ошибка"));
+    return;
+  }
   clearInput(); clearAttach();
   const localRowT = { id: "local-" + Date.now(), role: "user", content: text,
     display_kind: "steer", timestamp: Date.now() / 1000 };
@@ -3955,38 +3927,21 @@ function makeSentTurn(sid, text, att){
 }
 async function launchRun(ctx, sid, text, att){
   const { userEl, agentEl, textEl, toolsEl, typingEl } = ctx;
-  /* Idempotency-Key: если ответ на POST потерялся (iOS выгрузил страницу на блокировке),
-     повтор с тем же ключом вернёт тот же run_id, а не запустит второй прогон. */
-  const idem = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + "-" + Math.random().toString(16).slice(2));
-  const img = att && att.kind === "image" ? att.dataUrl : "";
-  const runObj = img
-    ? { input: [{ role: "user", content: [
-          ...(text ? [{ type: "text", text }] : []),
-          { type: "image_url", image_url: { url: img } }] }], session_id: sid }
-    : { input: text, session_id: sid };
-  if (att) runObj.attachment = att;
-  const runBody = JSON.stringify(runObj);
-  const startRun = () => api("/v1/runs", {
-    method: "POST",
-    headers: authHeaders({ "Content-Type": "application/json", "Idempotency-Key": idem }),
-    body: runBody
-  });
+  /* submission_id — тот же ключ идемпотентности: если ответ потерялся (iOS выгрузил
+     страницу на блокировке), повтор с тем же id не запустит второй прогон. */
+  const subId = wsNewId();
+  const startRun = () => wsStartRun(sid, text, att, subId);
 
   let started = false;
   try {
-    let r;
+    let res;
     /* сеть могла отвалиться уже после того, как сервер принял запрос — один повтор безопасен */
-    try { r = await startRun(); }
-    catch { await new Promise(res => setTimeout(res, 700)); r = await startRun(); }
-    if (!r.ok){
-      toast("Запуск: HTTP " + r.status + (r.status === 429 ? " — сервер занят, попробуй ещё" : ""));
-      throw new Error("start failed");
-    }
-    const data = await r.json();
+    try { res = await startRun(); }
+    catch { await new Promise(r => setTimeout(r, 700)); res = await startRun(); }
     started = true;
-    ctx.runId = data.run_id; saveRun(sid, data.run_id);
+    ctx.runId = res.runId; saveRun(sid, res.runId);
     clearBusyMark(); bumpSessionRow(sid);
-    await streamUntilDone(ctx, data.run_id, textEl, toolsEl, typingEl);
+    await streamUntilDone(ctx, res.runId, textEl, toolsEl, typingEl);
   } catch (e){
     if (!started){
       /* прогон не начался: пузыри убираем, текст и вложение возвращаем в композер */
@@ -4070,15 +4025,7 @@ async function send(){
     newPending = me;
     updateSendButton();
     let s = null, err = null;
-    try {
-      const r = await api("/api/sessions", { method: "POST",
-        headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify(draft.body || {}) });
-      if (!r.ok) throw new Error("HTTP " + r.status);
-      const data = await r.json();
-      s = data.session || data;
-      if (!s || !s.id) throw new Error("нет id сессии");
-    } catch (e){ err = e; }
+    try { s = await wsCreateSession(draft.body || {}); } catch (e){ err = e; }
     if (!(s && s.id)){
       try { ctx.userEl.remove(); ctx.agentEl.remove(); } catch {}
       if (newPending === me) newPending = null;
@@ -4220,12 +4167,9 @@ function drawCard(ctx, runId, ev, k, sig){
         if (done) done();
         return true;
       }
-      const rid = runId != null ? runId : "srv";
-      const r = await api(`/v1/runs/${encodeURIComponent(String(rid))}/${path}`, {
-        method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify(Object.assign({ request_id: ev.prompt_id, execution_generation: gen }, payload))
-      });
-      if (!r.ok){ toast("Ответ: HTTP " + r.status); return false; }
+      const res = wsRespondRequest(path,
+        Object.assign({ request_id: ev.prompt_id, execution_generation: gen }, payload));
+      if (!res.ok){ toast("Ответ: HTTP " + res.status); return false; }
       if (done) done();
       return true;
     } catch (e){ toast("Ответ не ушёл: " + e.message); return false; }
@@ -4298,12 +4242,9 @@ async function stopRun(){
   if (ctx.stopping) return;
   ctx.stopping = true;
   try {
-    const r = await api(`/v1/runs/${encodeURIComponent(ctx.runId)}/stop`, { method: "POST", headers: authHeaders() });
-    let d = null;
-    try { d = await r.json(); } catch {}
+    const r = await wsStopRun(ctx.runId);
     if (!r.ok){
-      const msg = (d && (d.error || d.message)) || ("HTTP " + r.status);
-      toast("Не удалось остановить: " + msg);
+      toast("Не удалось остановить: " + (r.error || "ошибка"));
       return;
     }
     toast("Останавливаю…", 2000);
@@ -4594,12 +4535,7 @@ function finishMark(sid, watched){
   refreshDots();
 }
 async function runStatus(runId){
-  try {
-    const r = await api(`/v1/runs/${encodeURIComponent(runId)}`, { headers: authHeaders() });
-    if (!r.ok) return null;
-    const d = await r.json();
-    return d.status || (d.run && d.run.status) || null;
-  } catch { return null; }
+  try { return await wsRunState(runId); } catch { return null; }
 }
 
 /* iOS убивает SSE при блокировке экрана: дочитываем прогон переподключением, а не «всё, конец» */
@@ -4669,10 +4605,9 @@ async function attachRun(sid, runId){
   S.attaching.add(sid);
   let status = null;
   try {
-    const r = await api(`/v1/runs/${encodeURIComponent(runId)}`, { headers: authHeaders() });
-    if (!r.ok){ S.attaching.delete(sid); clearRun(sid); return; }
-    const d = await r.json();
-    status = d.status || (d.run && d.run.status) || null;
+    const rec = await wsRunReceipt(runId);
+    if (!rec){ S.attaching.delete(sid); clearRun(sid); return; }
+    status = rec.status;
   } catch { S.attaching.delete(sid); return; }
   if (!status || RUN_TERMINAL.has(status)){
     S.attaching.delete(sid); clearRun(sid);
@@ -4773,12 +4708,8 @@ async function reconcileStaleRuns(activeIds){
         if (rec && rec.status === "terminal"){ terminal = true; outcome = rec.outcome; }
       } else {
         try {
-          const r = await api(`/v1/runs/${encodeURIComponent(ctx.runId)}`, { headers: authHeaders() });
-          if (r.ok){
-            const d = await r.json();
-            const st = d.status || (d.run && d.run.status) || "";
-            if (RUN_TERMINAL.has(st)){ terminal = true; outcome = String(d.outcome || st); }
-          }
+          const rec = await wsRunReceipt(ctx.runId);
+          if (rec && RUN_TERMINAL.has(rec.status)){ terminal = true; outcome = String(rec.outcome || rec.status); }
         } catch {}
       }
       if (!terminal) continue;

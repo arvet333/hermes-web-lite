@@ -4310,6 +4310,38 @@ async function s96_history_bubbles_pop_from_sides_on_chat_switch() {
   dom.window.close();
 }
 
+async function s102_direct_ws_no_rest_facade() {
+  console.log("\n102. прямые вызовы WS: REST-фасада /v1/runs и перехватчика api() больше нет");
+  const srv = makeServer();
+  srv.addSession("d102", "Прямой", { source: "local" });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "d102", hl_sess: "d102", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  const gone = JSON.parse(win.eval("JSON.stringify({ wi: typeof wsIntercept, wa: typeof wsApi, jr: typeof jres, api: typeof api })"));
+  check(gone.wi === "undefined" && gone.wa === "undefined" && gone.jr === "undefined",
+    "wsIntercept/wsApi/jres удалены (api() — обычный fetch)", gone);
+  const fns = JSON.parse(win.eval("JSON.stringify({ cr: typeof wsCreateSession, st: typeof wsStartRun, stp: typeof wsStopRun, steer: typeof wsSteerRun, rec: typeof wsRunReceipt, ev: typeof wsRunEvents, resp: typeof wsRespondRequest })"));
+  check(Object.values(fns).every(v => v === "function"), "прямые WS-функции на месте", fns);
+  /* отправка идёт напрямую prompt.submit + submission_id, никаких /v1/runs */
+  doc.getElementById("input").textContent = "прямой тест";
+  doc.getElementById("input").dispatchEvent(new win.Event("input", { bubbles: true }));
+  gw.afterPrompt = (sub) => {
+    gw.emit({ session_id: sub.sid, type: "message.start", seq: 1, payload: { turn_id: "t1" } });
+    gw.emit({ session_id: sub.sid, type: "message.complete", seq: 2, payload: { text: "готово", status: "complete" } });
+  };
+  const before = gw.sent.length;
+  await win.eval("send()");
+  await sleep(500);
+  const sent = gw.sent.slice(before);
+  check(sent.some(m => m.method === "prompt.submit" && typeof m.params.submission_id === "string" && m.params.submission_id.length > 0),
+    "prompt.submit с submission_id ушёл напрямую", sent.map(m => m.method));
+  check(!srv.requests.some(r => String(r.path || "").includes("/v1/runs")), "ни одного обращения к /v1/runs (даже внутри клиента)");
+  dom.window.close();
+}
+
 async function s101_statuses_and_request_coalescing() {
   console.log("\n101. статусы строк как у официала (needs-input/working/unread/idle) + склейка одинаковых GET истории в полёте");
   const srv = makeServer();
@@ -4673,6 +4705,7 @@ async function s97_session_list_animations() {
   await s99_unread_survives_compression_lineage();
   await s100_history_official_params_and_cursor();
   await s101_statuses_and_request_coalescing();
+  await s102_direct_ws_no_rest_facade();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

@@ -1880,3 +1880,17 @@ ctx; тулкол сразу fresh), 93 (syncBubbleNode не обрывает `.
   перезапуске гейтвея; бэкап config.yaml.pre-apisrv).
 - Тест s101: статусы (idle/unread/needs-input/working, ранги) и склейка запросов.
   Полный прогон: 642 ok, 0 fail.
+
+## ver 173: прямые вызовы WS — REST-фасад /v1/runs удалён
+
+- Удалены wsIntercept/wsApi/jres; `api()` = обычный fetch (никаких перехватов путей).
+- Прямые функции протокола: `wsCreateSession` (session.create), `wsStartRun`
+  (image.attach_bytes/file.attach → prompt.submit с submission_id; повтор после обрыва
+  идёт с тем же submission_id), `wsRunEvents` (SSE-поток из WST-кадра, sseFromRun),
+  `wsRunReceipt`/`wsRunState` (prompt.receipt), `wsStopRun` (session.interrupt с
+  execution_generation и повтором на stale_generation), `wsSteerRun` (session.steer),
+  `wsRespondRequest` (ответ на серверный clarify/approval по JSON-RPC id).
+- Обновлены все места: создание сессии, launchRun, streamEvents, steer, stopRun,
+  runStatus, attachRun, reconcileStaleRuns, карточки clarify/approval.
+- Тест s102: фасада нет, prompt.submit идёт с submission_id, /v1/runs не упоминается.
+  Полный прогон: 646 ok, 0 fail.
