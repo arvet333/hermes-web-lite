@@ -1894,3 +1894,25 @@ ctx; тулкол сразу fresh), 93 (syncBubbleNode не обрывает `.
   runStatus, attachRun, reconcileStaleRuns, карточки clarify/approval.
 - Тест s102: фасада нет, prompt.submit идёт с submission_id, /v1/runs не упоминается.
   Полный прогон: 646 ok, 0 fail.
+
+## ver 174: approval-карточки в новом чате + ghost-подсказка prompt.suggestion
+
+- **Багу с approval нашли вживую**: в новом чате (создан первой отправкой) `logOwner`
+  остаётся null до первой загрузки истории, а `approvalCard` звал `flushCards()` только
+  при `logOwner === sid`. Карточка `approval.request` (и `approval` серверный запрос)
+  тихо лежала в `S.cards` до смены чата — выглядело как «approval не работает», хотя
+  clarify в уже открытых чатах рисовалась. Фикс: `(!logOwner || logOwner === sid)`
+  для текущего чата. Проверено вживую: approval.request на запись SOUL.md → карточка →
+  «Запретить» → rpc `approval.respond {session_id, execution_generation, prompt_id,
+  choice:"deny"}` → `approval.settled` → агент получил отказ. Серверный JSON-RPC
+  `approval` (srq) отвечает кадром `{result:{choice}}` (покрыто тестом s104).
+- **prompt.suggestion** (ghost-текст в пустом композере, правила @hermes/shared/prompt-suggestion):
+  трек на сессию: `message.start(turn_id)` → `message.complete` → `prompt.suggestion`
+  с тем же `turn_id` и текстом; показываем только при пустом черновике/без вложения,
+  не в работе и без открытой карточки clarify/approval; Tab/→ (plain, не IME) или тап
+  заполняют черновик (никогда не отправляют); Esc скрывает до следующего хода; чужой
+  turn_id игнорируется; трек живёт в Map по sid (≤64), в другом чате своя подсказка.
+  Живая проверка: реальный гейтвей прислал prompt.suggestion после 2-го хода
+  («Ответь ровно одним словом: нет»), ghost появился, accept заполнил поле, не отправил.
+  Тесты s103 (ghost/accept/Esc/чужой turn) и s104 (approval в новом чате + srq).
+  Полный прогон: 670 ok, 0 fail.

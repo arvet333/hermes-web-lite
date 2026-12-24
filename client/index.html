@@ -170,7 +170,7 @@ button.act:active{transform:scale(.96)}
 button.act.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 button.act.bad{color:var(--bad)}
 
-#composer{display:flex;flex-direction:column;gap:6px;
+#composer{position:relative;display:flex;flex-direction:column;gap:6px;
   padding:12px 10px calc(env(safe-area-inset-bottom) + 5px);
   background:var(--bg);border-top:1px solid var(--line)}
 .crow{display:flex;gap:6px;align-items:flex-end;width:100%}
@@ -202,6 +202,12 @@ button.act.bad{color:var(--bad)}
   padding:8px 14px;font:inherit;overflow-y:auto;max-height:132px;min-height:20px;outline:none;
   white-space:pre-wrap;word-break:break-word;transition:border-color .15s ease, box-shadow .15s ease}
 #input:empty::before{content:attr(data-placeholder);color:var(--dim);pointer-events:none}
+#input.ghost-on:empty::before{content:""}
+/* ghost-подсказка prompt.suggestion: Tab/→ или тап заполняет черновик, никогда не отправляет */
+#ghost{position:absolute;display:flex;align-items:center;padding:8px 14px;margin:0;box-sizing:border-box;
+  color:var(--dim);font:inherit;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  cursor:pointer;z-index:3;border-radius:20px}
+#ghost[hidden]{display:none}
 #input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(76,141,255,.14)}
 #send{width:42px;height:42px;border-radius:50%;border:0;display:grid;place-items:center;
   background:var(--accent);color:#fff;flex:0 0 auto;transition:transform .12s ease,background .15s ease}
@@ -395,6 +401,7 @@ button:disabled{cursor:default}
     <svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
   </button>
   </div>
+  <div id="ghost" hidden role="presentation"></div>
   <input type="file" id="file" hidden>
 </div>
 
@@ -462,7 +469,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 173";
+const BUILD = "v: 174";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || (/^https?:$/.test(location.protocol) ? location.origin : "http://127.0.0.1:8080"),
@@ -996,6 +1003,9 @@ async function wsForeignFinish(ctx, runId, textEl, toolsEl, typingEl){
 }
 function wsOnEvent(ev){
   const t = ev.type;
+  /* подсказка следующего сообщения: трекаем даже для не-текущих сессий (у каждой свой трек) */
+  if (t === "message.start" || t === "message.complete" || t === "prompt.suggestion")
+    notePromptSuggestionFrame(ev.session_id || "", t, ev.payload || {});
   if (t === "sessions.changed"){ wsOnSessionsChanged(ev.payload || {}); return; }   /* state.db изменилась */
   if (t === "platforms.changed") return;
   /* Локальные (source gui/local) ходы присылают approval/clarify НЕ JSON-RPC запросом,
@@ -1271,6 +1281,115 @@ async function wsOnReady(){
 function wsNewId(){
   return (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + "-" + Math.random()).replace(/[^a-zA-Z0-9]/g, "").slice(0, 32) + String(Date.now()).slice(-6);
 }
+/* ---------- prompt.suggestion: ghost-текст в пустом композере после хода ----------
+   Правила как у официала (@hermes/shared/prompt-suggestion):
+   - трек на сессию: последний message.start(turn_id) → ждём message.complete этого хода →
+     prompt.suggestion с тем же turn_id и текстом;
+   - показываем только если черновика/вложения нет, сессия не в работе и не ждёт ответа
+     на карточку clarify/approval;
+   - Tab / → (без модификаторов, не во время IME) или тап — заполняет черновик, ничего не
+     отправляет; Esc — скрывает до следующего хода. */
+const SUGGEST_MAX = 64;
+const SUGGEST = new Map();   /* sid -> {turnId, turnDone, text, dismissed} */
+function suggestTrack(sid){
+  let tr = SUGGEST.get(sid);
+  if (!tr){
+    tr = { turnId: null, turnDone: false, text: null, dismissed: false };
+    SUGGEST.set(sid, tr);
+    if (SUGGEST.size > SUGGEST_MAX) SUGGEST.delete(SUGGEST.keys().next().value);
+  }
+  return tr;
+}
+function notePromptSuggestionFrame(sid, type, payload){
+  if (!sid) return;
+  if (type !== "message.start" && type !== "message.complete" && type !== "prompt.suggestion") return;
+  if (type === "message.start"){
+    const tid = payload && payload.turn_id;
+    const prev = SUGGEST.get(sid);
+    /* новый ход: старый трек сбрасываем (dismissed/текст прошлого хода больше не актуальны) */
+    if (prev && prev.turnId === tid && typeof tid === "string" && tid) return;
+    SUGGEST.delete(sid);
+    SUGGEST.set(sid, { turnId: (typeof tid === "string" && tid) ? tid : null, turnDone: false, text: null, dismissed: false });
+    if (SUGGEST.size > SUGGEST_MAX) SUGGEST.delete(SUGGEST.keys().next().value);
+    updatePromptSuggestion();
+    return;
+  }
+  const tr = suggestTrack(sid);
+  if (type === "message.complete"){
+    if (!tr.turnDone){ tr.turnDone = true; updatePromptSuggestion(); }
+    return;
+  }
+  const text = payload && payload.text;
+  const tid = payload && payload.turn_id;
+  if (typeof text !== "string" || !text.trim()) return;
+  if (!tr.turnId || tid !== tr.turnId || !tr.turnDone) return;   /* чужой/старый ход — не рисуем */
+  tr.text = text.trim();
+  tr.dismissed = false;
+  updatePromptSuggestion();
+}
+function offeredPromptSuggestion(){
+  const sid = S.sessionId;
+  if (!sid) return null;
+  const tr = SUGGEST.get(sid);
+  if (!tr || tr.text === null || tr.dismissed || !tr.turnDone) return null;
+  try { if (getText().trim()) return null; } catch { return null; }
+  try { if (pending) return null; } catch {}
+  try { if (!$("attach-preview").hidden) return null; } catch {}
+  if (S.runs.has(sid) || (S.busy && S.busy.has(sid))) return null;
+  try { if (needsInput(sid)) return null; } catch {}
+  return tr.text;
+}
+function dismissPromptSuggestion(){
+  const tr = S.sessionId ? SUGGEST.get(S.sessionId) : null;
+  if (tr && tr.text !== null && !tr.dismissed){ tr.dismissed = true; updatePromptSuggestion(); }
+}
+function syncGhostBox(){
+  const g = $("ghost"), inp = $("input"), c = $("composer");
+  if (!g || !inp || !c || g.hidden) return;
+  try {
+    const cr = c.getBoundingClientRect(), ir = inp.getBoundingClientRect();
+    g.style.left = (ir.left - cr.left) + "px";
+    g.style.top = (ir.top - cr.top) + "px";
+    g.style.width = ir.width + "px";
+    g.style.height = ir.height + "px";
+  } catch {}
+}
+function updatePromptSuggestion(){
+  const g = $("ghost"), inp = $("input");
+  if (!g || !inp) return;
+  const t = offeredPromptSuggestion();
+  if (!t){
+    if (!g.hidden) g.hidden = true;
+    if (g.textContent) g.textContent = "";
+    inp.classList.remove("ghost-on");
+    return;
+  }
+  if (g.textContent !== t) g.textContent = t;
+  g.hidden = false;
+  inp.classList.add("ghost-on");
+  syncGhostBox();
+}
+function acceptPromptSuggestion(){
+  const t = offeredPromptSuggestion();
+  if (!t) return false;
+  const inp = $("input");
+  if (!inp) return false;
+  inp.innerHTML = "";
+  const lines = String(t).replace(/\r\n?/g, "\n").split("\n");
+  lines.forEach((ln, i) => {
+    if (i) inp.appendChild(document.createElement("br"));
+    if (ln) inp.appendChild(document.createTextNode(ln));
+  });
+  try {
+    const r = document.createRange(); r.selectNodeContents(inp); r.collapse(false);
+    const sel = window.getSelection(); if (sel){ sel.removeAllRanges(); sel.addRange(r); }
+  } catch {}
+  try { inp.focus(); } catch {}
+  try { inp.dispatchEvent(new Event("input", { bubbles: true })); } catch {}
+  updatePromptSuggestion();
+  return true;
+}
+
 function wsInputText(input){
   if (typeof input === "string") return input;
   if (Array.isArray(input)){
@@ -3866,6 +3985,7 @@ function updateSendButton(){
     sendBtn.title = title;
     sendBtn.setAttribute("aria-label", on ? "Остановить" : "Отправить");
   }
+  try { updatePromptSuggestion(); } catch {}
 }
 function setRunning(){
   updateSendButton();
@@ -4116,7 +4236,9 @@ function approvalCard(ctx, runId, ev, kind){
       const q = S.cards.get(sid) || [];
       q.push({ ctx, runId, ev, sig, k });
       S.cards.set(sid, q);
-      if (!ctx && sid === S.sessionId && logOwner === sid) flushCards();
+      /* в новом чате до первой истории logOwner ещё null, а лента уже этого чата —
+         карточку показываем и тогда, иначе approval/clarify висел в очереди до смены чата */
+      if (!ctx && sid === S.sessionId && (!logOwner || logOwner === sid)) flushCards();
     }
     return;
   }
@@ -4876,6 +4998,7 @@ function bumpSessionRow(sid){
   refreshDots();
 }
 function refreshDots(){
+  updatePromptSuggestion();
   const marks = null;
   document.querySelectorAll("#sessions .srow").forEach(r => {
     const dot = r.querySelector(".dot");
@@ -6680,6 +6803,7 @@ function fmtSize(n){
 function showAttach(){
   const box = $("attach-preview"), imgEl = $("attach-img"), fileEl = $("attach-file");
   updateSendButton();
+  try { updatePromptSuggestion(); } catch {}
   if (!pending){
     box.hidden = true; imgEl.hidden = true; fileEl.hidden = true;
     imgEl.removeAttribute("src"); $("attach-file-name").textContent = "";
@@ -6811,11 +6935,12 @@ function restoreDraft(sid){
       if (ln) input.appendChild(document.createTextNode(ln));
     });
   }
-  autoGrow(); updateSendButton();
+  autoGrow(); updateSendButton(); updatePromptSuggestion();
 }
 function clearInput(){
   input.innerHTML = "";
   autoGrow();
+  updatePromptSuggestion();
   clearTimeout(draftSaveT);
   if (S.sessionId && drafts.has(S.sessionId)){ drafts.delete(S.sessionId); persistDrafts(); }
 }
@@ -6826,6 +6951,7 @@ input.addEventListener("input", () => {
   if (input.textContent === "" && input.innerHTML) input.innerHTML = "";
   autoGrow();
   updateSendButton();
+  updatePromptSuggestion();
   draftSoon();   /* черновик за текущей сессией */
 });
 input.addEventListener("focus", () => {
@@ -6908,10 +7034,23 @@ input.addEventListener("focus", () => {
 const DESKTOP = (navigator.maxTouchPoints || 0) === 0
   || !!(window.matchMedia && window.matchMedia("(pointer: fine)").matches);
 input.addEventListener("keydown", (e) => {
+  /* ghost-подсказка: Tab / → (пустой композер, без модификаторов, не в IME) — принять,
+     Esc — скрыть до следующего хода. Enter работает как раньше. */
+  if (offeredPromptSuggestion()){
+    if (e.key === "Tab" || e.key === "ArrowRight"){
+      if (!e.isComposing && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey){
+        e.preventDefault(); acceptPromptSuggestion(); return;
+      }
+    } else if (e.key === "Escape" && !e.isComposing){
+      e.preventDefault(); e.stopPropagation(); dismissPromptSuggestion(); return;
+    }
+  }
   if (e.key !== "Enter" || e.isComposing) return;
   const submit = (e.metaKey || e.ctrlKey) || (DESKTOP && !e.shiftKey);
   if (submit){ e.preventDefault(); send(); }
 });
+$("ghost").addEventListener("click", (e) => { e.preventDefault(); acceptPromptSuggestion(); });
+window.addEventListener("resize", () => { syncGhostBox(); });
 input.addEventListener("paste", (e) => {
   const cd = e.clipboardData || window.clipboardData;
   const item = cd && cd.items ? Array.from(cd.items).find(it => it.kind === "file") : null;

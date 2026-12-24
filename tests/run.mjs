@@ -4310,6 +4310,146 @@ async function s96_history_bubbles_pop_from_sides_on_chat_switch() {
   dom.window.close();
 }
 
+async function s104_approval_cards_event_and_request() {
+  console.log("\n104. approval: карточка в новом чате (logOwner ещё null) и ответ по событию/серверному запросу");
+  const srv = makeServer();
+  srv.addSession("base104", "База", { source: "local" });
+  srv.addMsg("base104", { id: 1, role: "user", content: "старт", timestamp: 1000 });
+  const gw = makeGateway(srv);
+  gw.afterPrompt = (sub) => {
+    const emit = (ev) => gw.emit(Object.assign({ session_id: sub.sid }, ev));
+    emit({ type: "message.start", seq: 1, payload: { turn_id: "t1" } });
+  };
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "base104", hl_sess: "base104", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(600);
+  await ev(dom, "newSession()");
+  await sleep(150);
+  /* новый чат: сессии ещё нет, отправляем первую фразу */
+  const inp = doc.getElementById("input");
+  inp.textContent = "сделай правку";
+  inp.dispatchEvent(new win.Event("input", { bubbles: true }));
+  win.eval("send().catch(()=>{}); 1");
+  let sid = ""; for (let i = 0; i < 40 && !sid; i++){ await sleep(100); sid = win.eval("S.sessionId"); }
+  check(!!sid, "сессия создана первой отправкой", sid);
+  check(win.eval("logOwner") === null, "в новом чате logOwner ещё null (до первой истории)", win.eval("logOwner"));
+  /* событийная карточка approval.request (PendingControls) */
+  gw.emit({ session_id: sid, type: "approval.request", payload: { kind: "approval", prompt_id: "pr-1",
+    execution_generation: 7, command: "<write to SOUL.md>", description: "protected file",
+    choices: ["once", "deny"] } });
+  await sleep(250);
+  let cards = [...doc.querySelectorAll("#log .card")];
+  check(cards.length === 1 && cards[0].textContent.includes("SOUL.md"), "карточка approval появилась в новом чате", cards.map(c => c.textContent.slice(0, 60)));
+  const denyBtn = cards[0] && cards[0].querySelector('button[data-c="deny"]');
+  check(!!denyBtn, "есть кнопка «Запретить»");
+  denyBtn.click();
+  await sleep(350);
+  const resp = gw.sent.filter(m => m.method === "approval.respond").pop();
+  check(!!resp && resp.params.choice === "deny" && resp.params.prompt_id === "pr-1"
+    && resp.params.execution_generation === 7 && resp.params.session_id === sid,
+    "approval.respond ушёл с session_id/execution_generation/prompt_id/choice", resp && resp.params);
+  gw.emit({ session_id: sid, type: "approval.settled", payload: { prompt_id: "pr-1", execution_generation: 7 } });
+  await sleep(250);
+  check(doc.querySelectorAll("#log .card").length === 0, "approval.settled убрал карточку");
+  /* серверный JSON-RPC запрос approval (srq): ответ уходит response-кадром */
+  const rid = gw.request("approval", { session_id: sid, request_id: "rq-9", command: "rm -rf /tmp/x",
+    description: "danger", choices: ["once", "deny"] });
+  await sleep(250);
+  cards = [...doc.querySelectorAll("#log .card")];
+  check(cards.length === 1 && cards[0].textContent.includes("rm -rf"), "карточка серверного approval показана", cards.map(c => c.textContent.slice(0, 60)));
+  const allowBtn = cards[0] && cards[0].querySelector('button[data-c="once"]');
+  check(!!allowBtn, "есть кнопка «Разрешить»");
+  allowBtn.click();
+  await sleep(300);
+  const frame = gw.resps.filter(r => String(r.id) === String(rid)).pop();
+  check(!!frame && frame.result && frame.result.choice === "once", "ответ на серверный approval ушёл кадром с choice=once", frame);
+  dom.window.close();
+}
+
+async function s103_prompt_suggestion_ghost() {
+  console.log("\n103. prompt.suggestion: ghost-подсказка после хода — Tab/→/тап заполняет черновик (не отправляет), Esc скрывает, чужой turn_id игнорируется");
+  const srv = makeServer();
+  srv.addSession("sg1", "Текущий", { source: "local", last_active: 9000 });
+  srv.addMsg("sg1", { id: 1, role: "user", content: "старт", timestamp: 1000 });
+  srv.addSession("sg2", "Другой", { source: "local", last_active: 8000 });
+  srv.addMsg("sg2", { id: 1, role: "user", content: "другой", timestamp: 900 });
+  const gw = makeGateway(srv);
+  let holdDone = false;
+  gw.afterPrompt = (sub) => {
+    const emit = (ev) => gw.emit(Object.assign({ session_id: sub.sid }, ev));
+    emit({ type: "message.start", seq: 1, payload: { turn_id: "t1" } });
+    emit({ type: "message.delta", seq: 2, payload: { text: "готово" } });
+    emit({ type: "message.complete", seq: 3, payload: { text: "готово", status: "complete" } });
+    emit({ type: "prompt.suggestion", seq: 4, payload: { text: "Проверь логи", turn_id: "t1" } });
+  };
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "sg1", hl_sess: "sg1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(800);
+  const ghost = doc.getElementById("ghost");
+  const inp = doc.getElementById("input");
+  check(!!ghost && ghost.hidden === true, "до хода ghost-подсказки нет");
+  inp.textContent = "первый вопрос";
+  inp.dispatchEvent(new win.Event("input", { bubbles: true }));
+  await win.eval("send()");
+  await sleep(600);
+  check(ghost.hidden === false && ghost.textContent === "Проверь логи",
+    "после message.complete + prompt.suggestion показан ghost с текстом", { hidden: ghost.hidden, t: ghost.textContent });
+  check(inp.classList.contains("ghost-on"), "плейсхолдер поля скрыт, пока висит подсказка");
+  /* чужой/старый turn_id — игнорируем */
+  gw.emit({ session_id: "sg1", type: "prompt.suggestion", seq: 5, payload: { text: "чужое", turn_id: "t-old" } });
+  await sleep(120);
+  check(ghost.textContent === "Проверь логи", "suggestion с чужим turn_id не перерисовал подсказку", ghost.textContent);
+  /* Tab заполняет черновик и ничего не отправляет */
+  const submits0 = gw.sent.filter(m => m.method === "prompt.submit").length;
+  inp.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+  await sleep(150);
+  check(inp.textContent === "Проверь логи", "Tab заполнил поле подсказкой", inp.textContent);
+  check(ghost.hidden === true, "подсказка исчезла, текст теперь черновик");
+  check(gw.sent.filter(m => m.method === "prompt.submit").length === submits0, "Tab ничего не отправил");
+  /* очистили черновик — подсказка снова видна; Esc скрывает её до следующего хода */
+  win.eval("clearInput(); 1");
+  await sleep(80);
+  check(ghost.hidden === false, "очистили поле — подсказка снова показана");
+  inp.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await sleep(80);
+  check(ghost.hidden === true, "Esc скрыл подсказку");
+  win.eval("clearInput(); updatePromptSuggestion(); 1");
+  await sleep(60);
+  check(ghost.hidden === true, "после Esc та же подсказка не возвращается");
+  /* новый ход — новая подсказка: message.start(t2) → complete → suggestion(t2) */
+  inp.textContent = "второй вопрос";
+  inp.dispatchEvent(new win.Event("input", { bubbles: true }));
+  gw.afterPrompt = (sub) => {
+    const emit = (ev) => gw.emit(Object.assign({ session_id: sub.sid }, ev));
+    emit({ type: "message.start", seq: 6, payload: { turn_id: "t2" } });
+    emit({ type: "message.complete", seq: 7, payload: { text: "ок", status: "complete" } });
+    emit({ type: "prompt.suggestion", seq: 8, payload: { text: "Сделай отчёт", turn_id: "t2" } });
+  };
+  await win.eval("send()");
+  await sleep(600);
+  check(ghost.hidden === false && ghost.textContent === "Сделай отчёт", "новый ход — новая подсказка", { h: ghost.hidden, t: ghost.textContent });
+  /* черновик/вложение — подсказка не показывается */
+  inp.textContent = "черновик";
+  inp.dispatchEvent(new win.Event("input", { bubbles: true }));
+  await sleep(80);
+  check(ghost.hidden === true, "при непустом черновике подсказка скрыта");
+  win.eval("clearInput(); 1");
+  await sleep(60);
+  /* другая сессия: у неё своего трека нет → подсказки нет; вернулись — снова есть */
+  await win.eval("loadSession('sg2')"); await sleep(400);
+  check(ghost.hidden === true, "в другом чате чужая подсказка не показывается");
+  await win.eval("loadSession('sg1')"); await sleep(400);
+  check(ghost.hidden === false && ghost.textContent === "Сделай отчёт", "вернулись в чат — подсказка этого чата на месте", { h: ghost.hidden, t: ghost.textContent });
+  /* тап по подсказке тоже принимает (заполняет черновик) */
+  ghost.click(); await sleep(100);
+  check(inp.textContent === "Сделай отчёт" && ghost.hidden === true, "тап по ghost заполнил черновик");
+  dom.window.close();
+}
+
 async function s102_direct_ws_no_rest_facade() {
   console.log("\n102. прямые вызовы WS: REST-фасада /v1/runs и перехватчика api() больше нет");
   const srv = makeServer();
@@ -4706,6 +4846,8 @@ async function s97_session_list_animations() {
   await s100_history_official_params_and_cursor();
   await s101_statuses_and_request_coalescing();
   await s102_direct_ws_no_rest_facade();
+  await s103_prompt_suggestion_ghost();
+  await s104_approval_cards_event_and_request();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
