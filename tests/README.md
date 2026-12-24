@@ -1,6 +1,6 @@
 # Стенд клиента hermes-lite
 
-Прогоняет клиент (`../client/index.html`) в jsdom с поддельным api_server и проверяет
+Прогоняет клиент (`../client/index.html`) в jsdom с поддельным гейтвеем (WS `hermes-gateway-v1`) и официальными REST-формами (`/api/sessions`, `/messages`, `/mutation-snapshot`) и проверяет
 поведение, которое ломалось руками на устройствах.
 
     cd tests && npm install && node run.mjs
@@ -23,7 +23,7 @@
 Как добавить сценарий: функция `sN_*` создаёт `makeServer()`, наполняет его
 сессиями/сообщениями, поднимает клиент через `boot(srv, {prefillLocalStorage})` и проверяет
 `check(условие, "что проверяем")`. Фейковый сервер отвечает на все ручки клиента:
-`/session.json`, `/sessions`, `/live`, `/api/sessions*`, `/v1/runs*`, `/steer`.
+`/session.json` (`{same_origin:true}`), `/sessions`, `/read-state`, `/projects`, `/sessions/search`, `/api/sessions*` (включая fenced PATCH/DELETE и `/mutation-snapshot`). Без `beforeParse: gw.install` сокет в jsdom выключен (тесты только читают через REST).
 
 Грабли jsdom: нет `innerText` (шим в `beforeParse`), не грузит `<script src>` — `marked.min.js`
 вставляется инлайном, `send()` возвращает промис, который нельзя ждать, если прогон не финиширует.

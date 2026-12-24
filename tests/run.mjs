@@ -45,13 +45,12 @@ function makeServer() {
     let body = null;
     try { body = opts.body ? JSON.parse(opts.body) : null; } catch {}
     S.requests.push({ method, path: p, body, search: u.search });
-    if (p === "/session.json") return S.json({ key: "testkey", port: 8642 });
+    if (p === "/session.json") return S.json({ same_origin: true, api: "webapp" });
     if (p === "/sessions") {
       return S.json({ object: "list", data: S.sessions.map(s => ({ ...s, message_count: (S.messages[s.id] || []).length })) });
     }
     if (p === "/user-times") return S.json({ times: S.userTimes || {} });
     if (p === "/read-state") return S.json({ unread: S.readUnread || {}, last_read_at: S.readAt || {} });
-    if (p === "/live") return S.json({ runs: S.liveRuns || [], busy: S.liveBusy || [] });
     /* проекты: listView /projects + /projects/sessions (serve.py читает свои sqlite) */
     if (p === "/projects") return S.json({ projects: S.projects || [], membership: S.membership || {} });
     if (p === "/projects/sessions") {
@@ -88,16 +87,32 @@ function makeServer() {
       }
       return S.json({ q, results: results.slice(0, limit) });
     }
-    if (p === "/live/claim") return S.json({ ok: true });
-    if (p === "/api/sessions" && method === "POST") {
-      const id = "api_test_" + (S.sessions.length + 1);
-      S.addSession(id, null, { started_at: Date.now() / 1000, last_active: Date.now() / 1000 });
-      return S.json({ object: "hermes.session", session: S.sessions.find(s => s.id === id) }, 201);
-    }
     if (p === "/api/sessions" && method === "GET") {
-      return S.json({ object: "list", data: S.sessions.map(s => ({ ...s, message_count: (S.messages[s.id] || []).length })) });
+      /* как официальный /api/sessions слушателя гейтвея: {sessions,total,...} + серверные фильтры */
+      const sp = u.searchParams;
+      const exc = new Set(String(sp.get("exclude_sources") || "").split(",").filter(Boolean));
+      const minM = Number(sp.get("min_messages") || 0);
+      const arch = sp.get("archived") || "exclude";
+      const limit = Math.min(Number(sp.get("limit") || 20), 100);
+      if (Number(sp.get("limit") || 20) > 100)
+        return S.json({ detail: [{ type: "less_than_equal", loc: ["query", "limit"], msg: "le 100" }] }, 422);
+      let rows = S.sessions.map(s => ({ archived: false, hidden: 0, ...s,
+        message_count: (S.messages[s.id] || []).length }));
+      rows = rows.filter(s => !exc.has(String(s.source || "").toLowerCase()));
+      rows = rows.filter(s => arch === "include" || (arch === "exclude" ? !s.archived : !!s.archived));
+      rows = rows.filter(s => (s.message_count || 0) >= minM);
+      return S.json({ sessions: rows.slice(0, limit), total: rows.length, limit,
+        offset: Number(sp.get("offset") || 0), storage: {} });
     }
-    let m = p.match(/^\/api\/sessions\/([^/]+)\/messages$/);
+    let m = p.match(/^\/api\/sessions\/([^/]+)\/mutation-snapshot$/);
+    if (m) {
+      const sid = decodeURIComponent(m[1]);
+      const s = S.sessions.find(x => x.id === sid);
+      return S.json({ session_id: sid, exists: !!s,
+        runtime_revision: s ? (s.revision || 0) : 0,
+        runtime_generation: s ? (s.generation || 0) : null, project_id: null });
+    }
+    m = p.match(/^\/api\/sessions\/([^/]+)\/messages$/);
     if (m) {
       const sid = decodeURIComponent(m[1]);
       const inc = u.searchParams.get("include_compacted") === "1";
@@ -106,59 +121,49 @@ function makeServer() {
       const offset = Number(u.searchParams.get("offset") || 0);
       const order = u.searchParams.get("order");
       const page = order === "latest" ? all.slice().reverse().slice(offset, offset + limit).reverse() : all.slice(offset, offset + limit);
-      return S.json({ object: "list", session_id: sid, data: page, pagination: { limit, offset, order: order || "oldest",
-        returned: page.length, has_more: all.length > offset + limit } });
+      return S.json({ session_id: sid, profile: "default", messages: page, pagination: { limit, offset,
+        order: order || "oldest", returned: page.length, has_more: all.length > offset + limit } });
     }
     m = p.match(/^\/api\/sessions\/([^/]+)$/);
     if (m) {
       const sid = decodeURIComponent(m[1]);
       const s = S.sessions.find(x => x.id === sid);
       if (!s) return S.json({ error: { message: "not found" } }, 404);
-      if (method === "DELETE") return S.json({ ok: true });
+      if (method === "DELETE") {
+        /* как шлюз: без request_id/expected_revision — 409, со устаревшей ревизией — revision_conflict */
+        const qp = u.searchParams;
+        if (!qp.get("request_id") || qp.get("expected_revision") == null)
+          return S.json({ detail: "client_upgrade_required: this app is out of sync (different versions) with the Hermes backend; update the app to edit sessions" }, 409);
+        if (Number(qp.get("expected_revision")) !== (s.revision || 0))
+          return S.json({ detail: "revision_conflict" }, 409);
+        S.sessions = S.sessions.filter(x => x.id !== sid);
+        return S.json({ ok: true, session_id: sid, revision: (s.revision || 0) + 1, operation: "delete",
+          deleted_ids: [sid] });
+      }
       if (method === "PATCH") {
-        if (body && "title" in body) {
+        if (!body || !body.request_id || typeof body.expected_revision !== "number")
+          return S.json({ detail: "client_upgrade_required: this app is out of sync (different versions) with the Hermes backend; update the app to edit sessions" }, 409);
+        if (Number(body.expected_revision) !== (s.revision || 0))
+          return S.json({ detail: "revision_conflict" }, 409);
+        if ("title" in body) {
           const t = String(body.title || "").trim();
           if (!t) return S.json({ error: { message: "title must not be empty" } }, 400);
           if (S.sessions.some(x => x.id !== sid && x.title === t))
             return S.json({ error: { message: "duplicate title" } }, 400);
           s.title = t;
         }
-        if (body && "unread" in body) {
+        if ("unread" in body) {
           S.readUnread = S.readUnread || {};
           S.readAt = S.readAt || {};
           if (body.unread){ S.readUnread[sid] = true; S.readAt[sid] = 0; }
           else { delete S.readUnread[sid]; S.readAt[sid] = Date.now() / 1000; }
         }
-        return S.json({ object: "hermes.session", session: { ...s, message_count: (S.messages[sid] || []).length } });
+        s.revision = (s.revision || 0) + 1;
+        return S.json({ ok: true, session_id: sid, revision: s.revision, execution_generation: s.generation || 0,
+          operation: "sidebar", ...(s.title ? { title: s.title } : {}),
+          session: { ...s, message_count: (S.messages[sid] || []).length } });
       }
       return S.json({ object: "hermes.session", session: { ...s, message_count: (S.messages[sid] || []).length } });
-    }
-    if (p === "/v1/runs" && method === "POST") {
-      const id = "run_" + (S.nextRun++);
-      S.runs[id] = { id, status: "running", session_id: body && body.session_id, frames: [], accept: true };
-      if (S.onRun) S.onRun(S.runs[id], body);
-      return S.json({ run_id: id, status: "started", replayed: false }, 202);
-    }
-    m = p.match(/^\/v1\/runs\/([^/]+)\/events$/);
-    if (m) {
-      const r = S.runs[m[1]];
-      if (!r) return S.json({ error: { message: "no run" } }, 404);
-      return S.sse(r.frames || []);
-    }
-    m = p.match(/^\/v1\/runs\/([^/]+)\/steer$/);
-    if (m) {
-      const r = S.runs[m[1]];
-      if (!r || !r.accept) return S.json({ error: { message: "Run is not currently accepting steer input" } }, 409);
-      r.steers = r.steers || []; r.steers.push(body && body.input);
-      return S.json({ object: "hermes.run.steer", run_id: m[1], accepted: true });
-    }
-    m = p.match(/^\/v1\/runs\/([^/]+)\/stop$/);
-    if (m) return S.json({ ok: true });
-    m = p.match(/^\/v1\/runs\/([^/]+)$/);
-    if (m) {
-      const r = S.runs[m[1]];
-      if (!r) return S.json({ error: { message: "no run" } }, 404);
-      return S.json({ run_id: r.id, status: r.status, object: "hermes.run", session_id: r.session_id });
     }
     if (p.startsWith("/api/sessions/") && p.endsWith("/model")) return S.json({ ok: true });
     return S.json({ error: { message: "unhandled " + method + " " + p } }, 404);
@@ -284,7 +289,7 @@ function makeGateway(srv) {
 }
 
 /* ---------- инстанс клиента ---------- */
-async function boot(server, { prefillLocalStorage = {}, url = "http://127.0.0.1:8080/?api=1", beforeParse = null } = {}) {
+async function boot(server, { prefillLocalStorage = {}, url = "http://127.0.0.1:8080/", beforeParse = null } = {}) {
   const dom = new JSDOM(html, {
     url,
     runScripts: "dangerously",
@@ -302,7 +307,10 @@ async function boot(server, { prefillLocalStorage = {}, url = "http://127.0.0.1:
         window.crypto = { randomUUID: () => "uuid-" + Math.random().toString(16).slice(2) };
       }
       window.fetch = (url, opts) => server.fetch(url, opts);
+      const jsdomWS = window.WebSocket;
       if (beforeParse) beforeParse(window);
+      /* без фейкового гейтвея сокет выключен: иначе jsdom лез бы в настоящий serve.py */
+      if (window.WebSocket === jsdomWS) window.WebSocket = undefined;
       for (const [k, v] of Object.entries(prefillLocalStorage)) window.localStorage.setItem(k, v);
     },
   });
@@ -353,67 +361,59 @@ async function s1_boot_and_chips() {
   dom.window.close();
 }
 
-async function s2_run_and_steer() {
-  console.log("\n2. прогон: текст, чипы и steer на ходу");
+async function s2_ws_run_and_steer() {
+  console.log("\n2. прогон: текст, чипы и steer на ходу (через сокет)");
   const srv = makeServer();
-  srv.addSession("s2", "Второй");
-  srv.onRun = (run) => {
-    run.frames = [
-      { event: "run.started", run_id: run.id, seq: 1 },
-      { event: "tool.started", run_id: run.id, seq: 2, tool: "terminal", preview: "date", tool_call_id: "c1" },
-      { event: "tool.completed", run_id: run.id, seq: 3, tool: "terminal", error: false, tool_call_id: "c1" },
-      { event: "message.delta", run_id: run.id, seq: 4, delta: "ответ готов" },
-      { event: "run.completed", run_id: run.id, seq: 5, output: "ответ готов", session_id: run.session_id },
-    ];
-    run.status = "running";
-    setTimeout(() => { run.status = "completed"; }, 100);
+  srv.addSession("s2", "Второй", { source: "local" });
+  const gw = makeGateway(srv);
+  let holdSecond = false;
+  gw.afterPrompt = (sub) => {
+    const emit = (ev) => gw.emit(Object.assign({ session_id: sub.sid }, ev));
+    if (!holdSecond){
+      holdSecond = true;
+      emit({ type: "message.start", seq: 1, payload: { turn_id: "t1" } });
+      emit({ type: "tool.start", seq: 2, payload: { tool_id: "c1", name: "terminal", context: "date", args: {} } });
+      emit({ type: "tool.complete", seq: 3, payload: { tool_id: "c1", name: "terminal", is_error: false } });
+      emit({ type: "message.delta", seq: 4, payload: { text: "ответ готов" } });
+      emit({ type: "message.complete", seq: 5, payload: { text: "ответ готов", status: "complete" } });
+      srv.addMsg(sub.sid, { id: 10, role: "user", content: sub.text, timestamp: 1100 });
+      srv.addMsg(sub.sid, { id: 11, role: "assistant", content: "ответ готов", timestamp: 1110 });
+    } else {
+      /* второй ход держим «идущим»: на нём проверяем steer */
+      emit({ type: "message.start", seq: 6, payload: { turn_id: "t2" } });
+    }
   };
-  const dom = await boot(srv, { prefillLocalStorage: { hl_sess: "s2", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
-  ev(dom, "loadSession('s2')");
+  const dom = await boot(srv, {
+    url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_sess: "s2", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install,
+  });
+  const win = W(dom), doc = win.document;
+  await sleep(700);
+  await ev(dom, "loadSession('s2')");
   await sleep(400);
-  const doc = W(dom).document, win = W(dom);
-  win.document.getElementById("input").textContent = "проверка";
-  win.document.getElementById("input").dispatchEvent(new win.Event("input", { bubbles: true }));
+  const inp = doc.getElementById("input");
+  inp.textContent = "проверка";
+  inp.dispatchEvent(new win.Event("input", { bubbles: true }));
   await ev(dom, "send()");
   await sleep(900);
   check(doc.querySelectorAll("#log .chip").length === 1, "чип появился", doc.querySelectorAll("#log .chip").length);
   check(doc.getElementById("log").textContent.includes("ответ готов"), "текст ответа в ленте");
 
-  // теперь прогон «идёт»: пробуем steer
-  const run = srv.runs["run_1"];
-  run.accept = true; run.status = "running";
-  ev(dom, "S.runs.set(S.sessionId, {sid:S.sessionId, runId:'run_1', done:false, text:'', tools:[], seq:9})");
-  win.document.getElementById("input").textContent = "уточнение";
-  win.document.getElementById("input").dispatchEvent(new win.Event("input", { bubbles: true }));
-  check(!doc.getElementById("send").classList.contains("stop"), "при тексте кнопка «отправить»");
-  win.document.getElementById("send").click();
-  await sleep(400);
-  const steerReq = srv.requests.filter(r => r.path.endsWith("/steer")).pop();
-  check(!!steerReq && steerReq.body && steerReq.body.input === "уточнение", "steer отправлен с текстом", steerReq && steerReq.body);
-  check(win.document.getElementById("input").textContent === "", "поле очищено после steer");
-  check(!!doc.querySelector("#log .msg.user.steer"), "добавлен пузырь «на ходу»");
-  dom.window.close();
-}
-
-async function s3_attach_terminal() {
-  console.log("\n3. подхват прогона, который уже закончился");
-  const srv = makeServer();
-  srv.addSession("s3", "Третий");
-  srv.addMsg("s3", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
-  srv.addMsg("s3", { id: 2, role: "assistant", content: "ответ из базы", timestamp: 1005 });
-  srv.runs["run_done"] = { id: "run_done", status: "completed", session_id: "s3", frames: [] };
-  const dom = await boot(srv, { prefillLocalStorage: { hl_sess: "s3", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
-  ev(dom, "loadSession('s3')");
+  /* второй ход держим открытым (afterPrompt не шлёт message.complete) */
+  inp.textContent = "второй вопрос";
+  inp.dispatchEvent(new win.Event("input", { bubbles: true }));
+  win.eval("send().catch(()=>{}); 1");
   await sleep(500);
-  const win = W(dom);
-  win.__loads = 0;
-  const orig = win.eval("loadSession");
-  win.eval("window.__orig = loadSession; loadSession = function(){ window.__loads++; return window.__orig.apply(this, arguments); };");
-  win.document.getElementById("log").replaceChildren();
-  win.eval("attachRun('s3','run_done')");
-  await sleep(800);
-  check(win.__loads >= 1, "история перечитана после терминального подхвата", win.__loads);
-  check(win.document.getElementById("log").textContent.includes("ответ из базы"), "ответ появился без тапа по списку");
+  /* ход ещё идёт — пишем уточнение: send() уходит в session.steer */
+  inp.textContent = "уточнение";
+  inp.dispatchEvent(new win.Event("input", { bubbles: true }));
+  win.eval("send().catch(()=>{}); 1");
+  await sleep(400);
+  const st = gw.sent.filter(m => m.method === "session.steer").pop();
+  check(!!st && st.params.text === "уточнение", "session.steer ушёл с текстом", st && st.params);
+  check(inp.textContent === "", "поле очищено после steer");
+  check(!!doc.querySelector("#log .msg.user.steer"), "добавлен пузырь «на ходу»");
   dom.window.close();
 }
 
@@ -464,69 +464,38 @@ async function s5_sorting() {
 async function s6_midrun_rerender() {
   console.log("\n6. перерисовка посреди прогона — без дублей");
   const srv = makeServer();
-  srv.addSession("s6", "Шестой");
+  srv.addSession("s6", "Шестой", { source: "local" });
   srv.addMsg("s6", { id: 1, role: "user", content: "раз", timestamp: 1000 });
   srv.addMsg("s6", { id: 2, role: "assistant", content: "старый ответ", timestamp: 1005 });
-  srv.onRun = (run) => {
-    run.frames = [{ event: "run.started", run_id: run.id, seq: 1 },
-                  { event: "tool.started", run_id: run.id, seq: 2, tool: "terminal", preview: "ls", tool_call_id: "c1" },
-                  { event: "message.delta", run_id: run.id, seq: 3, delta: "новый ответ" }];
-    run.status = "running";
+  const gw = makeGateway(srv);
+  gw.afterPrompt = (sub) => {
+    const emit = (ev) => gw.emit(Object.assign({ session_id: sub.sid }, ev));
+    emit({ type: "message.start", seq: 1, payload: { turn_id: "t1" } });
+    emit({ type: "tool.start", seq: 2, payload: { tool_id: "c1", name: "terminal", context: "ls", args: {} } });
+    emit({ type: "message.delta", seq: 3, payload: { text: "новый ответ" } });
+    /* ход не завершаем: текст должен копиться в буфере живого пузыря */
   };
-  const dom = await boot(srv, { prefillLocalStorage: { hl_sess: "s6", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
-  ev(dom, "loadSession('s6')");
-  await sleep(400);
-  const win = W(dom);
-  win.document.getElementById("input").textContent = "запрос";
-  win.document.getElementById("input").dispatchEvent(new win.Event("input", { bubbles: true }));
-  win.eval("send()");      // прогон не финиширует: ждать промис нельзя
-
+  const dom = await boot(srv, {
+    url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_sess: "s6", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install,
+  });
+  const win = W(dom), doc = win.document;
   await sleep(600);
-  // посреди прогона перечитываем сессию (как при возврате из списка)
+  await ev(dom, "loadSession('s6')");
+  await sleep(400);
+  doc.getElementById("input").textContent = "запрос";
+  doc.getElementById("input").dispatchEvent(new win.Event("input", { bubbles: true }));
+  win.eval("send().catch(()=>{}); 1");      // прогон не финиширует
+  await sleep(700);
+  /* посреди прогона перечитываем сессию (как при возврате из списка) */
   win.eval("loadSession('s6')");
   await sleep(600);
-  const agents = [...win.document.querySelectorAll("#log .msg.agent")];
+  const agents = [...doc.querySelectorAll("#log .msg.agent")];
   const texts = agents.map(a => a.textContent.replace(/\s+/g, " ").trim());
   check(texts.filter(t => t.includes("новый ответ")).length === 0, "недописанный текст в ленту не выводится (ждём финал)", texts);
   check(win.eval("!!(S.runs.get(S.sessionId) && String(S.runs.get(S.sessionId).pendText || '').includes('новый ответ'))"),
     "текст копится в буфере живого пузыря до терминального события");
-  dom.window.close();
-}
-
-async function s7_busy_after_finish() {
-  console.log("\n7. после своего ответа «занято» с сервера игнорируется");
-  const srv = makeServer();
-  srv.addSession("s7", "Седьмой");
-  srv.addMsg("s7", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
-  srv.addMsg("s7", { id: 2, role: "assistant", content: "готовый ответ", timestamp: 1005 });
-  srv.onRun = (run) => {
-    run.frames = [{ event: "run.started", run_id: run.id, seq: 1 },
-                  { event: "message.delta", run_id: run.id, seq: 2, delta: "готовый ответ" },
-                  { event: "run.completed", run_id: run.id, seq: 3, output: "готовый ответ", session_id: run.session_id }];
-    run.status = "running";
-    setTimeout(() => { run.status = "completed"; }, 80);
-  };
-  const dom = await boot(srv, { prefillLocalStorage: { hl_sess: "s7", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
-  ev(dom, "loadSession('s7')");
-  await sleep(400);
-  const win = W(dom), doc = win.document;
-  win.document.getElementById("input").textContent = "проверка";
-  win.document.getElementById("input").dispatchEvent(new win.Event("input", { bubbles: true }));
-  await ev(dom, "send()");
-  await sleep(900);
-  // сервер ещё отдаёт аренду хода, хотя прогон уже закончился
-  srv.liveBusy = [{ session_id: "s7", platform: "api_server", until: Date.now() / 1000 + 120 }];
-  await ev(dom, "syncLive()");
-  await sleep(300);
-  check(win.eval("dotClass('s7')") === "dot", "в списке нет жёлтой точки", win.eval("dotClass('s7')"));
-  check(doc.querySelectorAll("#log .typing").length === 0, "в ленте нет точек", doc.querySelectorAll("#log .typing").length);
-
-  // чужой ход (телеграм) показывается как раньше
-  srv.liveBusy = [{ session_id: "s7", platform: "telegram", until: Date.now() / 1000 + 120 }];
-  win.eval("S.finishedAt.clear()");
-  await ev(dom, "syncLive()"); await ev(dom, "syncLive()");
-  await sleep(300);
-  check(win.eval("dotClass('s7')") === "dot run", "чужой ход всё равно виден", win.eval("dotClass('s7')"));
   dom.window.close();
 }
 
@@ -648,34 +617,6 @@ async function s10_telegram_session_goes_ws() {
     "prompt.submit ушёл в сокет по телеграмной сессии", gw.sent.filter(m => m.method === "prompt.submit"));
   check(!srv.requests.some(r => r.path === "/v1/runs" && r.method === "POST"), "REST /v1/runs не использовался");
   check(doc.getElementById("log").textContent.includes("ок-тг"), "ответ из сокета дорисован в ленте");
-  dom.window.close();
-}
-
-async function s11_api_session_falls_back_to_rest() {
-  console.log("\n11. старая api_*-сессия: гейтвей её не резюмит — тихий откат на REST");
-  const srv = makeServer();
-  srv.addSession("api_old", "Старая API-сессия", { source: "api_server" });
-  srv.sessions[0].resume_not_found = true;
-  srv.onRun = (run) => {
-    run.frames = [{ event: "run.completed", run_id: run.id, seq: 1, output: "ок-rest" }];
-    run.status = "running"; setTimeout(() => { run.status = "completed"; }, 60);
-  };
-  const gw = makeGateway(srv);
-  const dom = await boot(srv, {
-    url: "http://127.0.0.1:8080/",
-    prefillLocalStorage: { hl_sess: "api_old", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
-    beforeParse: gw.install,
-  });
-  const win = W(dom), doc = win.document;
-  await sleep(400);
-  await ev(dom, "loadSession('api_old')");
-  await sleep(400);
-  doc.getElementById("input").textContent = "привет";
-  doc.getElementById("input").dispatchEvent(new win.Event("input", { bubbles: true }));
-  ev(dom, "send()");
-  await sleep(900);
-  check(!gw.sent.some(m => m.method === "prompt.submit"), "в сокет prompt.submit не пошёл");
-  check(srv.requests.some(r => r.path === "/v1/runs" && r.method === "POST"), "ушло через REST /v1/runs");
   dom.window.close();
 }
 
@@ -853,8 +794,8 @@ async function s17_list_via_ws() {
   const win = W(dom), doc = win.document;
   await sleep(800);
   check(win.eval("WST.up") === true, "сокет поднялся");
-  const fullList = () => srv.requests.filter(r => r.method === "GET" && r.path === "/api/sessions" && (r.search || "").includes("limit=200")).length;
-  check(fullList() >= 1, "список запрошен REST /api/sessions?limit=200 (как у официального)", fullList());
+  const fullList = () => srv.requests.filter(r => r.method === "GET" && r.path === "/api/sessions" && (r.search || "").includes("limit=100") && (r.search || "").includes("exclude_sources=")).length;
+  check(fullList() >= 1, "список запрошен REST /api/sessions?limit=100…exclude_sources (как у официального)", fullList());
   check(!gw.sent.some(m => m.method === "session.list"), "WS session.list для списка не используется");
   check(doc.querySelectorAll("#sessions .srow").length === 2, "в списке 2 строки", doc.querySelectorAll("#sessions .srow").length);
   const row1 = doc.querySelector("#sessions .srow");
@@ -2078,18 +2019,25 @@ async function s48_optimistic_steer_survives_history_refresh() {
   srv.addSession("lp1", "Своё", { source: "telegram" });
   srv.addMsg("lp1", { id: 1, role: "user", content: "старт", timestamp: 1000 });
   srv.addMsg("lp1", { id: 2, role: "assistant", content: "старый ответ", timestamp: 1001 });
-  srv.onRun = (run) => { run.status = "running"; run.accept = true; };
-  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "lp1", hl_sess: "lp1",
-    hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const gw = makeGateway(srv);
+  gw.afterPrompt = (sub) => {
+    gw.emit({ session_id: sub.sid, type: "message.start", seq: 1, payload: { turn_id: "t1" } });
+    /* ход держим открытым, чтобы отправка ушла в steer */
+  };
+  const dom = await boot(srv, {
+    url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "lp1", hl_sess: "lp1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install,
+  });
   const win = W(dom), doc = win.document;
   await sleep(700);
   /* запускаем свой прогон и шлём уточнение на ходу; в базу сервер строку ещё не записал */
   const inp = doc.getElementById("input");
   inp.textContent = "первый вопрос"; inp.dispatchEvent(new win.Event("input", { bubbles: true }));
   win.eval("send().catch(()=>{}); 1");
-  await sleep(1000);
+  await sleep(900);
   inp.textContent = "уточнение на ходу"; inp.dispatchEvent(new win.Event("input", { bubbles: true }));
-  win.eval("send().catch(()=>{}); 1");
+  doc.getElementById("send").click();
   await sleep(500);
   check([...doc.querySelectorAll("#log .msg.user.steer")].some(e => e.textContent.includes("уточнение на ходу")),
     "оптимистичный пузырь «на ходу» показан");
@@ -3860,37 +3808,39 @@ async function s84_live_answer_deferred_and_revealed_on_finish() {
   dom.window.close();
 }
 
-async function s85_live_final_not_revealed_again_on_return() {
+async function s85_ws_final_not_revealed_again_on_return() {
   console.log("\n85. финал, показанный в лайве, при переходе в другой чат и возврате не раскрывается .rw второй раз");
   const srv = makeServer();
-  srv.addSession("live85", "Живой чат");
+  srv.addSession("live85", "Живой чат", { source: "local" });
   srv.addMsg("live85", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
-  srv.addSession("cur85", "Другой");
+  srv.addSession("cur85", "Другой", { source: "local" });
   srv.addMsg("cur85", { id: 1, role: "user", content: "привет", timestamp: 1100 });
   srv.addMsg("cur85", { id: 2, role: "assistant", content: "ответ в другом", timestamp: 1101 });
   const finalDir = "Готово: проверил все шаги, данные совпали, можно пользоваться дальше спокойно.";
-  srv.onRun = (run) => {
-    run.frames = [
-      { event: "run.started", run_id: run.id, seq: 1 },
-      { event: "message.delta", run_id: run.id, seq: 2, delta: "Готово: проверил все шаги, " },
-      { event: "message.delta", run_id: run.id, seq: 3, delta: "данные совпали, можно пользоваться дальше спокойно." },
-      { event: "run.completed", run_id: run.id, seq: 4, output: finalDir, session_id: run.session_id },
-    ];
-    run.status = "completed";
+  const gw = makeGateway(srv);
+  gw.afterPrompt = (sub) => {
+    const emit = (ev) => gw.emit(Object.assign({ session_id: sub.sid }, ev));
+    emit({ type: "message.start", seq: 1, payload: { turn_id: "t1" } });
+    emit({ type: "message.delta", seq: 2, payload: { text: "Готово: проверил все шаги, " } });
+    emit({ type: "message.delta", seq: 3, payload: { text: "данные совпали, можно пользоваться дальше спокойно." } });
+    emit({ type: "message.complete", seq: 4, payload: { text: finalDir, status: "complete" } });
+    const nowS = Date.now() / 1000;
+    srv.addMsg(sub.sid, { id: 20, role: "user", content: sub.text, timestamp: nowS });
+    srv.addMsg(sub.sid, { id: 21, role: "assistant", content: finalDir, timestamp: nowS + 0.1 });
   };
-  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "live85", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const dom = await boot(srv, {
+    url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "live85", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install,
+  });
   const win = W(dom), doc = win.document;
-  await sleep(500);
+  await sleep(600);
   doc.getElementById("input").textContent = "скажи итог";
   doc.getElementById("input").dispatchEvent(new win.Event("input", { bubbles: true }));
   await win.eval("send()");
   await sleep(700);
   check(doc.querySelectorAll("#log .msg.agent .rw").length > 0, "в лайве финал раскрыт кусками .rw", doc.querySelectorAll("#log .msg.agent .rw").length);
   check(doc.getElementById("log").textContent.includes("проверил все шаги"), "финал в ленте");
-  /* сервер записал ход в базу */
-  const nowS = Date.now() / 1000;
-  srv.addMsg("live85", { id: 20, role: "user", content: "скажи итог", timestamp: nowS });
-  srv.addMsg("live85", { id: 21, role: "assistant", content: finalDir, timestamp: nowS + 0.1 });
   await win.eval("loadSession('cur85')"); await sleep(500);
   check(doc.getElementById("log").textContent.includes("ответ в другом"), "перешли в другой чат");
   await win.eval("loadSession('live85')"); await sleep(600);
@@ -4489,7 +4439,7 @@ async function s97_session_list_animations() {
   await s87_history_sig_detects_content_edit();
   await s86_snapshot_debounced_unchanged_skipped_bounded();
   await s84_live_answer_deferred_and_revealed_on_finish();
-  await s85_live_final_not_revealed_again_on_return();
+  await s85_ws_final_not_revealed_again_on_return();
   await s81_markdown_cache_no_reparse();
   await s82_rw_spans_survive_soft_history_update();
   await s83_details_open_survives_soft_history_update();
@@ -4498,16 +4448,13 @@ async function s97_session_list_animations() {
   await s75_ws_images_and_files();
   await s74_hidden_tool_chips_reveal_on_wake();
   await s1_boot_and_chips();
-  await s2_run_and_steer();
-  await s3_attach_terminal();
+  await s2_ws_run_and_steer();
   await s4_busy_dots();
   await s5_sorting();
   await s6_midrun_rerender();
-  await s7_busy_after_finish();
   await s8_ws_run();
   await s9_ws_clarify();
   await s10_telegram_session_goes_ws();
-  await s11_api_session_falls_back_to_rest();
   await s12_steer_passes_generation();
   await s13_history_opens_with_100_rows();
   await s14_autoload_older_on_scroll_top();

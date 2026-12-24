@@ -27,7 +27,7 @@ The agent can clone the repo, set up the service and check that it responds. Man
 
 ## Requirements
 
-- Hermes Agent with the gateway running and `platforms.api_server` enabled (`API_SERVER_KEY` set in `~/.hermes/.env`, api_server on port 8642).
+- Hermes Agent with the gateway running and its **webapp listener** enabled (the official web client's listener, `:9120`), plus the gateway deployment token: `HERMES_DASHBOARD_SESSION_TOKEN=file:~/.hermes/webapp_session_token` in the gateway environment (the same "session token" mode the official Desktop uses for remote connections). `platforms.api_server` / `API_SERVER_KEY` are **not** needed anymore.
 - Python 3.9+ for `serve.py` (standard library only, no dependencies).
 - On the client: Safari on iOS/iPadOS/macOS is the primary target.
 
@@ -41,7 +41,7 @@ python3 serve.py            # serves on 0.0.0.0:8080
 
 Open `http://<server-ip>:8080` on your phone or computer in the same private network.
 
-`serve.py` gives the client the API key itself (`GET /session.json`), but only to local/private-network addresses — so on your home network there is nothing to type in. From a public address the connect screen appears and asks for the api_server URL and `API_SERVER_KEY` manually.
+`serve.py` is the same-origin companion: it proxies `/api/*` into the gateway webapp listener (`:9120`, `Authorization: Bearer <session token>`) and bridges `/ws` to the gateway WebSocket with a one-use ticket. The deployment token stays on the server and never reaches the browser, so on your home network there is nothing to type in. From a public address the connect screen appears and asks for the `serve.py` URL (no key needed)
 
 ### Use it as an app
 
@@ -87,8 +87,8 @@ Everything has sensible defaults; override with environment variables:
 
 ## Security notes
 
-- `serve.py` is a companion for a **personal** Hermes Agent on a private network. It never exposes the gateway API itself (8642 stays on loopback).
-- `/session.json` returns the API key only to loopback/private-network clients; public requests get `403`.
+- `serve.py` is a companion for a **personal** Hermes Agent on a private network. The gateway webapp listener (`:9120`) and its session token stay server-side; `serve.py` only serves local-network clients and returns `403` to everything else.
+- `/session.json` only tells the browser "same origin, proxied" — no credentials are handed out. The gateway session token lives in `~/.hermes/webapp_session_token` (mode 600) and is read by `serve.py` directly.
 - Do not publish port 8080 to the open internet as is. If you need remote access, use a VPN (Tailscale/WireGuard) or an HTTPS reverse proxy.
 - Rendered model output is sanitized with an allowlist of tags and attributes.
 - `GET /media?path=…` (local network only) serves agent attachments (`MEDIA:/abs/path` lines in replies) from the Hermes cache dirs only — resolved real paths must stay inside those roots, credential-like names (`.env*`, `*.db`, `*.pem`, `*.key`) are refused. Only raster images, audio and video are served inline; everything else is sent as `attachment` so an agent-written HTML page can never open on the client's origin.
@@ -99,7 +99,7 @@ Everything has sensible defaults; override with environment variables:
 |---|---|
 | `client/index.html` | The whole client: UI, state, streaming, session management |
 | `client/manifest.json`, `client/icon-*`, `favicon.*` | Icons and manifest for "Add to Home Screen" / Dock |
-| `serve.py` | Static server + API proxy: WebSocket proxy to the gateway (`/ws`), live-runs registry, key auto-login, project/session helpers |
+| `serve.py` | Static server + same-origin proxy: `/api/*` → gateway webapp listener (`:9120`, session token), `/ws` → gateway WebSocket (one-use ticket), plus local helpers (search, read-state, projects, `/media`, `/diag`) |
 | `mock2.py` | Fake api_server on the standard library with the same event format — to work on the UI without a live agent and without spending tokens |
 | `demo.py` | Demo stand: pre-recorded English chats + the real client on one port — no Hermes needed (`python3 demo.py 8081`, open `http://127.0.0.1:8081/?api=1`) |
 | `tools/screenshots.mjs` | Regenerates `docs/screenshots/*.png` from the demo stand with headless Chromium |
@@ -131,7 +131,7 @@ node tools/livecheck.mjs [session_id] [--seconds=6]
 
 ## Compatibility
 
-Tested with Hermes Agent 0.23.x. The client talks to Hermes Agent's internal `api_server` / gateway protocol, which can change between releases — after a Hermes update something may need adjusting. UI labels are in Russian by default; ask your agent to translate them (or edit `client/index.html` directly).
+Tested with Hermes Agent 1.1.0. The client uses the same transport as the official web client: the gateway WebSocket (`/api/ws`, `hermes-gateway-v1`) and the gateway webapp REST endpoints (`/api/sessions`, `/api/sessions/{id}/messages`, `/api/sessions/{id}/mutation-snapshot`, `/api/profiles/sessions`). Internal protocols can change between releases — after a Hermes update something may need adjusting. UI labels are in Russian by default; ask your agent to translate them (or edit `client/index.html` directly).
 
 ## License
 

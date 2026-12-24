@@ -1,18 +1,12 @@
 #!/usr/bin/env python3
-"""Статика клиента + авто-вход + общий реестр живых прогонов.
+"""Статика клиента + прокси в официальный транспорт гейтвея.
 
-Почему так: api_server без API_SERVER_KEY просто не стартует (ядро), поэтому
-ключ остаётся на сервере. Но вводить его руками на телефоне незачем — клиент
-забирает его у себя же (тот же origin). Снаружи (Funnel, чужой адрес) файл
-отдаётся только с 403, поэтому публичный адрес ключ не выдаёт.
-
-/live — зачем: у API есть «статус прогона по id», но нет «какие прогоны идут».
-run_id живёт в localStorage того устройства, где нажали отправить, поэтому
-второе устройство не знает, за чем следить. Здесь маленький общий реестр:
-клиент кладёт run_id после старта (POST /live/claim), любое устройство читает
-список (GET /live) и подключается к тому же потоку событий. Плюс занятые
-сессии из state.db (session_turn_leases) — так видно и ходы из Telegram/TUI,
-у которых run_id не бывает.
+Клиент живёт на своём origin (:8080), как и раньше, но данные берёт из того же
+источника, что официальный веб-клиент: REST /api/* — через слушатель вебаппа
+гейтвея (:9120) с токеном сессии (token-mode), чат — по WS /api/ws через тикет.
+Токен остаётся на сервере, в браузер не уезжает; снаружи (не локальная сеть)
+отдаём 403. Здесь же локальные ручки, которых нет в ядре: поиск по чатам,
+read-state, проекты, /media для MEDIA:-вложений и приём /diag.
 """
 import http.server
 import base64
@@ -38,24 +32,20 @@ import urllib.request
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 HERMES_HOME_DIR = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
 CLIENT = os.environ.get("CLIENT_DIR", os.path.join(BASE_DIR, "client"))
-ENV = os.path.join(HERMES_HOME_DIR, ".env")
 PORT = int(os.environ.get("PORT", "8080"))
-API_PORT = 8642
-API = f"http://127.0.0.1:{API_PORT}"
+# Транспорт клиента — слушатель вебаппа гейтвея (тот же :9120, что у официального
+# веб-клиента): REST /api/* и токен сессии (gateway token-mode).
+WEBAPP_PORT = int(os.environ.get("WEBAPP_PORT", "9120"))
+WEBAPP = f"http://127.0.0.1:{WEBAPP_PORT}"
+WEBAPP_TOKEN_FILE = os.environ.get("HERMES_WEBAPP_TOKEN_FILE",
+                                   os.path.join(HERMES_HOME_DIR, "webapp_session_token"))
 STATE_DB = os.environ.get("HERMES_STATE_DB", os.path.join(HERMES_HOME_DIR, "state.db"))
 PROJECTS_DB = os.environ.get("HERMES_PROJECTS_DB", os.path.join(HERMES_HOME_DIR, "projects.db"))
 # те же служебные источники, что клиент не показывает в списке (кроны, субагенты, вебхуки)
 HIDDEN_SOURCES = frozenset({"cron", "subagent", "webhook", "msgraph_webhook", "kanban", "relay", "scheduler"})
-LIVE_FILE = os.environ.get("LIVE_FILE", os.path.join(BASE_DIR, "live_runs.json"))
 DEBUG_LOG = os.environ.get("DEBUG_LOG", os.path.join(BASE_DIR, "live_debug.log"))
 UI_DIAG = os.environ.get("UI_DIAG", os.path.join(BASE_DIR, "ui-diag.log"))
 
-# прогон, о котором забыли все устройства, не должен жить в реестре вечно
-LIVE_TTL_S = 2 * 3600
-# свежую запись не выбрасываем по 404: между POST /v1/runs и регистрацией статуса есть окно
-LIVE_GRACE_S = 90
-LIVE_CACHE_S = 1.0
-TERMINAL = {"completed", "failed", "cancelled", "interrupted"}
 # Список сессий: GET /api/sessions стоит 0,7-1,2 с (считает сообщения по каждой
 # строке), поэтому клиент ждать не должен. Тяжёлый запрос делает фон, клиент
 # получает готовый JSON. Обновляем, когда данные старше SESSIONS_FRESH_S.
@@ -104,24 +94,13 @@ def media_payload(raw_path: str):
         return None, 404, "not found"
     return real, 200, ""
 
-_RUN_ID_RE = re.compile(r"^run_[0-9a-fA-F]{8,64}$")
-_SESSION_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,200}$")
-_PLATFORM_RE = re.compile(r"platform=([a-z_]+)")
-
-_live_lock = threading.Lock()      # только файл реестра: сеть под ним не держим
-_cache_lock = threading.Lock()     # кеш ответа /live на 1 с
-_live_cache = {"at": 0.0, "body": None}
-# .env читается на каждый запрос /live и /session.json — кешируем по mtime
-_key_cache = {"key": "", "mtime": -1.0}
-# опрос идёт каждые 3 с с каждого устройства: в журнал пишем не чаще раза в 15 с
-_live_log_at = {"t": 0.0}
 _sess_lock = threading.Lock()   # кеш списка сессий
 _sess = {"at": 0.0, "body": None, "busy": False, "err": 0.0}
 _user_ts = {"at": 0.0, "map": {}}   # session_id -> время моего последнего сообщения
 
 
 def dbg(msg: str) -> None:
-    """Короткий журнал обращений: видно, доходит ли /live и claim с реальных устройств."""
+    """Короткий журнал обращений: видно, доходит ли клиент до serve.py с реальных устройств."""
     try:
         with open(DEBUG_LOG, "a", encoding="utf-8") as fh:
             fh.write(time.strftime("%m-%d %H:%M:%S ") + msg + "\n")
@@ -131,24 +110,27 @@ def dbg(msg: str) -> None:
         pass
 
 
-def read_key() -> str:
-    try:
-        mtime = os.path.getmtime(ENV)
-    except OSError:
-        return ""
-    if _key_cache["mtime"] == mtime:
-        return _key_cache["key"]
-    key = ""
-    try:
-        with open(ENV, encoding="utf-8") as fh:
-            for line in fh:
-                if line.startswith("API_SERVER_KEY="):
-                    key = line.split("=", 1)[1].strip().strip('"').strip("'")
-                    break
-    except OSError:
-        return ""
-    _key_cache.update(key=key, mtime=mtime)
-    return key
+def read_webapp_token() -> str:
+    """Токен сессии вебаппа (gateway token-mode: REST Bearer + /api/ws ?token=).
+
+    Источники: HERMES_DASHBOARD_SESSION_TOKEN (литерал или file:<путь>) в окружении
+    serve.py, иначе файл ~/.hermes/webapp_session_token (его же читает systemd-юнит
+    гейтвея). Файл 600, выдаётся только демону, в браузер не уезжает.
+    """
+    raw = (os.environ.get("HERMES_DASHBOARD_SESSION_TOKEN") or "").strip()
+    if raw.startswith("file:"):
+        try:
+            with open(raw[5:].strip(), encoding="utf-8-sig") as fh:
+                raw = fh.read().strip()
+        except OSError:
+            raw = ""
+    if not raw:
+        try:
+            with open(WEBAPP_TOKEN_FILE, encoding="utf-8-sig") as fh:
+                raw = fh.read().strip()
+        except OSError:
+            raw = ""
+    return raw
 
 
 def is_local(host: str) -> bool:
@@ -159,116 +141,31 @@ def is_local(host: str) -> bool:
     return ip.is_loopback or ip.is_private
 
 
-def _load_live() -> dict:
+def _webapp_get_json(path: str, timeout: float = 20.0):
+    """GET JSON с вебапп-слушателя гейтвея (:9120) с токеном сессии; None при сбое."""
+    tok = read_webapp_token()
+    if not tok:
+        return None
+    req = urllib.request.Request(WEBAPP + path, headers={"Authorization": "Bearer " + tok})
     try:
-        with open(LIVE_FILE, encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    return {str(k): v for k, v in data.items() if isinstance(v, dict)}
-
-
-def _save_live(state: dict) -> None:
-    tmp = LIVE_FILE + ".tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(state, fh)
-        os.replace(tmp, LIVE_FILE)
-    except OSError:
-        pass
-
-
-def run_status(run_id: str, key: str):
-    """(status, session_id) прогона или (None, None), если API не ответил/не знает."""
-    req = urllib.request.Request(
-        f"{API}/v1/runs/{run_id}", headers={"Authorization": "Bearer " + key})
-    try:
-        with urllib.request.urlopen(req, timeout=2.0) as resp:
-            data = json.loads(resp.read() or b"{}")
-    except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError):
-        return None, None
-    if not isinstance(data, dict):
-        return None, None
-    run = data.get("run") if isinstance(data.get("run"), dict) else {}
-    status = str(data.get("status") or run.get("status") or "") or None
-    sid = str(data.get("session_id") or run.get("session_id") or "") or None
-    return status, sid
-
-
-def busy_sessions() -> list:
-    """Кто сейчас пишет в сессию (аренда хода): платформа, id, до какого времени."""
-    now = time.time()
-    try:
-        conn = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True, timeout=1.5)
-    except sqlite3.Error:
-        return []
-    try:
-        rows = conn.execute(
-            "SELECT conversation_id, holder, expires_at FROM session_turn_leases "
-            "WHERE expires_at > ?", (now,)).fetchall()
-    except sqlite3.Error:
-        return []
-    finally:
-        conn.close()
-    out = []
-    for sid, holder, until in rows:
-        match = _PLATFORM_RE.search(holder or "")
-        out.append({"session_id": str(sid or ""),
-                    "platform": match.group(1) if match else "",
-                    "until": float(until or 0)})
-    return [row for row in out if row["session_id"]]
-
-
-def live_payload(key: str) -> dict:
-    """Живые прогоны и занятые сессии.
-
-    Опрос статуса идёт по HTTP к api_server и раньше выполнялся под общим локом: один
-    зависший запрос тормозил всех клиентов и блокировал claim. Теперь под локом только
-    чтение файла, сеть — снаружи, а чистка реестра пишет точечно (чужие записи не теряем).
-    """
-    now = time.time()
-    with _live_lock:
-        state = _load_live()
-    runs: list = []
-    stale: list = []
-    for run_id, info in list(state.items()):
-        started = float(info.get("t") or 0)
-        if now - started > LIVE_TTL_S:
-            stale.append(run_id)
-            continue
-        status, sid = run_status(run_id, key)
-        if status in TERMINAL or (status is None and now - started > LIVE_GRACE_S):
-            stale.append(run_id)
-            continue
-        runs.append({"run_id": run_id,
-                     "session_id": sid or str(info.get("sid") or ""),
-                     "status": status,
-                     "age": round(now - started, 1)})
-    if stale:
-        with _live_lock:
-            disk = _load_live()
-            changed = False
-            for run_id in stale:
-                if run_id in disk:
-                    disk.pop(run_id, None)
-                    changed = True
-            if changed:
-                _save_live(disk)
-    return {"runs": runs, "busy": busy_sessions()}
-
-
-def _fetch_sessions(key: str, limit: int = 120):
-    """Список сессий из api_server или None, если он не ответил."""
-    req = urllib.request.Request(f"{API}/api/sessions?limit={limit}",
-                                 headers={"Authorization": "Bearer " + key})
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read() or b"{}")
     except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _fetch_sessions(limit: int = 120):
+    """Список сессий: официальная ручка /api/profiles/sessions на :9120.
+
+    Раньше здесь дёргался /api/sessions у api_server (:8642). Теперь — та же ручка,
+    что у официального клиента; она отдаёт и unread/last_read_at, и серверные фильтры.
+    Форму ответа приводим к прежней {"data": [...]}, чтобы кеш /sessions не менял вид.
+    """
+    data = _webapp_get_json(f"/api/profiles/sessions?limit={min(max(int(limit), 1), 500)}&profile=default")
+    if not data or not isinstance(data.get("sessions"), list):
+        return None
+    return {"object": "list", "data": data["sessions"], "total": data.get("total")}
 
 
 def _user_times(ids) -> dict:
@@ -345,7 +242,7 @@ def read_state_payload():
 
 def _sessions_refresh_async() -> None:
     """Один фоновый запрос за раз: клиент не должен ждать медленную ручку."""
-    if not read_key():
+    if not read_webapp_token():
         return
     with _sess_lock:
         if _sess["busy"]:
@@ -353,7 +250,7 @@ def _sessions_refresh_async() -> None:
         _sess["busy"] = True
 
     def work():
-        body = _fetch_sessions(read_key())
+        body = _fetch_sessions()
         if body is not None and isinstance(body.get("data"), list):
             # время «моего последнего сообщения» — в том же фоновом потоке, не в запросе
             now = time.time()
@@ -1079,6 +976,66 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=CLIENT, **kwargs)
 
+    def _proxy_webapp(self, method: str) -> None:
+        """Прокси /api/* в вебапп-слушатель гейтвея (:9120) с токеном сессии.
+
+        Зачем прокси, а не прямо из браузера в :9120: страница клиента живёт на
+        своём origin (:8080) — свой origin снимает CORS/preflight (у 9120 своя
+        cookie-авторизация и свои правила Origin), токен сессии остаётся на
+        сервере (в браузер не уезжает), а наружу по-прежнему пускает только
+        локальная сеть. Ответ (включая ETag/304) отдаём как есть.
+        """
+        if not self._local_only():
+            return
+        if not self.path.startswith("/api/"):
+            self.send_error(404)
+            return
+        tok = read_webapp_token()
+        if not tok:
+            self._json({"error": {"message": "webapp session token not configured"}}, 503)
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0 or length > 2 * 1024 * 1024:
+            self._json({"error": {"message": "bad body size"}}, 413)
+            return
+        body = self.rfile.read(length) if length else None
+        hdrs = {"Authorization": "Bearer " + tok, "Accept": "application/json"}
+        ct = self.headers.get("Content-Type")
+        if ct:
+            hdrs["Content-Type"] = ct
+        inm = self.headers.get("If-None-Match")
+        if inm:
+            hdrs["If-None-Match"] = inm
+        req = urllib.request.Request(
+            WEBAPP + self.path, data=body if method in ("POST", "PATCH", "PUT") else None,
+            headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                status, raw, rh = resp.status, resp.read(), resp.headers
+        except urllib.error.HTTPError as exc:
+            status, raw, rh = exc.code, exc.read(), exc.headers
+        except (urllib.error.URLError, OSError):
+            self._json({"error": {"message": "gateway webapp unavailable"}}, 502)
+            return
+        if method == "PATCH" and status < 400 and re.search(rb'"unread"', body or b""):
+            with _read_lock:
+                _read_cache["at"] = 0.0
+                _read_cache["body"] = None
+        self._cache_done = True
+        self.send_response(status)
+        self.send_header("Content-Type", rh.get("Content-Type") or "application/json; charset=utf-8")
+        etag = rh.get("ETag")
+        if etag:
+            self.send_header("ETag", etag)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        if raw:
+            self.wfile.write(raw)
+
     def _json(self, obj, code=200) -> None:
         body = json.dumps(obj, ensure_ascii=False).encode()
         self._cache_done = True
@@ -1098,6 +1055,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         self._cache_done = False
         path = self.path.split("?")[0]
+        if path.startswith("/api/"):
+            self._proxy_webapp("GET")
+            return
         if path in ("/", "/index.html"):
             dbg(f"page {self.client_address[0]} ua={self._ua()}")
         if path == "/ws":
@@ -1113,18 +1073,16 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             dbg(f"session.json {self.client_address[0]} ua={self._ua()}")
             if not self._local_only():
                 return
-            key = read_key()
-            if not key:
-                self.send_error(503, "API_SERVER_KEY not configured")
-                return
-            self._json({"key": key, "port": API_PORT})
+            # Транспорт — свой origin: /api/* и /ws проксирует serve.py в гейтвей
+            # (вебапп :9120, токен сессии на сервере). Ключа в браузер больше не отдаём.
+            self._json({"same_origin": True, "api": "webapp"})
             return
         if path == "/sessions":
             if not self._local_only():
                 return
             body, age, err = sessions_payload()
             if body is None:
-                # кеш не наполнился — пусть клиент идёт в API напрямую
+                # кеш не наполнился — пусть клиент идёт в гейтвей напрямую
                 self._json({"error": "sessions cache is empty"}, 503)
                 return
             raw = json.dumps(body, ensure_ascii=False).encode()
@@ -1174,29 +1132,6 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             except sqlite3.Error:
                 self._json({"error": "search unavailable"}, 503)
                 return
-            self._json(body)
-            return
-        if path == "/live":
-            if not self._local_only():
-                dbg(f"live DENIED {self.client_address[0]} ua={self._ua()}")
-                return
-            key = read_key()
-            if not key:
-                self.send_error(503, "API_SERVER_KEY not configured")
-                return
-            body = None
-            with _cache_lock:
-                if time.time() - _live_cache["at"] < LIVE_CACHE_S:
-                    body = _live_cache["body"]
-            if body is None:
-                body = live_payload(key)
-                with _cache_lock:
-                    _live_cache["at"] = time.time()
-                    _live_cache["body"] = body
-            if time.time() - _live_log_at["t"] > 15:
-                _live_log_at["t"] = time.time()
-                dbg(f"live {self.client_address[0]} ua={self._ua()} "
-                    f"runs={len(body.get('runs', []))} busy={len(body.get('busy', []))}")
             self._json(body)
             return
         if path == "/media":
@@ -1261,6 +1196,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def do_POST(self):
         self._cache_done = False
         path = self.path.split("?")[0]
+        if path.startswith("/api/"):
+            self._proxy_webapp("POST")
+            return
         if path == "/diag":
             # Приём клиентской диагностики (рендеры/прыжки скролла/тихие перечитки):
             # пишем JSON-строки в UI_DIAG (по умолчанию ui-diag.log рядом), чтобы разбирать «моргания»
@@ -1291,91 +1229,23 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 pass
             self._json({"ok": True})
             return
-        if path != "/live/claim":
-            self.send_error(404)
-            return
-        if not self._local_only():
-            return
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-            if length <= 0 or length > 4096:
-                raise ValueError
-            data = json.loads(self.rfile.read(length) or b"{}")
-        except (ValueError, OSError):
-            self._json({"error": "bad body"}, 400)
-            return
-        if not isinstance(data, dict):
-            self._json({"error": "bad body"}, 400)
-            return
-        run_id = str(data.get("run_id") or "").strip()
-        sid = str(data.get("session_id") or "").strip()
-        if not _RUN_ID_RE.match(run_id) or not _SESSION_RE.match(sid):
-            self._json({"error": "invalid run_id/session_id"}, 400)
-            return
-        dbg(f"claim {self.client_address[0]} ua={self._ua()} run={run_id} sid={sid}")
-        with _live_lock:
-            state = _load_live()
-            state[run_id] = {"sid": sid, "t": time.time()}
-            _save_live(state)
-            with _cache_lock:
-                _live_cache["at"] = 0.0  # следующий GET пересоберёт список
-        self._json({"ok": True})
+        self.send_error(404)
 
     def do_PATCH(self):
-        """PATCH /api/sessions/{id} — прокси в api_server через тот же origin.
-
-        Зачем прокси: api_server в CORS отдаёт только GET/POST/DELETE/OPTIONS,
-        поэтому кросс-доменный PATCH из браузера режется на preflight (Safari
-        показывает «Load failed»). Запрос со своего origin префлайта не требует,
-        а ключ API подставляет сам serve.py (он и так читает его из .env).
-        """
+        """PATCH /api/* — прокси в вебапп гейтвея (:9120) со своего origin."""
         self._cache_done = False
-        path = self.path.split("?")[0]
-        m = re.match(r"^/api/sessions/([^/]+)$", path)
-        if not m:
-            self.send_error(404)
+        if self.path.split("?")[0].startswith("/api/"):
+            self._proxy_webapp("PATCH")
             return
-        if not self._local_only():
+        self.send_error(404)
+
+    def do_DELETE(self):
+        """DELETE /api/* — прокси в вебапп гейтвея (:9120) со своего origin."""
+        self._cache_done = False
+        if self.path.split("?")[0].startswith("/api/"):
+            self._proxy_webapp("DELETE")
             return
-        key = read_key()
-        if not key:
-            self.send_error(503, "API_SERVER_KEY not configured")
-            return
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-            if length <= 0 or length > 8192:
-                raise ValueError
-            raw_body = self.rfile.read(length)
-            json.loads(raw_body or b"{}")
-        except (ValueError, OSError):
-            self._json({"error": {"message": "bad body"}}, 400)
-            return
-        sid = urllib.parse.unquote(m.group(1))
-        req = urllib.request.Request(
-            f"{API}/api/sessions/{urllib.parse.quote(sid, safe='')}",
-            data=raw_body, method="PATCH",
-            headers={"Authorization": "Bearer " + key,
-                     "Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                status, raw = resp.status, resp.read()
-        except urllib.error.HTTPError as exc:
-            status, raw = exc.code, exc.read()
-        except (urllib.error.URLError, OSError):
-            self._json({"error": {"message": "api_server unavailable"}}, 502)
-            return
-        try:
-            data = json.loads(raw or b"{}")
-        except ValueError:
-            data = {"error": {"message": "bad api response"}}
-        try:
-            if status < 400 and re.search(rb'"unread"', raw_body or b""):
-                with _read_lock:
-                    _read_cache["at"] = 0.0
-                    _read_cache["body"] = None
-        except Exception:
-            pass
-        self._json(data, status)
+        self.send_error(404)
 
     def end_headers(self):
         if getattr(self, "_cache_done", False):

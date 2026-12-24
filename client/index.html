@@ -461,10 +461,10 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 168";
+const BUILD = "v: 169";
 const qs = new URLSearchParams(location.search);
 const S = {
-  srv: localStorage.getItem(LS.srv) || `${location.protocol}//${location.hostname}:8642`,
+  srv: localStorage.getItem(LS.srv) || (/^https?:$/.test(location.protocol) ? location.origin : "http://127.0.0.1:8080"),
   key: localStorage.getItem(LS.key) || "",
   sessionId: localStorage.getItem(LS.sess) || "",
   approvals: new Set(), cards: new Map(), stick: true, runs: new Map(), attaching: new Set(),
@@ -483,17 +483,14 @@ function toast(msg, ms = 3800){
   const t = $("toast"); t.textContent = msg; t.classList.add("on");
   clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("on"), ms);
 }
-function authHeaders(extra){ return Object.assign({ "Authorization": "Bearer " + S.key }, extra || {}); }
+function authHeaders(extra){ return Object.assign(S.key ? { "Authorization": "Bearer " + S.key } : {}, extra || {}); }
 /* ═══════════ WS-транспорт к гейтвею (JSON-RPC hermes-gateway-v1) ═══════════
-   Зачем: api_server — это REST+SSE. Текст ответа он стримит, но всё остальное
-   (кто занят, кто что написал, статус прогона) приходится опрашивать, а сессии
-   заводит только свои (api_*) — в общий гейтвей они не годятся. Штатный сокет
-   гейтвея /api/ws отдаёт поток событий и общую очередь: ход идёт в той же
-   сессии, что видит вебапп/десктоп. Тикет одноразовый (30 с) и живёт только
-   на 127.0.0.1, поэтому сокет открывает serve.py на нашем же /ws.
-   Старое поведение никуда не делось: ?api=1 — принудительно REST, а чужие
-   (api_*) сессии и любой сбой сокета тихо уходят в api_server, как раньше. */
-const WS_API = qs.get("api") !== "1" && typeof WebSocket !== "undefined";
+   Единственный транспорт чата — официальный сокет гейтвея /api/ws: тот же
+   протокол, что у официального веб-клиента/десктопа (prompt.submit, session.resume,
+   активные ходы, проекты). REST api_server и старый режим ?api=1 удалены: сокет
+   открывает serve.py на нашем же /ws (одноразовый тикет живёт только на 127.0.0.1),
+   REST-ручки /api/* serve.py проксирует в слушатель вебаппа гейтвея (:9120). */
+const WS_API = typeof WebSocket !== "undefined";
 /* версия клиента для гейтвея: только [A-Za-z0-9._-], без пробелов (иначе session.create -> 4001) */
 const WS_VER = String(BUILD || "1").replace(/[^0-9A-Za-z._-]/g, "") || "1";
 /* Источник сессии (local/telegram/api_server/...) — только для справки/отладки.
@@ -503,7 +500,7 @@ const WS_VER = String(BUILD || "1").replace(/[^0-9A-Za-z._-]/g, "") || "1";
 const SRC = {};
 function rememberSrc(id, src){ if (id && src) SRC[String(id)] = String(src).toLowerCase(); }
 const WST = {
-  ws: null, gen: 0, up: false, tries: 0, timer: null, off: false,
+  ws: null, gen: 0, up: false, tries: 0, timer: null,
   nid: 0, pend: new Map(),
   subs: new Set(),          /* session_id, к которым привязано это соединение */
   runs: new Map(),          /* runId (admission_id) -> прогон */
@@ -534,7 +531,7 @@ function wsSend(o){
   try { if (WST.ws && WST.ws.readyState === 1) WST.ws.send(JSON.stringify(o)); } catch {}
 }
 function wsConnect(){
-  if (!WS_API || WST.off) return;
+  if (!WS_API) return;
   if (WST.ws && (WST.ws.readyState === 0 || WST.ws.readyState === 1)) return;
   let ws;
   try { ws = new WebSocket(wsUrl()); } catch { wsRetry(); return; }
@@ -550,8 +547,8 @@ let wsEverUp = false;
    • строки — REST GET /api/sessions?limit=200 (у него тот же листинг через sidebar-эндпоинт);
      WS session.list для списка не годится: 60 строк ≈1.3 с (200 ≈4 с), нет серверного
      min_messages (пустые «новые чаты» и cron съедали лимит — оставалось 37 из 60) и он делит
-     сессии на stored/live по «кто смотрит» (строки мигали). limit=200 ≈0.6–0.9 с: после
-     фильтров остаётся стабильно 60 видимых;
+     сессии на stored/live по «кто смотрит» (строки мигали). Теперь лимит 100 + серверные
+     min_messages/archived/exclude_sources: клиенту приходит только видимое (60 строк);
    • обновления — по sessions.changed ТОЧЕЧНО: изменившиеся id из payload.changes дозапрашиваются
      по одной (GET /api/sessions/{id} + последнее сообщение для last_active), удалённые выкидываются;
      полная перечитка — не чаще WS_FULL_GAP_MS (у официала SESSIONS_LIST_TICK_GAP_MS = 10 000);
@@ -611,14 +608,14 @@ async function wsPatchOne(id, oldActive){
     const rm = await api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=1&order=latest&include_compacted=1`, { headers: authHeaders() });
     if (rm.ok){
       const dm = await rm.json();
-      for (const m of dm.data || []) if (typeof m.timestamp === "number" && m.timestamp > ts) ts = m.timestamp;
+      for (const m of (dm.messages || dm.data || [])) if (typeof m.timestamp === "number" && m.timestamp > ts) ts = m.timestamp;
     }
   } catch {}
   const row = wsRow(Object.assign({}, meta, { last_active: (ts || oldActive || undefined) }));
   return { row };
 }
 async function wsApplyDelta(){
-  if (!WS_API || !WST.up || WST.off){ wsDeltaIds.clear(); wsDeltaDel.clear(); return; }
+  if (!WST.up){ wsDeltaIds.clear(); wsDeltaDel.clear(); return; }
   if (wsDeltaBusy){ wsDeltaSoon(); return; }
   const ids = [...wsDeltaIds]; wsDeltaIds.clear();
   const dels = [...wsDeltaDel]; wsDeltaDel.clear();
@@ -653,7 +650,7 @@ function wsActiveSoon(){
   wsActT = setTimeout(() => { wsActT = 0; wsActiveSync(); }, 200);
 }
 async function wsActiveSync(){
-  if (!WS_API || !WST.up || WST.off || wsActiveBusy) return;
+  if (!WST.up || wsActiveBusy) return;
   if (document.visibilityState !== "visible") return;
   wsActiveBusy = true;
   try {
@@ -727,31 +724,22 @@ function wsDown(){
   WST.resumeInfo.clear();
   if (WST.resumeAt) WST.resumeAt.clear();
   WST.sreq.clear();
-  if (wasUp) wsRetry(); else WST.triesInRow = (WST.triesInRow || 0) + 1;
-  /* ни разу не поднялись за две попытки — сокета тут нет, работаем старым путём */
-  if (!wasUp && (WST.triesInRow || 0) >= 2){ WST.off = true; startLegacyPolls(); }
-}
-let legacyPollTimer = null;
-function startLegacyPolls(){
-  /* сокета нет (REST-режим ?api=1 или он умер) — старый опрос /live и списка */
-  if (legacyPollTimer) return;
-  syncLive();
-  legacyPollTimer = setInterval(syncLive, LIVE_POLL_MS);
+  WST.triesInRow = wasUp ? 0 : (WST.triesInRow || 0) + 1;
+  wsRetry();   /* сокет — единственный транспорт: переподключаемся всегда, без отката на REST */
 }
 function wsRetry(){
-  if (WST.off || WST.timer) return;
+  if (WST.timer) return;
   WST.tries = Math.min(WST.tries + 1, 6);
   WST.timer = setTimeout(() => { WST.timer = null; wsConnect(); }, Math.min(400 * WST.tries, 4000));
 }
 function wsUpP(){
   if (WST.up && WST.ws && WST.ws.readyState === 1) return Promise.resolve();
-  if (!WS_API || WST.off) return Promise.reject(Object.assign(new Error("ws off"), { fallback: true }));
   wsConnect();
   return new Promise((res, rej) => {
     const t0 = Date.now();
     const tick = () => {
       if (WST.up && WST.ws && WST.ws.readyState === 1) return res();
-      if (WST.off || Date.now() - t0 > 2500) return rej(Object.assign(new Error("ws timeout"), { fallback: true }));
+      if (Date.now() - t0 > 2500) return rej(new Error("ws timeout"));
       setTimeout(tick, 50);
     };
     tick();
@@ -761,7 +749,7 @@ function rpc(method, params, timeoutMs){
   return new Promise((res, rej) => {
     const go = () => {
       const ws = WST.ws;
-      if (!ws || ws.readyState !== 1 || !WST.up) return rej(Object.assign(new Error("ws not ready"), { fallback: true }));
+      if (!ws || ws.readyState !== 1 || !WST.up) return rej(new Error("ws not ready"));
       const id = ++WST.nid;
       const t = setTimeout(() => { WST.pend.delete(id); rej(new Error("timeout: " + method)); }, timeoutMs || 60000);
       WST.pend.set(id, {
@@ -844,7 +832,6 @@ function termOf(outcome){
 const FOREIGN_EVENTS = new Set(["message.start", "message.delta", "tool.start", "tool.complete",
   "message.complete", "message.interim", "agent.step", "status.update"]);
 function wsForeignAdopt(ev){
-  if (!WS_API || WST.off) return false;
   const sid = ev.session_id || "";
   /* только открытый чат (на него и подписка), только если своего прогона нет */
   if (!sid || sid !== S.sessionId) return false;
@@ -920,7 +907,6 @@ function wsPendingAdmission(r){
   return "";
 }
 function wsResumeAdopt(sid, r){
-  if (!WS_API || WST.off) return false;
   if (!sid || sid !== S.sessionId) return false;
   if (!r || !r.running) return false;
   if (S.runs.has(sid) || S.attaching.has(sid)) return false;
@@ -938,7 +924,7 @@ function wsResumeAdopt(sid, r){
    по seq (run.gwSeq). Без этого живой пузырь возвращался в старом состоянии: текстовые
    части выглядели «ещё стримящимися», а «печатает» не показывался до следующего события. */
 async function wsCatchUpRun(ctx){
-  if (!WS_API || WST.off || !ctx || ctx.done || !ctx.runId) return;
+  if (!ctx || ctx.done || !ctx.runId) return;
   try {
     const run = WST.runs.get(ctx.runId);
     const seen = run && typeof run.gwSeq === "number" ? run.gwSeq : 0;
@@ -1206,10 +1192,6 @@ async function wsSub(sid, force){
     if (r && typeof r.execution_generation === "number") WST.execGen.set(sid, r.execution_generation);
     return r || null;
   } catch (e){
-    /* старые api_* сессии канонический гейтвей не знает — им родной api_server */
-    if (e && (e.code === 4001 || /not_found|permission_denied|resume required/i.test(e.message || ""))){
-      throw Object.assign(new Error("fallback to api_server"), { fallback: true });
-    }
     throw e;
   }
 }
@@ -1310,7 +1292,6 @@ function wsParseDataUrl(url){
   return m ? { mime: (m[1] || "").toLowerCase(), b64: m[2].replace(/\s+/g, "") } : null;
 }
 function wsIntercept(path, method){
-  if (!WS_API || WST.off) return false;
   const p = path.split("?")[0];
   if (p === "/api/sessions" && method === "POST") return true;
   if (p === "/v1/runs" && method === "POST") return true;
@@ -1338,7 +1319,7 @@ async function wsApi(path, method, opts){
 
   if (p === "/v1/runs" && method === "POST"){
     const sid = body && body.session_id;
-    if (!sid) throw Object.assign(new Error("нет session_id"), { fallback: true });
+    if (!sid) throw new Error("нет session_id");
     let text = wsInputText(body.input);
     let att = body && body.attachment;
     /* старый путь с image_url в input — тоже стейджим в image.attach_bytes */
@@ -1444,18 +1425,17 @@ async function wsApi(path, method, opts){
       return jres({ accepted: false, error: String((r && r.message) || r) }, 409);
     return jres({ accepted: true, status: (r && r.status) || "queued" });
   }
-  throw Object.assign(new Error("ws route not found"), { fallback: true });
+  throw new Error("ws route not found");
 }
 
 function api(path, opts){
   opts = opts || {};
   const method = String(opts.method || "GET").toUpperCase();
   if (wsIntercept(path, method)){
-    return wsApi(path, method, opts).catch((e) => {
-      if (e && e.fallback) return fetch(S.srv.replace(/\/$/, "") + path, opts);
-      return new Response(JSON.stringify({ error: String((e && e.message) || e) }),
-        { status: 503, headers: { "Content-Type": "application/json" } });
-    });
+    /* отката на REST api_server больше нет: ошибка сокета возвращается клиенту как есть */
+    return wsApi(path, method, opts).catch((e) => new Response(
+      JSON.stringify({ error: { message: String((e && e.message) || e) } }),
+      { status: 503, headers: { "Content-Type": "application/json" } }));
   }
   return fetch(S.srv.replace(/\/$/, "") + path, opts);
 }
@@ -2670,7 +2650,7 @@ function prefetchHistCache(id, force){
         { headers: authHeaders() });
       if (!r || !r.ok) return;
       const d = await r.json();
-      const page = d.data || [];
+      const page = d.messages || d.data || [];
       if (!page.length) return;
       const now = histCache.get(id) || cur;
       if (now) rememberHist(id, mergeMsgs(now.msgs || [], page), now.more);
@@ -3992,7 +3972,7 @@ async function launchRun(ctx, sid, text, att){
     const data = await r.json();
     started = true;
     ctx.runId = data.run_id; saveRun(sid, data.run_id);
-    clearBusyMark(); claimRun(sid, data.run_id); bumpSessionRow(sid);
+    clearBusyMark(); bumpSessionRow(sid);
     await streamUntilDone(ctx, data.run_id, textEl, toolsEl, typingEl);
   } catch (e){
     if (!started){
@@ -4334,7 +4314,7 @@ async function lastAssistantText(){
     const r = await api(`/api/sessions/${encodeURIComponent(S.sessionId)}/messages`, { headers: authHeaders() });
     if (!r.ok) return "";
     const data = await r.json();
-    const arr = (data.data || []).filter(m => m.role === "assistant" && typeof m.content === "string" && m.content.trim());
+    const arr = (data.messages || data.data || []).filter(m => m.role === "assistant" && typeof m.content === "string" && m.content.trim());
     return arr.length ? arr[arr.length - 1].content : "";
   } catch { return ""; }
 }
@@ -4380,15 +4360,60 @@ function serverUnread(sid){
   if (d && Date.now() - d.at < 5000) return !!d.v;
   return UNREAD_SET.has(sid);
 }
-async function patchSessionJson(sid, body){
-  let sameOriginProxy = false;
-  try { sameOriginProxy = /^https?:$/.test(location.protocol) && location.origin !== new URL(S.srv).origin; } catch {}
-  const path = `/api/sessions/${encodeURIComponent(sid)}`;
-  const opts = { method: "PATCH", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(body) };
-  return sameOriginProxy ? await fetch(path, opts) : await api(path, opts);
+/* Изменения сессии на официальном REST — «с забором» версии: каждый PATCH/DELETE
+   обязан нести request_id + expected_revision (+ expected_generation для существующей),
+   иначе гейтвей отвечает 409 client_upgrade_required (защита от записи поверх чужой
+   правки). Снимок версии читаем из /mutation-snapshot прямо перед записью; при 409
+   revision_conflict — один повтор со свежим снимком. Ответ — {ok,status,data}. */
+async function sessionMutationIdentity(sid){
+  try {
+    const r = await api(`/api/sessions/${encodeURIComponent(sid)}/mutation-snapshot`, { headers: authHeaders() });
+    if (!r.ok) return null;
+    const d = await r.json();
+    if (!d || typeof d.runtime_revision !== "number") return null;
+    const uid = (typeof crypto !== "undefined" && crypto.randomUUID)
+      ? crypto.randomUUID() : (Date.now().toString(16) + "-" + Math.random().toString(16).slice(2));
+    const id = { request_id: uid, expected_revision: d.runtime_revision };
+    if (d.runtime_generation != null) id.expected_generation = d.runtime_generation;
+    return id;
+  } catch { return null; }
+}
+async function sessionWrite(sid, opts){
+  opts = opts || {};
+  const method = String(opts.method || "PATCH").toUpperCase();
+  const body = opts.body || null;
+  let lastErr = { ok: false, status: 0, data: null };
+  for (let attempt = 0; attempt < 2; attempt++){
+    const id = await sessionMutationIdentity(sid);
+    if (!id) return lastErr;
+    let path = `/api/sessions/${encodeURIComponent(sid)}`;
+    const fetchOpts = { method, headers: authHeaders() };
+    if (method === "DELETE"){
+      const q = new URLSearchParams();
+      for (const [k, v] of Object.entries(id)) if (v != null) q.set(k, String(v));
+      path += "?" + q.toString();
+    } else {
+      fetchOpts.headers = authHeaders({ "Content-Type": "application/json" });
+      fetchOpts.body = JSON.stringify(Object.assign({}, body || {}, id));
+    }
+    let sameOriginProxy = false;
+    try { sameOriginProxy = /^https?:$/.test(location.protocol) && location.origin !== new URL(S.srv).origin; } catch {}
+    let r = null;
+    try { r = sameOriginProxy ? await fetch(path, fetchOpts) : await api(path, fetchOpts); } catch { r = null; }
+    if (!r) return lastErr;
+    let data = null;
+    try { data = await r.json(); } catch {}
+    const res = { ok: !!r.ok, status: r.status || 0, data };
+    if (r.status === 409){
+      const detail = String((data && data.detail) || "");
+      if (/revision_conflict|stale_generation/.test(detail)){ lastErr = res; continue; }
+    }
+    return res;
+  }
+  return lastErr;
 }
 async function setSessionUnread(sid, unread, opts){
-  if (!sid || !S.key) return;
+  if (!sid) return;
   const want = !!unread;
   const d = UNREAD_DIRTY.get(sid);
   if (!(opts && opts.force) && d && d.v === want && Date.now() - d.at < 1000) return;
@@ -4399,7 +4424,7 @@ async function setSessionUnread(sid, unread, opts){
     const cur = UNREAD_DIRTY.get(sid);
     if (!cur || cur.v !== want) return;      /* состояние уже поменяли — старый запрос не нужен */
     let r = null;
-    try { r = await patchSessionJson(sid, { unread: want }); } catch {}
+    try { r = await sessionWrite(sid, { body: { unread: want } }); } catch {}
     if (r && r.ok){
       diagSend({ kind: "unread", sid: sid.slice(-8), want, ok: true, n, force: true });
       return;
@@ -4459,7 +4484,7 @@ function readStateSoon(){
    Сервер сам выводит unread из last_read_at vs last_active; PATCH true нужен только
    для никогда не открывавшихся сессий (last_read_at NULL). */
 function noteFinishedUnread(sid){
-  if (!sid || !S.key) return;
+  if (!sid) return;
   const check = async () => {
     try { await refreshReadState(); } catch { return; }
     if (!sid || UNREAD_SET.has(sid)) return;
@@ -4656,7 +4681,7 @@ function reapStaleRun(sid, ctx){
 }
 let reconcilingRuns = false;
 async function reconcileStaleRuns(activeIds){
-  if (!WS_API || WST.off || reconcilingRuns) return;
+  if (reconcilingRuns) return;
   reconcilingRuns = true;
   try {
     const active = activeIds instanceof Set ? activeIds : null;
@@ -4695,35 +4720,18 @@ async function restoreRuns(){
   }
 }
 
-/* ---------- что сейчас работает на других устройствах ----------
-   run_id живёт в localStorage только того устройства, где нажали «отправить»,
-   поэтому второе устройство само прогон не находит. Реестр — в serve.py:
-   GET /live отдаёт живые прогоны (клиент кладёт их туда после старта) и
-   аренды ходов из state.db, поэтому видны и ходы из Telegram, где run_id нет. */
-const LIVE_POLL_MS = 1500;
+/* ---------- «кто сейчас работает» ----------
+   Источник — сокет гейтвея (session.active_list) и события сессии: ходы с
+   других устройств и из Telegram видны без отдельного реестра /live. */
 const FINISH_GRACE_MS = 8000;
 /* сколько не верим серверной «занятости» после своего финиша (аренда снимается с задержкой) */
 const BUSY_SUPPRESS_MS = 120000;
-const LIST_POLL_MS = 4000;   /* /sessions отдаётся из кеша serve.py — можно чаще */
-let liveOff = false;
 let liveBusyEl = null;
 
 /* статика на телефоне может «подвиснуть» — не копим запросы в очередь */
 function liveTimeout(ms){
   try { return (typeof AbortSignal !== "undefined" && AbortSignal.timeout) ? AbortSignal.timeout(ms) : undefined; }
   catch { return undefined; }
-}
-
-/* копия в общий реестр: переживает закрытие/сон устройства, по ней подключается любое другое */
-async function claimRun(sid, runId){
-  if (!sid || !runId) return;
-  try {
-    await fetch(location.origin + "/live/claim", {
-      method: "POST", cache: "no-store", signal: liveTimeout(2500),
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ run_id: runId, session_id: sid })
-    });
-  } catch {}
 }
 
 /* Точки «работает» всегда внутри пузыря. Отдельный пузырь с одними точками владелец
@@ -4801,61 +4809,6 @@ function showPendingTyping(sid){
   pendingTypingEl = wrap; pendingTypingSid = sid;
   if (S.stick) follow();
 }
-async function syncLive(){
-  if (liveOff || !S.key || document.visibilityState !== "visible") return;
-  let d;
-  try {
-    const r = await fetch(location.origin + "/live", { cache: "no-store", signal: liveTimeout(2500) });
-    /* открыли не через serve.py (другой порт/хост) — фичи нет, зря не дёргаем */
-    if (r.status === 404 || r.status === 403){ liveOff = true; return; }
-    if (!r.ok) return;
-    d = await r.json();
-  } catch { return; }
-
-  const runs = Array.isArray(d && d.runs) ? d.runs : [];
-  const busy = new Set((Array.isArray(d && d.busy) ? d.busy : [])
-    .map(b => String((b && b.session_id) || "")).filter(Boolean));
-  /* аренда хода на сервере снимается с задержкой до полуминуты: после своего прогона
-     не считаем сессию занятой, иначе на готовом ответе висят точки и жёлтая точка в списке */
-  for (const id of [...busy]){
-    if (Date.now() - (S.finishedAt.get(id) || 0) < BUSY_SUPPRESS_MS) busy.delete(id);
-  }
-  const prev = S.busyPrev || new Set();
-  let changed = busy.size !== prev.size;
-  if (!changed) for (const id of busy){ if (!prev.has(id)){ changed = true; break; } }
-  S.busy = busy;
-
-  /* чужой прогон подхватываем тем же attachRun, что и после блокировки экрана */
-  for (const it of runs){
-    const sid = String((it && it.session_id) || "");
-    const rid = String((it && it.run_id) || "");
-    if (sid && rid && !S.runs.has(sid) && !S.attaching.has(sid)) attachRun(sid, rid);
-  }
-
-  /* ход закончился, а мы его не стримили — в базе уже новый текст, перечитываем */
-  const cur = S.sessionId;
-  if (cur && prev.has(cur) && !busy.has(cur) && !S.runs.has(cur)){
-    clearBusyMark();
-    /* не перерисовываем, если человек пишет или приложил фото:
-       loadSession сбросил бы вложение и позицию в ленте */
-    /* свой прогон только что закончился — его текст и чипы уже на экране,
-       полная перерисовка даёт моргание. Ждём FINISH_GRACE_MS и не трогаем. */
-    const fresh = Date.now() - (S.finishedAt.get(cur) || 0) < FINISH_GRACE_MS;
-    if (!pending && !getText() && !fresh) loadSession(cur, { silent: true });
-  }
-  S.busyPrev = busy;
-  syncBusyMark(prev);
-  updateSendButton();
-  if (listShown()){
-    /* точки перекрашиваем на каждом опросе (дешёво), тяжёлый список — реже:
-       /api/sessions?limit=120 стоит ~1,2 с на сервере (замер), каждые 10 с — постоянная нагрузка */
-    refreshDots();
-    if (changed || Date.now() - (S.listAt || 0) > LIST_POLL_MS) loadSessionList();
-  } else if (changed) {
-    refreshDots();
-  }
-}
-
 /* Виден ли список: на телефоне — открытая шторка, на десктопе — постоянная колонка.
    Раньше проверяли только класс .open, и на компе список не обновлялся никогда. */
 function listShown(){
@@ -4994,33 +4947,21 @@ async function commitRename(){
   renameSaving = true;
   inp.disabled = true;
   try {
-    /* PATCH идёт через свой origin (serve.py проксирует в API): api_server в CORS
-       разрешает только GET/POST/DELETE, и кросс-доменный PATCH из Safari падал
-       на preflight с «Load failed». Если клиент открыт с того же адреса, что и API
-       (или не по http), шлём напрямую. */
-    let sameOriginProxy = false;
-    try { sameOriginProxy = /^https?:$/.test(location.protocol) && location.origin !== new URL(S.srv).origin; } catch {}
-    const renamePath = `/api/sessions/${encodeURIComponent(sid)}`;
-    const renameOpts = {
-      method: "PATCH",
-      headers: authHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ title: t })
-    };
-    const r = sameOriginProxy ? await fetch(renamePath, renameOpts) : await api(renamePath, renameOpts);
-    if (!r.ok){
-      let msg = "HTTP " + r.status;
-      try {
-        const d = await r.json();
-        const er = d && d.error;
-        msg = (er && (er.message || er.code)) || (typeof er === "string" ? er : "") || (d && d.message) || msg;
-      } catch {}
+    /* PATCH — через официальный REST с «забором» версии (sessionWrite). */
+    const r = await sessionWrite(sid, { body: { title: t } });
+    if (!r || !r.ok){
+      let msg = (r && r.status) ? ("HTTP " + r.status) : "нет связи";
+      const d = r && r.data;
+      const er = d && d.error;
+      const det = d && typeof d.detail === "string" ? d.detail : "";
+      msg = (er && (er.message || er.code)) || (typeof er === "string" ? er : "") || det || msg;
       toast("Не удалось переименовать: " + msg);
       inp.disabled = false;
       return;
     }
     let saved = t;
     try {
-      const d = await r.json(); const s = d && (d.session || d);
+      const d = r.data; const s = d && (d.session || d);
       if (s && typeof s.title === "string" && s.title) saved = s.title;
     } catch {}
     applyTitleLocal(sid, saved);
@@ -5257,7 +5198,7 @@ async function loadSessionNow(id, opts){
   /* поток сессии — и для «чужого» хода: подписываемся на открытый чат (идемпотентно;
      старые api_* гейтвей не резюмит — тихо игнорируем, у них остаётся список/откат) */
   let resumeP = null, resumePayload = null;
-  if (WS_API && !WST.off && (!silent || WST.up || forceResume)){
+  if (WS_API && (!silent || WST.up || forceResume)){
     /* не ждём бесконечно: сокет/ответ завис — через 5 с рисуем историю без resume */
     resumeP = Promise.race([
       wsSub(id, !silent || forceResume).catch(() => null),
@@ -5291,7 +5232,7 @@ async function loadSessionNow(id, opts){
     const knownRun = knownRunFresh(id);
     /* только что закончившийся у нас ход не считается «в работе», даже если busy/resume ещё не обновились */
     const recentFinish = Date.now() - (S.finishedAt.get(id) || 0) < BUSY_SUPPRESS_MS;
-    const waitLive = WS_API && !WST.off && !recentFinish
+    const waitLive = !recentFinish
       && ((S.busy && S.busy.has(id)) || knownRun)
       && (!liveHere || liveHere.done);
     if (cached && cached.msgs && cached.msgs.length && (!waitLive || booting)){
@@ -5410,7 +5351,7 @@ async function loadSessionNow(id, opts){
       if (hardOpen){ log.innerHTML = ""; logOwner = null; }
     } else {
       const data = await r.json();
-      let page = data.data || [];
+      let page = data.messages || data.data || [];
       const pg = data.pagination || {};
       let more = (typeof pg.has_more === "boolean") ? pg.has_more
         : (page.length > 0 && page.length >= pageSize);
@@ -5427,7 +5368,7 @@ async function loadSessionNow(id, opts){
           const ro = await api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${HIST_PAGE}&offset=${rawGot}&order=latest&include_compacted=1`, { headers: authHeaders() });
           if (!ro || !ro.ok) break;
           const dO = await ro.json();
-          const older = dO.data || [];
+          const older = dO.messages || dO.data || [];
           if (!older.length){ more = false; break; }
           page = older.concat(page);
           rawGot += older.length;
@@ -5627,7 +5568,7 @@ async function loadOlder(){
         { headers: authHeaders() });
       if (!r.ok){ toast("Раньше: HTTP " + r.status); break; }
       const d = await r.json();
-      const page = d.data || [];
+      const page = d.messages || d.data || [];
       if (!page.length){ more = false; break; }
       const seen = new Set(histMsgs.map(msgKey));
       const older = page.filter(m => !seen.has(msgKey(m)));
@@ -5656,8 +5597,8 @@ async function deleteCurrent(){
   if (!oldSid) return;
   if (!confirm("Удалить чат «" + $("h-title").textContent + "»? Действие необратимо.")) return;
   try {
-    const r = await api(`/api/sessions/${encodeURIComponent(oldSid)}`, { method: "DELETE", headers: authHeaders() });
-    if (!r.ok && r.status !== 404){ toast("Удаление: HTTP " + r.status); return; }
+    const r = await sessionWrite(oldSid, { method: "DELETE" });
+    if (!r.ok && r.status !== 404 && r.status !== 410){ toast("Удаление: HTTP " + (r.status || "нет связи")); return; }
     /* строку убираем из списка сразу (схлопывается), не дожидаясь sessions.changed:
        иначе кэш списка успевает её вернуть и анимация срывается */
     dropSessionRow(oldSid);
@@ -5667,7 +5608,8 @@ async function deleteCurrent(){
     try {
       const lr = await api("/api/sessions?limit=60", { headers: authHeaders() });
       if (lr.ok){
-        next = (await lr.json()).data.find(x => !HIDDEN_SOURCES.has(String(x.source || "").toLowerCase()));
+        const ld = await lr.json();
+        next = (ld.sessions || ld.data || []).find(x => !HIDDEN_SOURCES.has(String(x.source || "").toLowerCase()));
       }
     } catch {}
     if (next) await loadSession(next.id); else await newSession();
@@ -5866,6 +5808,13 @@ document.addEventListener("keydown", (e) => {
 });
 
 const HIDDEN_SOURCES = new Set(["cron", "subagent", "webhook", "msgraph_webhook", "kanban", "relay", "scheduler"]);
+/* Список сессий — официальная ручка /api/sessions на слушателе гейтвея (9120):
+   лимит <=100 (валидация FastAPI), min_messages=1 убирает пустые «новые чаты»,
+   archived=exclude — без архива (их нет в списке), order=recent — по последней
+   активности, exclude_sources — служебные источники отсекаются на сервере, а не
+   клиентом (раньше из 200 строк половину съедали кроны до клиентского фильтра). */
+const SESSIONS_LIST_QUERY = "limit=100&offset=0&min_messages=1&archived=exclude&order=recent"
+  + "&exclude_sources=" + encodeURIComponent("cron,subagent,webhook,msgraph_webhook,kanban,relay,scheduler");
 /* Кеш списка больше не в localStorage: его держит наша статика (GET /sessions) —
    сервер сам обновляет /api/sessions в фоне и отдаёт готовый JSON за миллисекунды.
    Один источник правды, поэтому список не расходится между устройствами. */
@@ -5976,16 +5925,16 @@ function wsRow(s){
   };
 }
 async function fetchSessions(){
-  if (WS_API && WST.up && !WST.off){
+  if (WST.up){
     /* ещё свежо (полный список моложе WS_FULL_GAP_MS) — отдаём кеш, сервер не дёргаем */
     if (fullRows && Date.now() - wsFullAt < WS_FULL_GAP_MS){
       return { ok: true, data: { data: fullRows } };
     }
     try {
-      const r = await api("/api/sessions?limit=200", { headers: authHeaders() });
+      const r = await api("/api/sessions?" + SESSIONS_LIST_QUERY, { headers: authHeaders() });
       if (!r.ok) return { ok: false, status: r.status };
       const d = await r.json();
-      const rows = (d.data || []).map(wsRow);
+      const rows = (d.sessions || d.data || []).map(wsRow);
       fullRows = rows; wsFullAt = Date.now();
       return { ok: true, data: { data: rows } };
     } catch {}
@@ -6002,9 +5951,10 @@ async function fetchSessions(){
   } catch {}
   /* открыли не через serve.py (или его кеш пуст) — идём в API напрямую */
   try {
-    const r = await api("/api/sessions?limit=120", { headers: authHeaders() });
+    const r = await api("/api/sessions?" + SESSIONS_LIST_QUERY, { headers: authHeaders() });
     if (!r.ok) return { ok: false, status: r.status };
-    return { ok: true, data: await r.json() };
+    const d = await r.json();
+    return { ok: true, data: { data: (d.sessions || d.data || []).map(wsRow) } };
   } catch (e){ return { ok: false, error: e.message }; }
 }
 
@@ -6439,7 +6389,7 @@ function renderProjectEdit(pid){
   $("pe-save").addEventListener("click", async () => {
     const name = String($("pe-name").value || "").trim();
     if (!name){ toast("Название не может быть пустым"); return; }
-    if (!(WS_API && WST.up && !WST.off)){
+    if (!WST.up){
       toast("Сохранение проекта доступно только через сокет гейтвея");
       return;
     }
@@ -6618,7 +6568,7 @@ async function loadSessionList(){
     }
     const rows = buildListViewRows(res.data.data || []);
     S.listAt = Date.now();
-    if (WS_API && WST.up && !WST.off) wsActiveSoon();   /* «в работе» — дешёвый active_list */
+    if (WST.up) wsActiveSoon();   /* «в работе» — дешёвый active_list */
     await drawListView(rows);
   } catch (e){
     S.listAt = Date.now();
@@ -6982,11 +6932,11 @@ $("btn-close-drawer").addEventListener("click", closeDrawer);
 /* ---------- старт ---------- */
 const SETUP_HTML = `
   <h1>Подключение</h1>
-  <p>Адрес и ключ api_server. Хранятся только в этом браузере.</p>
-  <input id="srv" placeholder="http://192.168.1.10:8642" inputmode="url" autocapitalize="off" autocomplete="off">
+  <p>Адрес serve.py (проксирует в гейтвей). Хранится только в этом браузере.</p>
+  <input id="srv" placeholder="http://192.168.1.10:8080" inputmode="url" autocapitalize="off" autocomplete="off">
   <input id="key" placeholder="API-ключ" autocomplete="off" autocapitalize="off">
   <button class="act primary" id="btn-connect">Подключиться</button>
-  <div class="hint">Ключ — <b>API_SERVER_KEY</b> из <b>~/.hermes/.env</b> на сервере, порт 8642.</div>`;
+  <div class="hint">Токен сессии гейтвея подставляет serve.py — ключ в браузере больше не нужен.</div>`;
 
 function showSetup(canCancel){
   const box = $("setup");
@@ -7000,7 +6950,7 @@ function showSetup(canCancel){
   $("key").value = S.key || "";
   $("btn-connect").addEventListener("click", () => {
     S.srv = $("srv").value.trim(); S.key = $("key").value.trim();
-    if (!S.srv || !S.key){ toast("Нужны и адрес, и ключ"); return; }
+    if (!S.srv){ toast("Нужен адрес сервера"); return; }
     localStorage.setItem(LS.srv, S.srv); localStorage.setItem(LS.key, S.key);
     location.reload();
   });
@@ -7014,20 +6964,18 @@ async function lastActiveSession(){
       const r = await api("/api/sessions?limit=30", { headers: authHeaders() });
       if (r.ok){
         const d = await r.json();
-        const rows = (d.data || []).filter(s => !HIDDEN_SOURCES.has(String(s.source || "").toLowerCase()));
+        const rows = (d.sessions || d.data || []).filter(s => !HIDDEN_SOURCES.has(String(s.source || "").toLowerCase()));
         /* пустые (0 сообщений) — в последнюю очередь: это брошенные «новые чаты» */
         const full = rows.filter(s => (s.message_count || 0) > 0);
         const pool = full.length ? full : rows;
-        const web = pool.find(s => String(s.source || "").toLowerCase() === "api_server");
-        if (web || pool[0]) return web || pool[0];
+        if (pool[0]) return pool[0];
       }
     } catch {}
     await new Promise(res => setTimeout(res, 500));
   }
   /* сервер не ответил — открываем последнюю из кеша, но новый чат НЕ создаём */
   const cached = cachedRows().filter(s => (s.message_count || 0) > 0);
-  const webc = cached.find(s => String(s.source || "").toLowerCase() === "api_server");
-  return webc || cached[0] || null;
+  return cached[0] || null;
 }
 
 async function autoLogin(){
@@ -7035,9 +6983,17 @@ async function autoLogin(){
     const r = await fetch("session.json", { cache: "no-store" });
     if (!r.ok) return false;
     const d = await r.json();
-    if (!d || !d.key) return false;
+    if (!d) return false;
+    if (d.same_origin){
+      /* Официальный транспорт: свой origin. serve.py проксирует /api/* и /ws в
+         гейтвей (вебапп :9120, токен сессии на сервере) — ключа в браузере нет. */
+      S.srv = location.origin; S.key = "";
+      localStorage.setItem(LS.srv, S.srv); localStorage.removeItem(LS.key);
+      return true;
+    }
+    if (!d.key) return false;
     S.key = d.key;
-    S.srv = `${location.protocol}//${location.hostname}:${d.port || 8642}`;
+    S.srv = `${location.protocol}//${location.hostname}:${d.port || 9120}`;
     localStorage.setItem(LS.key, S.key);
     localStorage.setItem(LS.srv, S.srv);
     return true;
@@ -7066,15 +7022,14 @@ async function boot(){
      (ход уже идёт, а мы ещё не знаем), потом resume подхватывал ход и перерисовывал ленту
      второй раз через ~2 с — это и было «моргание после открытия страницы», а индикатор
      «печатает» появлялся только со вторым рендером */
-  if (WS_API) wsConnect();
+  wsConnect();
   if (qs.get("srv")){ S.srv = qs.get("srv"); localStorage.setItem(LS.srv, S.srv); }
   if (qs.get("key")){ S.key = qs.get("key"); localStorage.setItem(LS.key, S.key); }
 
-  /* ключ можно не вводить: статика отдаёт его сама, но только запросам из локальной сети */
-  if (!S.key || !S.srv){
-    const ok = await autoLogin();
-    if (!ok){ showSetup(); return; }
-  }
+  /* подключение отдаёт своя статика (только локальной сети): свой origin + прокси в гейтвей.
+     Зовём всегда — на устройствах в localStorage мог остаться старый адрес api_server и ключ. */
+  const autoOk = await autoLogin();
+  if (!autoOk && (!S.key || !S.srv)){ showSetup(); return; }
   $("setup").hidden = true; $("composer").hidden = false;
   /* убираем поля настроек из DOM: лишние focusable-поля заставляют iOS рисовать
      стрелки ‹ › в полоске над клавиатурой; вернуть экран можно долгим тапом по названию */
@@ -7090,7 +7045,7 @@ async function boot(){
   const conn = await checkApi();
   if (conn !== "ok"){
     toast(conn === "auth"
-      ? "Ключ не принят сервером — проверь API_SERVER_KEY в ~/.hermes/.env"
+      ? "Сервер не принял запрос — проверь serve.py и токен сессии гейтвея"
       : "Сервер недоступен: " + S.srv, 6000);
     showSetup();
     return;
@@ -7117,19 +7072,17 @@ async function boot(){
   }
   /* сокет гейтвея поднимаем ДО загрузки чата: resume придёт раньше истории и живой
      пузырь/«печатает» появятся в первом же кадре, а не через секунду после пустого экрана */
-  if (WS_API) wsConnect();
+  wsConnect();
   if (target){
     restoreDraft(target);   /* черновик с прошлого визита (localStorage), если был */
     await loadSession(target);
   } else await newSession();
   booting = false;
   restoreRuns();
-  /* список и «в работе»: в WS-режиме — по сокету (session.list + события sessions.changed),
-     опрос /live и /sessions остался только для REST-режима (?api=1) и как откат при мёртвом сокете */
-  if (!WS_API) startLegacyPolls();
+  /* список и «в работе» — по сокету (session.list + события sessions.changed) */
   /* бэкап статусов «в работе» раз в 30 с (как у официала: события + редкий опрос active_list) */
-  if (WS_API) setInterval(() => {
-    if (document.visibilityState === "visible" && WST.up && !WST.off) wsActiveSync();
+  setInterval(() => {
+    if (document.visibilityState === "visible" && WST.up) wsActiveSync();
   }, 30000);
   refreshReadState();
   setInterval(() => { if (document.visibilityState === "visible") refreshReadState(); }, 6000);
@@ -7144,15 +7097,14 @@ async function boot(){
       const hb = hiddenBase; hiddenBase = null;
       restoreRuns();
       reconcileStaleRuns();
-      if (WS_API && S.sessionId){
+      if (S.sessionId){
         const c = S.runs.get(S.sessionId);
         if (c && !c.done) wsCatchUpRun(c);   /* догоняем события, пропущенные пока вкладка спала */
         if (c && !c.done) revealPendingChips(c);   /* .pend-чипы — сразу при возврате, без ожидания REST */
       }
-      if (!WS_API || WST.off) syncLive();
       /* вернулись из фона: висящий поток переустанавливаем */
       kickRuns(true);
-      if (WS_API && WST.up){ wsFullAt = 0; loadSessionList(); wsActiveSoon(); }   /* сокет мог отстать за время сна */
+      if (WST.up){ wsFullAt = 0; loadSessionList(); wsActiveSoon(); }   /* сокет мог отстать за время сна */
       else refreshListIfOpen();
       /* Открытый чат ВСЕГДА перечитываем после возврата из фона. Раньше делали это только
          если у нас уже был живой ctx — а если ход/сообщение пришли, пока вкладка спала
@@ -7163,7 +7115,7 @@ async function boot(){
         const visSid = S.sessionId;
         const visHb = (hb && hb.sid === visSid) ? hb : null;
         if (visHb) RESUME_UNREAD_HOLD.add(visSid);
-        const loadP = loadSession(visSid, { silent: true, forceResume: !!WS_API,
+        const loadP = loadSession(visSid, { silent: true, forceResume: true,
           revealFinal: visHb ? visHb : null });
         if (visHb){
           Promise.resolve(loadP).then(() => {

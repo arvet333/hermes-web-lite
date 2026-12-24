@@ -1794,3 +1794,28 @@ ctx; тулкол сразу fresh), 93 (syncBubbleNode не обрывает `.
   прогонов «Новый чат → клик по реальной сессии» — уходящая строка всё время первый
   ребёнок (top 66–68 px), высота плавно 39→…→0 за ~380–430 мс, maxDrop ≤5 px/кадр,
   принудительная перерисовка на 130 мс не меняет картину; ошибок JS нет. 615 ok.
+
+## ver 169: официальный транспорт целиком (token-mode), api_server и ?api=1 удалены (24.12)
+
+- Гейтвей: `HERMES_DASHBOARD_SESSION_TOKEN=file:~/.hermes/webapp_session_token` в юните
+  (drop-in `hermes-gateway.service.d/session-token.conf`); `/api/status` показывает
+  `auth_providers: [basic, session-token]`. REST на :9120 — `Authorization: Bearer <токен>`,
+  WS — `/api/ws?token=<токен>` (без сабпротокола; с `hermes-gateway-v1` браузер отклонит
+  ответ без Sec-WebSocket-Protocol).
+- serve.py — свой origin: `/api/*` (GET/POST/PATCH/DELETE) проксирует в `127.0.0.1:9120`
+  с токеном (ETag/304 пробрасывает), `/ws` — мост с одноразовым тикетом (как раньше).
+  `/session.json` → `{same_origin: true}`. `/live`, `/live/claim`, `read_key`, api_server
+  (:8642) из serve.py убраны; кеш `/sessions` берёт `/api/profiles/sessions?profile=default`.
+- Список: `/api/sessions?limit=100&offset=0&min_messages=1&archived=exclude&order=recent&exclude_sources=…`
+  (у :9120 лимит ≤100, иначе 422). Ответ `{sessions,total,…}` (а не `data`), есть `unread`/`last_read_at`.
+- История: `/api/sessions/{id}/messages` → `{session_id, profile, messages, pagination}` (ключ `messages`).
+  Деталь `/api/sessions/{id}` — плоский объект (без `session`).
+- Записи: PATCH/DELETE требуют «забор» версии — `GET /api/sessions/{id}/mutation-snapshot`
+  → `request_id` (uuid) + `expected_revision` (+ `expected_generation`); без него 409
+  `client_upgrade_required`, при устаревшей ревизии 409 `revision_conflict` (клиент: sessionWrite,
+  1 повтор). DELETE — те же поля в query string; удалённая/отсутствующая — идемпотентно 200/404.
+- Клиент: `?api=1`, `WS_API`-развилка, откат WS→REST `/v1/runs`, `/live`-поллинг (`syncLive`)
+  и `claimRun` удалены; `/v1/runs*` остался только как внутренний shim `wsApi` над RPC
+  (prompt.submit, prompt.receipt, session.interrupt/steer, events.since). `WS_API` = наличие WebSocket.
+- Тесты: фейковый сервер отдаёт официальные формы и fencing; 618 ok (сценарии с REST-прогоном
+  s2/s6/s48/s85 переведены на фейковый гейтвей, s3/s7/s11 удалены как легаси).
