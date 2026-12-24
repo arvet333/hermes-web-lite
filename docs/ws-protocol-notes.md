@@ -1848,3 +1848,19 @@ ctx; тулкол сразу fresh), 93 (syncBubbleNode не обрывает `.
   получает метку; старые RESUME_UNREAD_HOLD/KEEP и опрос `/read-state` 6с удалены.
 - Тесты: фейк отдаёт `withU` (unread/last_read_at) в списке/детали/патче; s54/s71/s79
   переписаны под новую семантику; новый s99 — сжатие (lineage) сохраняет точку/PATCH.
+
+## ver 171: история как у официала (120 / tool_preview_chars / before_cursor)
+
+- Первая страница: `limit=120&order=latest&include_compacted=1&tool_preview_chars=2048`
+  (HIST_OPEN=120, HISTORY_WINDOW_LIMIT официала; обрезка длинных tool-выводов 2КБ).
+- Догрузка старых: `before_cursor=<pagination.next_cursor>&include_compacted=1&tool_preview_chars=2048`
+  без `offset`/`order`; `has_more` и следующий курсор — из `pagination` (offset остаётся
+  только фолбэком для старого бэкенда и для случая обрезки окна по HIST_RENDER=60:
+  если строки обрезали по видимым пузырям, курсор на границе уже не совпадает —
+  histCursor сбрасывается, догрузка идёт по offset, чтобы не пропустить дыру).
+- histCursor хранится в histCache (возврат в чат продолжает с правильного места);
+  prefetchHistCache тоже с preview и курсором.
+- Раскрытие длинного tool-вывода по клику НЕ делаем (у нас чипы только у свежего
+  сообщения, полные тела старых тулколов не нужны) — сознательное отличие от официала.
+- Тест s100: параметры первого запроса, 120 строк, курсор, догрузка строго по before_cursor;
+  s72 обновлён на limit=120. Полный прогон: 634 ok, 1 fail (s72) → после правки ожидания ok.

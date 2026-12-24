@@ -461,7 +461,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 170";
+const BUILD = "v: 171";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || (/^https?:$/.test(location.protocol) ? location.origin : "http://127.0.0.1:8080"),
@@ -2657,27 +2657,28 @@ function prefetchHistCache(id, force){
     if (!cur && !force) return;
     try {
       const lim = HIST_OPEN;   /* фиксированное окно — не растёт от длины кэша */
-      const r = await api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${lim}&order=latest&include_compacted=1`,
+      const r = await api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${lim}&order=latest&include_compacted=1&tool_preview_chars=${HIST_TOOL_PREVIEW}`,
         { headers: authHeaders() });
       if (!r || !r.ok) return;
       const d = await r.json();
       const page = d.messages || d.data || [];
       if (!page.length) return;
+      const pg = d.pagination || {};
+      const cur2 = (typeof pg.next_cursor === "string") ? pg.next_cursor : "";
       const now = histCache.get(id) || cur;
-      if (now) rememberHist(id, mergeMsgs(now.msgs || [], page), now.more);
+      if (now) rememberHist(id, mergeMsgs(now.msgs || [], page), now.more, now.cursor || cur2);
       else {
-        const pg = d.pagination || {};
         const more = (typeof pg.has_more === "boolean") ? pg.has_more : (page.length >= lim);
-        rememberHist(id, page, more);
+        rememberHist(id, page, more, cur2);
       }
     } catch {}
   }, 120));
 }
-function rememberHist(sid, msgs, more){
+function rememberHist(sid, msgs, more, cursor){
   if (!sid || !msgs || !msgs.length) return;
   try {
     histCache.delete(sid);
-    histCache.set(sid, { msgs: msgs.slice(), more: !!more });
+    histCache.set(sid, { msgs: msgs.slice(), more: !!more, cursor: cursor || "" });
   } catch {}
   while (histCache.size > 10){
     const k = histCache.keys().next().value;
@@ -5116,7 +5117,8 @@ const loadAgainOpts = new Map();
    Открытие: ОДИН запрос на HIST_OPEN строк (быстро), но если в нём больше HIST_RENDER
    видимых пузырей — старые отрезаем, их доберёт автодогрузка у верха (по HIST_PAGE строк
    за запрос, пока не наберётся ~HIST_VISIBLE пузырей). Кнопки «Показать раньше» нет. */
-const HIST_OPEN = 100;     /* строк в первом запросе при открытии чата */
+const HIST_OPEN = 120;     /* строк в первом запросе при открытии чата (как HISTORY_WINDOW_LIMIT официала) */
+const HIST_TOOL_PREVIEW = 2048;   /* tool_preview_chars: длинные выдачи инструментов приходят превью 2КБ */
 const HIST_RENDER = 60;    /* больше стольких пузырей сразу не рисуем */
 const HIST_PAGE = 60;      /* строк за один запрос автодогрузки */
 const HIST_VISIBLE = 30;   /* видимых пузырей добираем за раз */
@@ -5157,6 +5159,7 @@ const msgKey = (m) => {
 let histMsgs = [];       /* загруженные сообщения текущей сессии, по возрастанию */
 let histMore = false;    /* выше есть ещё страницы */
 let histSid = "";        /* для какой сессии накоплено */
+let histCursor = "";     /* официальный next_cursor для догрузки старых страниц */
 let histBusy = false;
 let renderAnchor = 0;    /* px от низа ленты до верха окна — не прыгать при подгрузке */
 
@@ -5301,7 +5304,7 @@ async function loadSessionNow(id, opts){
          чат с идущим ходом в кэше мог оказаться дубль своего сообщения (local+сервер),
          который потом исчезал на свежей истории = моргание */
       histMsgs = mergeLocalPendingUsers(id, cached.msgs.slice());
-      histSid = id; histMore = !!cached.more;
+      histSid = id; histMore = !!cached.more; histCursor = cached.cursor || "";
       renderHistory(histMsgs, false, histMore, "cache");
       cachePaintAt.set(id, Date.now());
       histSig[id] = histSigFor(id, histMsgs);
@@ -5369,7 +5372,7 @@ async function loadSessionNow(id, opts){
         }
       } catch {}
     }).catch(() => {});
-    const r = await api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${pageSize}&order=latest&include_compacted=1`, { headers: authHeaders() }).catch(() => null);
+    const r = await api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${pageSize}&order=latest&include_compacted=1&tool_preview_chars=${HIST_TOOL_PREVIEW}`, { headers: authHeaders() }).catch(() => null);
     /* Не держим пустой экран, если session.resume тормозит (локальная сессия/занятый гейтвей:
        по логам resume задерживал первую отрисовку на 2–3 с при уже готовой истории). Ждём
        resume короткое окно; если не успел — рисуем историю, а живой пузырь/подсказки
@@ -5414,8 +5417,9 @@ async function loadSessionNow(id, opts){
       const data = await r.json();
       let page = data.messages || data.data || [];
       const pg = data.pagination || {};
+      let cur = (typeof pg.next_cursor === "string") ? pg.next_cursor : "";
       let more = (typeof pg.has_more === "boolean") ? pg.has_more
-        : (page.length > 0 && page.length >= pageSize);
+        : (cur ? true : (page.length > 0 && page.length >= pageSize));
       /* Длинный ход с кучей тулколов вытесняет из свежих 100 строк сообщение
          пользователя, которым этот ход начат (одна пара assistant+tool = 2 строки).
          Догружаем предыдущие страницы ДО отрисовки, пока не увидим сообщения
@@ -5426,7 +5430,10 @@ async function loadSessionNow(id, opts){
       const cntVis = () => page.reduce((n, m) => n + (visibleRow(m) ? 1 : 0), 0);
       while (more && extraPg++ < 4 && (cntUsers() < 2 || cntVis() < 4)){
         try {
-          const ro = await api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=${HIST_PAGE}&offset=${rawGot}&order=latest&include_compacted=1`, { headers: authHeaders() });
+          const qO = cur
+            ? `limit=${HIST_PAGE}&before_cursor=${encodeURIComponent(cur)}&include_compacted=1&tool_preview_chars=${HIST_TOOL_PREVIEW}`
+            : `limit=${HIST_PAGE}&offset=${rawGot}&order=latest&include_compacted=1&tool_preview_chars=${HIST_TOOL_PREVIEW}`;
+          const ro = await api(`/api/sessions/${encodeURIComponent(id)}/messages?${qO}`, { headers: authHeaders() });
           if (!ro || !ro.ok) break;
           const dO = await ro.json();
           const older = dO.messages || dO.data || [];
@@ -5434,25 +5441,27 @@ async function loadSessionNow(id, opts){
           page = older.concat(page);
           rawGot += older.length;
           const pgo = dO.pagination || {};
-          more = (typeof pgo.has_more === "boolean") ? pgo.has_more : (older.length >= HIST_PAGE);
+          cur = (typeof pgo.next_cursor === "string") ? pgo.next_cursor : "";
+          more = (typeof pgo.has_more === "boolean") ? pgo.has_more : (cur ? true : (older.length >= HIST_PAGE));
         } catch { break; }
       }
       /* пока грузили, пользователь уже ушёл в другой чат — не рисуем чужую ленту
          поверх открытой (гонка тихих перечиток при переключении = мигание) */
       if (S.sessionId !== id){
-        if (silent) rememberHist(id, page, more && page.length > 0);
+        if (silent) rememberHist(id, page, more && page.length > 0, cur);
         return;
       }
       if (id === S.sessionId) ensureCurrentRead();   /* чат виден — снимаем серверный unread */
       /* болтливый чат (мало тул-колов): в 100 строках может быть >60 пузырей — старые
          отрезаем, их доберёт автодогрузка; смещение потом считается от histMsgs.length */
+      let trimmed = false;
       if (page.filter(visibleRow).length > HIST_RENDER){
         let vis = 0, cut = 0;
         for (let i = page.length - 1; i >= 0; i--){
           if (visibleRow(page[i])) vis++;
           if (vis > HIST_RENDER){ cut = i + 1; break; }
         }
-        if (cut > 0){ page = page.slice(cut); more = true; }
+        if (cut > 0){ page = page.slice(cut); more = true; trimmed = true; }
       }
       /* на переключении в уже открывавшийся чат histMsgs уже из кэша (histSid===id):
          сливаем со свежей страницей, а не заменяем — иначе догруженные старые страницы
@@ -5461,6 +5470,9 @@ async function loadSessionNow(id, opts){
       histMsgs = keepOld ? mergeMsgs(histMsgs, page) : page;
       histMsgs = mergeLocalPendingUsers(id, histMsgs);
       histSid = id;
+      /* если строки обрезали по видимым пузырям, курсор на границе страницы больше
+         не совпадает с обрезом — догружаем по offset, иначе пропустим дыру */
+      histCursor = trimmed ? "" : cur;
       histMore = more && page.length > 0;
       /* (A/B) ход уже идёт (resume: running+pending) — заводим живой пузырь ДО отрисовки
          истории: тогда история спрячет строки этого хода, а живой пузырь покажет их
@@ -5622,22 +5634,27 @@ async function loadOlder(){
   histBusy = true;
   try {
     let more = histMore, added = 0, guard = 0, gotAny = false;
+    let cur = histCursor;
     while (more && added < HIST_VISIBLE && guard++ < 8){
-      const offset = histMsgs.length;
-      const r = await api(`/api/sessions/${encodeURIComponent(sid)}/messages?limit=${HIST_PAGE}&offset=${offset}&order=latest&include_compacted=1`,
-        { headers: authHeaders() });
+      const q = cur
+        ? `limit=${HIST_PAGE}&before_cursor=${encodeURIComponent(cur)}&include_compacted=1&tool_preview_chars=${HIST_TOOL_PREVIEW}`
+        : `limit=${HIST_PAGE}&offset=${histMsgs.length}&order=latest&include_compacted=1&tool_preview_chars=${HIST_TOOL_PREVIEW}`;
+      const r = await api(`/api/sessions/${encodeURIComponent(sid)}/messages?${q}`, { headers: authHeaders() });
       if (!r.ok){ toast("Раньше: HTTP " + r.status); break; }
       const d = await r.json();
       const page = d.messages || d.data || [];
       if (!page.length){ more = false; break; }
+      const pgo = d.pagination || {};
       const seen = new Set(histMsgs.map(msgKey));
       const older = page.filter(m => !seen.has(msgKey(m)));
-      more = page.length >= HIST_PAGE;
-      if (!older.length) break;
+      cur = (typeof pgo.next_cursor === "string") ? pgo.next_cursor : "";
+      more = (typeof pgo.has_more === "boolean") ? pgo.has_more : (cur ? true : page.length >= HIST_PAGE);
+      if (!older.length){ if (!cur) break; else continue; }
       histMsgs = older.concat(histMsgs);
       added += older.filter(visibleRow).length;
       gotAny = true;
     }
+    histCursor = cur;
     histMore = more && histMsgs.length > 0;
     if (gotAny){
       histSig[sid] = histSigFor(sid, histMsgs);

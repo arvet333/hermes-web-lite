@@ -121,11 +121,33 @@ function makeServer() {
       const inc = u.searchParams.get("include_compacted") === "1";
       const all = (S.messages[sid] || []).filter(m => inc || !m.compacted);
       const limit = Number(u.searchParams.get("limit") || 500);
-      const offset = Number(u.searchParams.get("offset") || 0);
-      const order = u.searchParams.get("order");
-      const page = order === "latest" ? all.slice().reverse().slice(offset, offset + limit).reverse() : all.slice(offset, offset + limit);
-      return S.json({ session_id: sid, profile: "default", messages: page, pagination: { limit, offset,
-        order: order || "oldest", returned: page.length, has_more: all.length > offset + limit } });
+      const offsetP = Number(u.searchParams.get("offset") || 0);
+      const order = u.searchParams.get("order") || "oldest";
+      const bc = u.searchParams.get("before_cursor");
+      let page, hasMore, nextCursor = null, offset = 0;
+      if (bc){
+        /* как официальный cursor: before_cursor = индекс (исключительно) конца страницы в all */
+        const end = Math.max(0, Math.min(all.length, Number(String(bc).split(":")[1] || 0)));
+        const start = Math.max(0, end - limit);
+        page = all.slice(start, end);              /* старые первыми, как отдаёт гейтвей */
+        hasMore = start > 0;
+        if (hasMore) nextCursor = "idx:" + start;
+        offset = start;
+      } else if (order === "latest"){
+        const start = Math.max(0, all.length - offsetP - limit);
+        page = all.slice(start, Math.max(0, all.length - offsetP));
+        hasMore = start > 0;
+        if (hasMore) nextCursor = "idx:" + start;
+        offset = offsetP;
+      } else {
+        page = all.slice(offsetP, offsetP + limit);
+        hasMore = all.length > offsetP + limit;
+        if (hasMore) nextCursor = "idx:" + (offsetP + limit);
+        offset = offsetP;
+      }
+      const pag = { limit, offset, order, returned: page.length, has_more: hasMore };
+      if (nextCursor) pag.next_cursor = nextCursor;
+      return S.json({ session_id: sid, profile: "default", messages: page, pagination: pag });
     }
     m = p.match(/^\/api\/sessions\/([^/]+)$/);
     if (m) {
@@ -2894,7 +2916,7 @@ async function s72_old_history_insert_is_silent_and_window_fixed() {
   await win.eval("loadSession('w72', { silent: true })");
   await sleep(250);
   const lims = srv.requests.filter(x => x.path.endsWith("/messages")).map(x => new URLSearchParams(x.search || "").get("limit"));
-  check(lims.length >= 2 && lims.every(v => v === "100"), "все запросы истории идут с фиксированным limit=100 (окно не ползёт)", lims);
+  check(lims.length >= 2 && lims.every(v => v === "120"), "все запросы истории идут с фиксированным limit=120 (окно не ползёт, как у официала)", lims);
   check(doc.querySelectorAll("#log .msg").length === 3, "пузырей ровно 3 (без повторных догрузок старья)", doc.querySelectorAll("#log .msg").length);
 
   /* а новое сообщение в хвост — с анимацией */
@@ -4288,6 +4310,43 @@ async function s96_history_bubbles_pop_from_sides_on_chat_switch() {
   dom.window.close();
 }
 
+async function s100_history_official_params_and_cursor() {
+  console.log("\n100. история: limit=120 + tool_preview_chars=2048 как у официала, догрузка старых по before_cursor (не offset)");
+  const srv = makeServer();
+  srv.addSession("h100", "Длинный", { source: "local", last_active: 5000 });
+  for (let i = 1; i <= 250; i++){
+    const r = i % 4, role = r === 1 ? "user" : r === 2 ? "assistant" : "tool";
+    srv.addMsg("h100", { id: i, role, content: "строка " + i, timestamp: 1000 + i });
+  }
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "h100", hl_sess: "h100", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(900);
+  const reqs = () => srv.requests.filter(r => r.method === "GET" && r.path === "/api/sessions/h100/messages");
+  const first = reqs()[0];
+  check(!!first && /limit=120/.test(first.search) && /tool_preview_chars=2048/.test(first.search)
+    && /order=latest/.test(first.search) && /include_compacted=1/.test(first.search),
+    "первый запрос истории: limit=120&order=latest&include_compacted=1&tool_preview_chars=2048", first && first.search);
+  const st1 = JSON.parse(win.eval("JSON.stringify({ n: histMsgs.length, more: histMore, cur: histCursor, lastId: histMsgs[histMsgs.length-1].id })"));
+  check(st1.n === 120, "в окне 120 строк (как у официала)", st1);
+  check(st1.more === true && !!st1.cur, "есть ещё, курсор next_cursor сохранён", st1);
+  check(st1.lastId === 250, "последняя строка — самая свежая", st1.lastId);
+  /* догрузка старых: должен уйти before_cursor, без offset */
+  const beforeN = reqs().length;
+  await win.eval("loadOlder()");
+  await sleep(500);
+  const olderReqs = reqs().slice(beforeN);
+  check(olderReqs.length >= 1 && olderReqs.every(r => /before_cursor=/.test(r.search) && !/offset=/.test(r.search)),
+    "догрузка старых идёт по before_cursor, без offset", olderReqs.map(r => r.search));
+  const st2 = JSON.parse(win.eval("JSON.stringify({ n: histMsgs.length, cur: histCursor, firstId: histMsgs[0].id, lastId: histMsgs[histMsgs.length-1].id })"));
+  check(st2.n > st1.n && st2.lastId === 250, "старые строки добавились сверху, свежие остались", st2);
+  check(st2.firstId < 131, "верх ленты ушёл глубже в историю", st2.firstId);
+  check(!reqs().some(r => /tool_preview_chars=2048/.test(r.search) === false), "у всех запросов истории есть tool_preview_chars");
+  dom.window.close();
+}
+
 async function s99_unread_survives_compression_lineage() {
   console.log("\n99. сжатие сессии (новый id, общий корень линии): точка и PATCH остаются на месте");
   const srv = makeServer();
@@ -4565,6 +4624,7 @@ async function s97_session_list_animations() {
   await s77_chip_meta_for_bridge_and_skill_manage();
   await s80k_open_drawer_hides_keyboard();
   await s99_unread_survives_compression_lineage();
+  await s100_history_official_params_and_cursor();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
