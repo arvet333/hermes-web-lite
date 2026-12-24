@@ -603,15 +603,19 @@ async function wsPatchOne(id, oldActive){
   if (!meta || !(meta.id || meta.session_id)) return null;
   if (meta.title) rememberTitle(id, meta.title);
   if (meta.archived || meta.hidden) return { gone: true };
+  /* last_active есть уже в detail (как у официального getSession) — лишний запрос
+     последнего сообщения нужен только старому бэкенду без этого поля */
   let ts = 0;
-  try {
-    const rm = await api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=1&order=latest&include_compacted=1`, { headers: authHeaders() });
-    if (rm.ok){
-      const dm = await rm.json();
-      for (const m of (dm.messages || dm.data || [])) if (typeof m.timestamp === "number" && m.timestamp > ts) ts = m.timestamp;
-    }
-  } catch {}
-  const row = wsRow(Object.assign({}, meta, { last_active: (ts || oldActive || undefined) }));
+  if (!(typeof meta.last_active === "number" && meta.last_active)){
+    try {
+      const rm = await api(`/api/sessions/${encodeURIComponent(id)}/messages?limit=1&order=latest&include_compacted=1`, { headers: authHeaders() });
+      if (rm.ok){
+        const dm = await rm.json();
+        for (const m of (dm.messages || dm.data || [])) if (typeof m.timestamp === "number" && m.timestamp > ts) ts = m.timestamp;
+      }
+    } catch {}
+  }
+  const row = wsRow(Object.assign({}, meta, { last_active: (ts || meta.last_active || oldActive || undefined) }));
   return { row };
 }
 async function wsApplyDelta(){
