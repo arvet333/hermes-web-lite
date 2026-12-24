@@ -469,7 +469,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 174";
+const BUILD = "v: 175";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || (/^https?:$/.test(location.protocol) ? location.origin : "http://127.0.0.1:8080"),
@@ -477,7 +477,7 @@ const S = {
   sessionId: localStorage.getItem(LS.sess) || "",
   approvals: new Set(), cards: new Map(), stick: true, runs: new Map(), attaching: new Set(),
   /* занятые сессии по данным сервера (в т.ч. ходы из Telegram), и те же с прошлого опроса */
-  busy: new Set(), busyPrev: new Set(), listAt: 0,
+  busy: new Set(), busyPrev: new Set(), waiting: new Set(), listAt: 0,
   /* когда прогон закончился у нас на глазах: ленту после этого не перерисовываем */
   finishedAt: new Map(),
 };
@@ -675,11 +675,15 @@ async function wsActiveSync(){
   wsActiveBusy = true;
   try {
     const r = await rpc("session.active_list", { current_session_id: S.sessionId || "" }, 15000);
-    const ids = new Set();
+    const ids = new Set(), waitIds = new Set();
     for (const x of (r && r.sessions) || []){
-      if (x && x.status && x.status !== "idle") ids.add(String(x.id || x.session_key || ""));
+      if (!x || !x.status) continue;
+      const id = String(x.id || x.session_key || "");
+      if (!id) continue;
+      if (x.status !== "idle") ids.add(id);
+      if (x.status === "waiting") waitIds.add(id);   /* гейтвей: ход ждёт ответа (approval/clarify/sudo…) */
     }
-    applyBusySet(ids);
+    applyBusySet(ids, waitIds);
   } catch {} finally { wsActiveBusy = false; }
 }
 function chatOnScreen(){
@@ -688,17 +692,26 @@ function chatOnScreen(){
 /* busy-статусы: S.busy из активных, плюс зелёная точка «готово» на КАЖДОМ переходе
    busy → idle (как в официальном клиенте): если этот чат прямо сейчас на экране — сразу
    «увидено», иначе метка done (до просмотра). Свой/подхваченный прогон ставит метку сам. */
-function applyBusySet(ids){
+function applyBusySet(ids, waitingIds){
   const now = Date.now();
   const busy = new Set();
+  const waiting = new Set();
+  const suppressed = (id) => now - (S.finishedAt.get(id) || 0) < BUSY_SUPPRESS_MS;   /* свой только что законченный */
   for (const id of ids || []){
     if (!id) continue;
-    if (now - (S.finishedAt.get(id) || 0) < BUSY_SUPPRESS_MS) continue;   /* свой только что законченный */
+    if (suppressed(id)) continue;
     busy.add(String(id));
+  }
+  for (const id of waitingIds || []){
+    if (!id) continue;
+    const s = String(id);
+    if (suppressed(s) || !busy.has(s)) continue;
+    waiting.add(s);
   }
   const prev = S.busyPrev || new Set();
   const cur = S.sessionId;
   S.busy = busy;
+  S.waiting = waiting;
   for (const id of prev){
     if (busy.has(id) || S.runs.has(id)) continue;
     prefetchHistCache(id);              /* работа в чате закончилась — освежить его кэш в фоне */
@@ -1012,8 +1025,8 @@ function wsOnEvent(ev){
      а событием сессии (PendingControls: clarify.request / approval.request). Раньше
      wsOnEvent искал живой run и молча терял событие — карточка не появлялась, ход
      висел до таймаута. Обрабатываем до поиска run. */
-  if (t === "clarify.request" || t === "approval.request"){ wsOnPromptEvent(ev); return; }
-  if (t === "clarify.settled" || t === "approval.settled"){ wsOnPromptSettled(ev); return; }
+  if (t === "clarify.request" || t === "approval.request"){ wsOnPromptEvent(ev); wsActiveSoon(); return; }
+  if (t === "clarify.settled" || t === "approval.settled"){ wsOnPromptSettled(ev); wsActiveSoon(); return; }
   if (t === "request.cancel"){ wsOnRequestCancel(ev.payload || {}); return; }
   const sid = ev.session_id || "";
   let rid = WST.bySid.get(sid);
@@ -4349,7 +4362,7 @@ function drawCard(ctx, runId, ev, k, sig){
         `<button class="act ${c === "deny" ? "bad" : "primary"}" data-c="${escapeHtml(c)}">${label[c] || escapeHtml(c)}</button>`).join("")}</div>`;
     card.querySelectorAll("button").forEach(b => b.addEventListener("click", async () => {
       card.querySelectorAll("button").forEach(x => x.disabled = true);
-      if (await post("approval", { choice: b.dataset.c })) card.style.opacity = ".4";
+      if (await post("approval", { choice: b.dataset.c })){ card.style.opacity = ".4"; card.classList.add("done"); refreshDots(); }
     }));
   }
 
@@ -4959,14 +4972,17 @@ function needsInput(sid){
   if (!sid) return false;
   const q = S.cards && S.cards.get(sid);
   if (q && q.length) return true;
-  if (sid === S.sessionId && logOwner === sid){
-    try { return !!log.querySelector(".card"); } catch { return false; }
+  if (S.waiting && S.waiting.has(sid)) return true;   /* active_list.status === "waiting" */
+  /* открытая (не отвеченная) карточка в ленте текущего чата — даже в новом чате без logOwner */
+  if (sid === S.sessionId){
+    try { return !!log.querySelector(".card:not(.done)"); } catch { return false; }
   }
   return false;
 }
 function sessionStatus(sid){
-  if (S.runs.has(sid) || S.busy.has(sid)) return "working";
+  /* как у официала: блокирующий вопрос важнее «в работе» — иначе запрос легко пропустить */
   if (needsInput(sid)) return "needs-input";
+  if (S.runs.has(sid) || S.busy.has(sid)) return "working";
   if (sid === DRAFT_ROW_ID) return "draft";
   const row = unreadRowOf(sid);
   const g = unreadGuardValue(unreadKeyOf(sid, row), sid, row);
@@ -4974,8 +4990,10 @@ function sessionStatus(sid){
   return "idle";
 }
 function dotClass(sid, marks){
-  if (S.runs.has(sid) || S.busy.has(sid)) return "dot run";
+  /* карточка/запрос (clarify, approval, sudo…) важнее пульсирующей «в работе»:
+     янтарная статичная точка — сигнал «ждёт тебя» */
   if (needsInput(sid)) return "dot ask";
+  if (S.runs.has(sid) || S.busy.has(sid)) return "dot run";
   if (sid === S.sessionId && chatReadableNow()) return "dot";
   const row = unreadRowOf(sid);
   const key = unreadKeyOf(sid, row);

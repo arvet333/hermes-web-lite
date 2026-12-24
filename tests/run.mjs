@@ -270,7 +270,7 @@ function makeGateway(srv) {
         execution_generation: m.params.execution_generation });
       if (m.method === "session.active_list") {
         return this._reply(m.id, { sessions: srv.sessions.map(x => ({ id: x.id, session_key: x.id,
-          status: x.running ? "working" : "idle" })) });
+          status: x.status || (x.running ? "working" : "idle") })) });
       }
       if (m.method === "session.list") {
         /* как настоящий гейтвей: stored-фид НЕ отдаёт сессии, которые сейчас «смотрят» (они в live) */
@@ -4512,7 +4512,31 @@ async function s101_statuses_and_request_coalescing() {
   /* «в работе» старше needs-input по ранжированию, busy → working */
   win.eval("S.busy.add('st2'); refreshDots(); 1");
   check(win.eval("sessionStatus('st2')") === "working" && win.eval("dotClass('st2')") === "dot run", "busy → working/жёлтая пульсирующая");
-  win.eval("S.busy.delete('st2'); 1");
+  /* сервер говорит status="waiting" (хода ждёт ответа на запрос) — индикатор должен стать needs-input */
+  srv.sessions.find(x => x.id === "st2").status = "waiting";
+  await win.eval("wsActiveSync()"); await sleep(120);
+  check(win.eval("S.busy.has('st2')") === true && win.eval("S.waiting.has('st2')") === true,
+    "active_list status=waiting → S.waiting (но сессия всё ещё занята)", win.eval("[...S.waiting]"));
+  check(win.eval("sessionStatus('st2')") === "needs-input" && win.eval("dotClass('st2')") === "dot ask",
+    "waiting важнее working: needs-input и статичная янтарная точка", win.eval("[sessionStatus('st2'), dotClass('st2')]"));
+  srv.sessions.find(x => x.id === "st2").status = "working";
+  await win.eval("wsActiveSync()"); await sleep(120);
+  check(win.eval("sessionStatus('st2')") === "working" && win.eval("dotClass('st2')") === "dot run",
+    "ответ дан, ход снова working → снова пульсирующая точка", win.eval("[sessionStatus('st2'), dotClass('st2')]"));
+  srv.sessions.find(x => x.id === "st2").status = "idle";
+  await sleep(20);
+  win.eval("S.busy.delete('st2'); S.waiting.delete('st2'); 1");
+  /* открытая карточка clarify в текущем чате важнее working (S.busy у сессии ещё есть) */
+  win.eval("S.busy.add('st1'); refreshDots(); 1");
+  gw.emit({ type: "clarify.request", session_id: "st1", payload: { prompt_id: "cq-1", execution_generation: 1,
+    question: "Продолжать?", choices: ["да", "нет"], multi_select: false } });
+  await sleep(250);
+  check(win.eval("sessionStatus('st1')") === "needs-input" && win.eval("dotClass('st1')") === "dot ask",
+    "открытая карточка clarify важнее working", win.eval("[sessionStatus('st1'), dotClass('st1')]"));
+  gw.emit({ type: "clarify.settled", session_id: "st1", payload: { prompt_id: "cq-1", execution_generation: 1 } });
+  await sleep(250);
+  check(win.eval("dotClass('st1')") !== "dot ask", "карточка закрыта — точка ask снята", win.eval("dotClass('st1')"));
+  win.eval("S.busy.delete('st1'); refreshDots(); 1");
   check(win.eval("JSON.stringify(STATUS_RANK)") === JSON.stringify({ "needs-input": 0, working: 1, unread: 2, draft: 3, idle: 4 }),
     "порядок статусов как у официала", win.eval("STATUS_RANK"));
   /* coalescing: два одинаковых GET /messages в одном тике → один сетевой запрос */

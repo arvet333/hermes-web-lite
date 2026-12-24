@@ -1916,3 +1916,19 @@ ctx; тулкол сразу fresh), 93 (syncBubbleNode не обрывает `.
   («Ответь ровно одним словом: нет»), ghost появился, accept заполнил поле, не отправил.
   Тесты s103 (ghost/accept/Esc/чужой turn) и s104 (approval в новом чате + srq).
   Полный прогон: 670 ok, 0 fail.
+
+## ver 175: индикатор запроса (needs-input) важнее «в работе»
+
+- Гейтвей в `session.active_list` отдаёт status `"waiting"`, если ход ждёт ответа
+  (approval / clarify / sudo / secret / vault) — клиент теперь хранит `S.waiting`
+  отдельно от `S.busy` (сессия остаётся занятой, но для списка это needs-input).
+- `needsInput(sid)` = карточка в `S.cards`, ИЛИ `S.waiting.has(sid)`, ИЛИ в ленте
+  текущего чата есть `.card:not(.done)` (без требования logOwner — работает и в новом
+  чате). Отвеченная approval-карточка получает класс `done` (clarify уже получал).
+- Приоритет как у официала (session-dot-state: «блокирующий вопрос гасит дугу
+  working»): `dotClass` → `dot ask` раньше `dot run`; `sessionStatus` → needs-input
+  раньше working; `STATUS_RANK` тот же.
+- На `clarify.request/approval.request/settled` сразу дёргаем `wsActiveSoon()`, чтобы
+  статус waiting/working подтянулся без ожидания 30-секундного опроса.
+- Тест s101 расширен: waiting от active_list важнее busy; открытая карточка важнее S.busy;
+  после ответа/закрытия возвращается run. Полный прогон: 675 ok, 0 fail.
