@@ -19,12 +19,14 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 function makeServer() {
   const S = {
     sessions: [], messages: {}, runs: {}, nextRun: 1, requests: [],
-    sseQueue: {}, holdRuns: false,
+    sseQueue: {}, holdRuns: false, readUnread: {}, readAt: {},
   };
   S.addSession = (id, title, opts = {}) => {
     S.sessions.push({ id, title, source: opts.source || "api_server", started_at: opts.started_at || 1000,
       last_active: opts.last_active || 2000, message_count: (S.messages[id] || []).length,
-      last_user_at: opts.last_user_at || 0 });
+      last_user_at: opts.last_user_at || 0,
+      ...(opts._lineage_root_id ? { _lineage_root_id: opts._lineage_root_id } : {}),
+      ...(opts._lineage_ids ? { _lineage_ids: opts._lineage_ids } : {}) });
     S.messages[id] = S.messages[id] || [];
   };
   S.addMsg = (sid, m) => { S.messages[sid].push(m); const s = S.sessions.find(x => x.id === sid); if (s) { s.message_count = S.messages[sid].length; } };
@@ -46,11 +48,13 @@ function makeServer() {
     try { body = opts.body ? JSON.parse(opts.body) : null; } catch {}
     S.requests.push({ method, path: p, body, search: u.search });
     if (p === "/session.json") return S.json({ same_origin: true, api: "webapp" });
+    const withU = (s) => ({ ...s, message_count: (S.messages[s.id] || []).length,
+      unread: !!((S.readUnread || {})[s.id]),
+      last_read_at: (s.id in (S.readAt || {})) ? S.readAt[s.id] : (s.last_read_at ?? null) });
     if (p === "/sessions") {
-      return S.json({ object: "list", data: S.sessions.map(s => ({ ...s, message_count: (S.messages[s.id] || []).length })) });
+      return S.json({ object: "list", data: S.sessions.map(withU) });
     }
     if (p === "/user-times") return S.json({ times: S.userTimes || {} });
-    if (p === "/read-state") return S.json({ unread: S.readUnread || {}, last_read_at: S.readAt || {} });
     /* проекты: listView /projects + /projects/sessions (serve.py читает свои sqlite) */
     if (p === "/projects") return S.json({ projects: S.projects || [], membership: S.membership || {} });
     if (p === "/projects/sessions") {
@@ -96,8 +100,7 @@ function makeServer() {
       const limit = Math.min(Number(sp.get("limit") || 20), 100);
       if (Number(sp.get("limit") || 20) > 100)
         return S.json({ detail: [{ type: "less_than_equal", loc: ["query", "limit"], msg: "le 100" }] }, 422);
-      let rows = S.sessions.map(s => ({ archived: false, hidden: 0, ...s,
-        message_count: (S.messages[s.id] || []).length }));
+      let rows = S.sessions.map(s => ({ archived: false, hidden: 0, ...withU(s) }));
       rows = rows.filter(s => !exc.has(String(s.source || "").toLowerCase()));
       rows = rows.filter(s => arch === "include" || (arch === "exclude" ? !s.archived : !!s.archived));
       rows = rows.filter(s => (s.message_count || 0) >= minM);
@@ -161,9 +164,9 @@ function makeServer() {
         s.revision = (s.revision || 0) + 1;
         return S.json({ ok: true, session_id: sid, revision: s.revision, execution_generation: s.generation || 0,
           operation: "sidebar", ...(s.title ? { title: s.title } : {}),
-          session: { ...s, message_count: (S.messages[sid] || []).length } });
+          session: withU(s) });
       }
-      return S.json({ object: "hermes.session", session: { ...s, message_count: (S.messages[sid] || []).length } });
+      return S.json({ object: "hermes.session", session: withU(s) });
     }
     if (p.startsWith("/api/sessions/") && p.endsWith("/model")) return S.json({ ok: true });
     return S.json({ error: { message: "unhandled " + method + " " + p } }, 404);
@@ -2197,7 +2200,7 @@ async function s53_silent_refresh_does_not_jump_to_bottom_while_reading() {
 }
 
 async function s54_unread_shared_between_devices() {
-  console.log("\n54. зелёная точка «ответ готов, не прочитан» общая для устройств: /read-state + PATCH unread, открыл чат — прочитано");
+  console.log("\n54. зелёная точка «ответ готов, не прочитан» общая для устройств: row.unread из списка + PATCH unread, открыл чат — прочитано");
   const srv = makeServer();
   srv.addSession("u1", "Чат с ответом", { source: "api_server", last_active: 5000 });
   srv.addMsg("u1", { id: 1, role: "user", content: "вопрос", timestamp: 4900 });
@@ -2209,8 +2212,8 @@ async function s54_unread_shared_between_devices() {
     hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
   const win = W(dom), doc = win.document;
   await sleep(800);
-  check(srv.requests.some(r => r.path === "/read-state"), "клиент спросил /read-state");
-  check(win.eval("dotClass('u1')") === "dot done", "u1 не прочитан на сервере → зелёная точка видна (без локальных marks)", win.eval("dotClass('u1')"));
+  check(!srv.requests.some(r => r.path === "/read-state"), "отдельного /read-state нет — unread пришёл в строке списка");
+  check(win.eval("dotClass('u1')") === "dot done", "u1 не прочитан на сервере (row.unread=true) → зелёная точка видна", win.eval("dotClass('u1')"));
   const u1row = doc.querySelector('#sessions .srow[data-sid="u1"] .dot');
   check(!!u1row && u1row.className === "dot done", "в DOM строка u1 зелёная", u1row && u1row.className);
   /* открываем u1 — уходит unread:false, точка гаснет и на сервере */
@@ -2247,7 +2250,7 @@ async function s54_unread_shared_between_devices() {
     hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
   const win2 = W(dom2);
   await sleep(800);
-  check(win2.eval("dotClass('u1')") === "dot done", "на другом устройстве u1 тоже зелёный (из /read-state)", win2.eval("dotClass('u1')"));
+  check(win2.eval("dotClass('u1')") === "dot done", "на другом устройстве u1 тоже зелёный (row.unread из строки списка)", win2.eval("dotClass('u1')"));
   /* а просмотр (watched) финал не оставляет зелёной точки */
   win2.eval("loadSession('u1')"); await sleep(400);
   win2.eval("finishMark('u1', true); 1"); await sleep(300);
@@ -2820,20 +2823,20 @@ async function s71_read_dot_self_heals_on_open_chat() {
   await sleep(800);
 
   /* сервер внезапно отдал unread:true для чата, который прямо сейчас открыт и виден */
-  win.eval("UNREAD_DIRTY.clear()");
   srv.readUnread.c71 = true; srv.readAt = srv.readAt || {}; srv.readAt.c71 = 0;
-  await win.eval("refreshReadState()");
-  await sleep(350);
+  win.eval("wsFullAt = 0; 1");
+  await win.eval("loadSessionList()");
+  await sleep(500);
   check(!srv.readUnread.c71, "открытый на экране чат сам дочитывается (PATCH unread:false), зелёная точка не залипает", srv.readUnread.c71);
   check(win.eval("dotClass('c71')") === "dot", "и в списке точки нет", win.eval("dotClass('c71')"));
 
   /* список загораживает чат (шторка открыта): unread показывается; клик по строке
      уже открытого чата закрывает шторку и снимает точку */
   doc.getElementById("drawer").classList.add("open");
-  win.eval("UNREAD_DIRTY.clear()");
   srv.readUnread.c71 = true; srv.readAt.c71 = 0;
-  await win.eval("refreshReadState()");
-  await sleep(120);
+  win.eval("wsFullAt = 0; 1");
+  await win.eval("loadSessionList()");
+  await sleep(200);
   check(win.eval("dotClass('c71')") === "dot done", "при открытой шторке непрочитанный текущий чат виден зелёным", win.eval("dotClass('c71')"));
   doc.querySelector('#sessions .srow[data-sid="c71"]').click();
   await sleep(350);
@@ -2842,7 +2845,6 @@ async function s71_read_dot_self_heals_on_open_chat() {
     "клик по строке уже открытого чата снял зелёную точку и на сервере, и локально", { unread: srv.readUnread.c71, dot: win.eval("dotClass('c71')") });
 
   /* PATCH не дошёл (сеть/502) — повтор, точка не залипает после успешной попытки */
-  win.eval("UNREAD_DIRTY.clear()");
   srv.readUnread.c71 = true; srv.readAt.c71 = 0;
   const orig = srv.fetch; let fail = 1;
   srv.fetch = async (url, opts) => {
@@ -3560,8 +3562,8 @@ async function s78_cache_duplicate_user_and_steer_oob() {
   dom.window.close();
 }
 
-async function s79_final_while_hidden_keeps_unread_dot() {
-  console.log("\n79. финальный ответ пришёл, пока приложение закрыто: на возврате зелёная точка остаётся в списке, пока чат не откроют заново");
+async function s79_return_from_hidden_visible_chat_is_read() {
+  console.log("\n79. финал пришёл, пока вкладка была скрыта: на возврате видимый чат сам прочитывается, а фоновый чат получает точку");
   const srv = makeServer();
   srv.addSession("ur1", "Сон", { source: "local" });
   srv.addMsg("ur1", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
@@ -3588,20 +3590,23 @@ async function s79_final_while_hidden_keeps_unread_dot() {
   srv.readAt = srv.readAt || {};
   srv.readUnread.ur1 = true;
   srv.readAt.ur1 = 0;
-  win.eval("UNREAD_DIRTY.delete('ur1'); 1");   /* в жизни к этому моменту 5с-окно PATCH уже истекло */
   hidden = false;
   doc.dispatchEvent(new win.Event("visibilitychange"));
-  await sleep(1000);
-  check(countUnreadPatch() === beforePatches,
-    "возврат из фона НЕ отправил unread:false для чата с новым финалом", countUnreadPatch() - beforePatches);
-  check(srv.readUnread.ur1 === true, "на сервере unread остался", srv.readUnread.ur1);
-  check(win.eval("dotClass('ur1')") === "dot done", "зелёная точка в списке видна после возврата", win.eval("dotClass('ur1')"));
+  await sleep(1400);
+  check(doc.getElementById("log").textContent.includes("новый финальный ответ"), "на возврате лента показала новый финал");
+  check(countUnreadPatch() > beforePatches,
+    "видимый на экране чат сам дочитан: ушёл PATCH unread:false", countUnreadPatch() - beforePatches);
+  check(srv.readUnread.ur1 !== true, "на сервере unread снят — и на другом устройстве точка тоже погаснет", srv.readUnread.ur1);
+  check(win.eval("dotClass('ur1')") === "dot", "и в списке точки нет", win.eval("dotClass('ur1')"));
+  /* а если чат не на экране (ушли в другой), финиш в фоне даёт точку, и её снимает явное открытие */
   await win.eval("loadSession('oth')"); await sleep(350);
-  check(win.eval("dotClass('ur1')") === "dot done" && srv.readUnread.ur1 === true,
-    "на соседнем чате точка ur1 всё ещё горит (пока не откроют сам чат)");
-  await win.eval("loadSession('ur1')"); await sleep(500);
+  srv.readUnread.ur1 = true; srv.readAt.ur1 = 0;
+  win.eval("finishMark('ur1', false); 1");
+  await sleep(400);
+  check(win.eval("dotClass('ur1')") === "dot done", "финиш в фоне у невидимого чата → зелёная точка", win.eval("dotClass('ur1')"));
+  await win.eval("loadSession('ur1')"); await sleep(600);
   check(srv.readUnread.ur1 !== true && win.eval("dotClass('ur1')") === "dot",
-    "явное открытие чата снимает зелёную точку");
+    "явное открытие чата снимает зелёную точку", { unread: srv.readUnread.ur1, dot: win.eval("dotClass('ur1')") });
   dom.window.close();
 }
 
@@ -4283,6 +4288,46 @@ async function s96_history_bubbles_pop_from_sides_on_chat_switch() {
   dom.window.close();
 }
 
+async function s99_unread_survives_compression_lineage() {
+  console.log("\n99. сжатие сессии (новый id, общий корень линии): точка и PATCH остаются на месте");
+  const srv = makeServer();
+  srv.addSession("tipX", "Сжатый чат", { source: "local", last_active: 5000,
+    _lineage_root_id: "rootX", _lineage_ids: ["rootX", "tipX"] });
+  srv.addMsg("tipX", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
+  srv.addMsg("tipX", { id: 2, role: "assistant", content: "ответ", timestamp: 5000 });
+  srv.addSession("curX", "Текущий", { source: "local", last_active: 4000 });
+  srv.addMsg("curX", { id: 1, role: "user", content: "тут", timestamp: 1000 });
+  srv.readUnread = { tipX: true }; srv.readAt = { tipX: 0 };
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "curX", hl_sess: "curX", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(800);
+  check(win.eval("dotClass('tipX')") === "dot done", "строка с lineage_root: unread с сервера → точка", win.eval("dotClass('tipX')"));
+  check(win.eval("dotClass('rootX')") === "dot done", "старый id (корень линии) тоже находит строку → точка", win.eval("dotClass('rootX')"));
+  /* метка фонового финиша по старому id должна светить строку нового сегмента */
+  srv.readUnread.tipX = true; srv.readAt.tipX = 0;
+  win.eval("setUnreadMark('rootX', 'rootX'); refreshDots(); 1");
+  check(win.eval("dotClass('tipX')") === "dot done", "локальная метка на корне линии → точка на текущем сегменте", win.eval("dotClass('tipX')"));
+  /* точечный патч строки по sessions.changed не теряет lineage-поля */
+  srv.sessions.find(x => x.id === "tipX").title = "Сжатый чат 2";
+  gw.emit({ type: "sessions.changed", payload: { changes: [{ profile: "default", seq: 1, session_ids: ["tipX"] }] } });
+  await sleep(700);
+  const keep = win.eval("(() => { const r = fullRows.find(x => x.id === 'tipX'); return r && r.lineage_root === 'rootX' && Array.isArray(r.lineage_ids) && r.lineage_ids.includes('rootX'); })()");
+  check(keep === true, "после точечного патча lineage_root/lineage_ids сохранены", keep);
+  check(win.eval("dotClass('tipX')") === "dot done", "и точка не пропала после патча", win.eval("dotClass('tipX')"));
+  /* открытие чата: PATCH уходит по живому id, точка и метка сняты */
+  await win.eval("loadSession('tipX')"); await sleep(600);
+  check(srv.requests.some(r => r.method === "PATCH" && r.path === "/api/sessions/tipX" && r.body && r.body.unread === false),
+    "PATCH unread:false ушёл по текущему id сессии");
+  check(!srv.readUnread.tipX && win.eval("dotClass('tipX')") === "dot", "точка снята на сервере и в списке",
+    { unread: srv.readUnread.tipX, dot: win.eval("dotClass('tipX')") });
+  check(win.eval("Object.keys(loadUnreadMarks()).length") === 0, "локальная метка корня очищена",
+    win.eval("loadUnreadMarks()"));
+  dom.window.close();
+}
+
 async function s98_media_directives_render() {
   console.log("\n98. MEDIA:/путь в ответе агента рисуется картинкой/видео/аудио/файлом, в коде остаётся текстом");
   const srv = makeServer();
@@ -4443,7 +4488,7 @@ async function s97_session_list_animations() {
   await s81_markdown_cache_no_reparse();
   await s82_rw_spans_survive_soft_history_update();
   await s83_details_open_survives_soft_history_update();
-  await s79_final_while_hidden_keeps_unread_dot();
+  await s79_return_from_hidden_visible_chat_is_read();
   await s78_cache_duplicate_user_and_steer_oob();
   await s75_ws_images_and_files();
   await s74_hidden_tool_chips_reveal_on_wake();
@@ -4519,6 +4564,7 @@ async function s97_session_list_animations() {
   await s76_stop_button_ws();
   await s77_chip_meta_for_bridge_and_skill_manage();
   await s80k_open_drawer_hides_keyboard();
+  await s99_unread_survives_compression_lineage();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

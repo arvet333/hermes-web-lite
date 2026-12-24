@@ -1819,3 +1819,32 @@ ctx; тулкол сразу fresh), 93 (syncBubbleNode не обрывает `.
   (prompt.submit, prompt.receipt, session.interrupt/steer, events.since). `WS_API` = наличие WebSocket.
 - Тесты: фейковый сервер отдаёт официальные формы и fencing; 618 ok (сценарии с REST-прогоном
   s2/s6/s48/s85 переведены на фейковый гейтвей, s3/s7/s11 удалены как легаси).
+
+## ver 170: непрочитанное — схема официального клиента (кросс-девайс)
+
+- Источник правды — `unread` строки списка (`/api/sessions`): гейтвей считает
+  `last_active > last_read_at` (NULL = прочитано, 0 = явно непрочитано).
+  Поля `unread`, `last_read_at`, `_lineage_root_id`, `_lineage_ids` сохраняются в `wsRow`.
+- serve.py: `/read-state` (и его 0.6с кеш) удалён — клиент больше не ходит в SQLite за
+  unread; `/user-times` оставлен (сортировка по моему последнему сообщению — намеренно).
+- Клиент (`client/index.html`): `setSessionUnread` — оптимистичный guard 10с +
+  последовательные записи на строку + 1 повтор; `unreadGuardValue(key, sid, row)`
+  снимает guard, когда пришла страница, начатая после записи (`fetched_at > savedAt`,
+  как confirmUnreadWrites у официала); при ошибке PATCH — откат к серверному значению.
+  Ключи — durable id линии (`_lineage_root_id`), поиск строки по id/root/`_lineage_ids`.
+- Локально: метка `hl_unread_marks` (durable id → {at,sid}) на «финиш в фоне»
+  (точка сразу, до обновления списка); снимается при открытии/прочтении, когда сервер
+  уже отдаёт `unread:true`, или когда `last_read_at` новее метки (прочитано на другом
+  устройстве). `noteFinishedUnread` через 0.9с смотрит detail: PATCH `unread:true` шлёт
+  только при `last_read_at == NULL` (иначе гейтвей сам выведет unread и не перетрёт
+  чужое прочтение).
+- Открытый видимый чат: `ensureCurrentRead()` после загрузки списка/истории/возврата
+  из фона/открытия/отправки → PATCH `unread:false`, если `row.unread===true` или есть
+  метка (guard=false не блокирует метку). Пока чат на экране и приходят сообщения —
+  серверная отметка обновляется, значит на других устройствах точка не загорается.
+- `dotClass`: busy/run → жёлтая; текущий видимый чат → без точки; guard=true или метка
+  или `row.unread===true` → `dot done`; иначе `dot`.
+- Возврат из фона: видимый открытый чат сам прочитывается (PATCH false), скрытый —
+  получает метку; старые RESUME_UNREAD_HOLD/KEEP и опрос `/read-state` 6с удалены.
+- Тесты: фейк отдаёт `withU` (unread/last_read_at) в списке/детали/патче; s54/s71/s79
+  переписаны под новую семантику; новый s99 — сжатие (lineage) сохраняет точку/PATCH.

@@ -461,7 +461,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 169";
+const BUILD = "v: 170";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || (/^https?:$/.test(location.protocol) ? location.origin : "http://127.0.0.1:8080"),
@@ -569,7 +569,6 @@ function wsDeltaSoon(){
   wsDeltaT = setTimeout(() => { wsDeltaT = 0; wsApplyDelta(); }, 250);
 }
 function wsOnSessionsChanged(payload){
-  readStateSoon();
   let full = false, n = 0;
   const changes = payload && Array.isArray(payload.changes) ? payload.changes : null;
   if (!changes || payload.full_refresh) full = true;   /* пустой payload = старый гейтвей: полный refresh */
@@ -589,6 +588,7 @@ function wsOnSessionsChanged(payload){
   wsDeltaSoon();
 }
 async function wsPatchOne(id, oldActive){
+  const tStart = Date.now();
   /* точечный патч одной сессии (как applySessionsChangeDelta у официала: getSession by id).
      Мета — GET /api/sessions/{id} (~0.01–0.1 с); last_active в одиночном GET нет (поле только
      у строк листинга) — берём время последнего сообщения (limit=1&order=latest). */
@@ -616,6 +616,7 @@ async function wsPatchOne(id, oldActive){
     } catch {}
   }
   const row = wsRow(Object.assign({}, meta, { last_active: (ts || meta.last_active || oldActive || undefined) }));
+  row.fetched_at = tStart;
   return { row };
 }
 async function wsApplyDelta(){
@@ -639,10 +640,17 @@ async function wsApplyDelta(){
       const res = await wsPatchOne(id, old ? (old.last_active || 0) : 0);
       if (!res) continue;             /* не прочитали (сеть?) — полная перечитка догонит */
       if (res.gone){ if (idx >= 0){ cur.splice(idx, 1); changed = true; } continue; }
+      if (old){
+        if (!res.row.lineage_root && old.lineage_root) res.row.lineage_root = old.lineage_root;
+        if (!res.row.lineage_ids && old.lineage_ids) res.row.lineage_ids = old.lineage_ids;
+        if (!res.row.last_user_at && old.last_user_at) res.row.last_user_at = old.last_user_at;
+      }
       if (idx >= 0){ cur[idx] = res.row; changed = true; }
       else { cur.push(res.row); changed = true; }
     }
     if (changed){
+      reconcileUnreadMarks();
+      ensureCurrentRead();
       const rows = buildListViewRows(cur);
       S.listAt = Date.now();
       if (listView === "all") await drawListView(rows);
@@ -686,8 +694,8 @@ function applyBusySet(ids){
   for (const id of prev){
     if (busy.has(id) || S.runs.has(id)) continue;
     prefetchHistCache(id);              /* работа в чате закончилась — освежить его кэш в фоне */
-    if (id === cur && chatOnScreen() && !resumeUnreadProtected(id)){ markSeen(id); setSessionUnread(id, false, { force: true }); }
-    else { markDone(id); noteFinishedUnread(id); }
+    if (id === cur && chatOnScreen()) setSessionUnread(id, false, { force: true });
+    else noteFinishedUnread(id);
   }
   if (cur && prev.has(cur) && !busy.has(cur)){
     const c = S.runs.get(cur);
@@ -712,7 +720,6 @@ function applyBusySet(ids){
   }
   syncBusyMark(prev);
   updateSendButton();
-  if (prev.size) readStateSoon();
   /* сверяем контексты, которых уже нет в active_list: пропущенный финиш не должен
      оставлять жёлтую точку до перезапуска */
   reconcileStaleRuns(busy);
@@ -4130,7 +4137,7 @@ async function send(){
   const live = S.runs.get(sid);
   /* watermark "прочитано" на момент отправки: если ответ придёт после закрытия
      приложения, серверный unread (last_active > last_read_at) сам покажет зелёную точку */
-  if (document.visibilityState === "visible"){ clearResumeUnreadKeep(sid); setSessionUnread(sid, false, { force: true }); }
+  if (document.visibilityState === "visible") ensureCurrentRead();
   /* Прогон идёт и есть что сказать: это не новый ход, а уточнение на ходу —
      тот же /steer, что и в телеграме. Новый прогон поверх старого не запускаем. */
   if (live && !live.done && (text || att)){ await steer(text, att); return; }
@@ -4324,45 +4331,109 @@ async function lastAssistantText(){
 }
 
 /* ---------- сессии ---------- */
-const MARKS_KEY = "hl_marks";
-function loadMarks(){ try { return JSON.parse(localStorage.getItem(MARKS_KEY) || "{}"); } catch { return {}; } }
-function saveMarks(m){ try { localStorage.setItem(MARKS_KEY, JSON.stringify(m)); } catch {} }
-/* отметки копятся по всем сессиям за всё время — держим последние 300 */
-function pruneMarks(m){
-  const keys = Object.keys(m);
-  if (keys.length <= 300) return m;
-  const at = (k) => (m[k] && (m[k].done || 0) + (m[k].seen || 0)) || 0;
-  keys.sort((a, b) => at(a) - at(b));
-  keys.slice(0, keys.length - 300).forEach(k => delete m[k]);
-  return m;
+/* ---------- непрочитанное (схема официального клиента, кросс-девайс) ----------
+   Источник правды — поле unread строки списка: гейтвей считает его как
+   last_active > last_read_at (NULL = прочитано, 0 = явно непрочитано).
+   Клиент пишет PATCH /api/sessions/{id} {unread:false|true}: открыл/читает чат —
+   false (общий водарк для всех устройств), «пометить непрочитанным» — true.
+   Локально поверх: короткая метка «ход закончился в фоне» (чтобы точка появилась
+   сразу, до обновления списка) и 10-секундный guard своей записи (как
+   UNREAD_WRITE_GUARD_MS официала): наша запись перебивает устаревшую страницу
+   списка, при ошибке PATCH — откат к серверному значению. Ключи — durable id
+   линии сжатия (_lineage_root_id), а не текущий id сессии. */
+const UNREAD_GUARD_MS = 10000;
+const UNREAD_WRITES = new Map();    /* durable id -> {value, at, pending, savedAt, sid} */
+const UNREAD_QUEUES = new Map();    /* durable id -> Promise: записи одной строки по очереди */
+const UNREAD_MARKS_KEY = "hl_unread_marks";
+
+function unreadRowOf(sid){
+  for (const arr of [fullRows, lastRows, projRows]){
+    if (!Array.isArray(arr)) continue;
+    for (const r of arr){
+      if (!r) continue;
+      if (r.id === sid || r.lineage_root === sid || (Array.isArray(r.lineage_ids) && r.lineage_ids.includes(sid))) return r;
+    }
+  }
+  return null;
 }
-function markDone(sid){
-  const m = loadMarks(); m[sid] = Object.assign({}, m[sid], { done: Date.now() }); saveMarks(pruneMarks(m));
-  refreshDots();     /* точка должна смениться сразу, а не ждать перерисовки списка */
+function unreadKeyOf(sid, row){
+  const r = row || unreadRowOf(sid);
+  return (r && r.lineage_root) || (r && r.id) || sid;
 }
-function markSeen(sid){
-  const m = loadMarks(); m[sid] = Object.assign({}, m[sid], { seen: Date.now() }); saveMarks(m);
-  refreshDots();
+function loadUnreadMarks(){ try { return JSON.parse(localStorage.getItem(UNREAD_MARKS_KEY) || "{}") || {}; } catch { return {}; } }
+function saveUnreadMarks(m){ try { localStorage.setItem(UNREAD_MARKS_KEY, JSON.stringify(m)); } catch {} }
+function setUnreadMark(key, sid){
+  const m = loadUnreadMarks();
+  m[key] = { at: Date.now(), sid: sid || key };
+  const cut = Date.now() - 86400000;      /* старые метки не держим дольше суток */
+  for (const k of Object.keys(m)) if (!m[k] || !(m[k].at > cut)) delete m[k];
+  saveUnreadMarks(m);
 }
-/* ---------- общий (между устройствами) unread-статус через сервер ----------
-   В localStorage зелёная точка жила только на одном устройстве. Теперь источник правды —
-   last_read_at/unread в state.db (как в официальном десктопе): serve.py отдаёт
-   GET /read-state (unread=true для активных после last_read_at), а клиент пишет
-   PATCH /api/sessions/{id} {unread:false|true} (через serve.py-прокси). */
-const UNREAD_SET = new Set();
-const READ_LAST_AT = new Map();
-const UNREAD_DIRTY = new Map();
-let UNREAD_LOADED = false;
-/* ответ пришёл, пока вкладка спала: на возврате не гасим зелёную точку текущего чата
-   автоматически — она должна быть видна в списке, пока человек сам не откроет чат */
-const RESUME_UNREAD_HOLD = new Set();   /* ждём, чем закончится загрузка после возврата */
-const RESUME_UNREAD_KEEP = new Set();   /* новый финал, пришедший в фоне, — точка остаётся */
-function resumeUnreadProtected(sid){ return !!sid && (RESUME_UNREAD_HOLD.has(sid) || RESUME_UNREAD_KEEP.has(sid)); }
-function clearResumeUnreadKeep(sid){ if (!sid) return; RESUME_UNREAD_HOLD.delete(sid); RESUME_UNREAD_KEEP.delete(sid); }
-function serverUnread(sid){
-  const d = UNREAD_DIRTY.get(sid);
-  if (d && Date.now() - d.at < 5000) return !!d.v;
-  return UNREAD_SET.has(sid);
+function clearUnreadMark(key, sid, row){
+  const m = loadUnreadMarks();
+  let ch = false;
+  for (const k of Object.keys(m)){
+    const e = m[k];
+    if (k === key || k === sid
+        || (row && (row.id === k || row.lineage_root === k || (Array.isArray(row.lineage_ids) && row.lineage_ids.includes(k))))
+        || (e && sid && e.sid === sid)){ delete m[k]; ch = true; }
+  }
+  if (ch) saveUnreadMarks(m);
+}
+function hasUnreadMark(sid, row){
+  const m = loadUnreadMarks();
+  if (m[sid]) return true;
+  if (!row) return false;
+  if (row.id && m[row.id]) return true;
+  if (row.lineage_root && m[row.lineage_root]) return true;
+  return Array.isArray(row.lineage_ids) && row.lineage_ids.some(x => !!m[x]);
+}
+function unreadGuardValue(key, sid, row){
+  let k = key;
+  let g = UNREAD_WRITES.get(k);
+  if (!g && sid){ k = sid; g = UNREAD_WRITES.get(k); }
+  if (!g) return null;
+  if (g.pending) return g.value;
+  /* страница, начатая после подтверждённой записи, — правда сервера: guard снимаем
+     (как confirmUnreadWrites у официала), иначе чужое событие в 10-с окне не видно */
+  if (g.savedAt && row && row.fetched_at > g.savedAt){ UNREAD_WRITES.delete(k); return null; }
+  if (Date.now() - g.at < UNREAD_GUARD_MS) return g.value;
+  UNREAD_WRITES.delete(k);
+  return null;
+}
+/* Метки «финиш в фоне»: снимаем, когда сервер уже считает сессию непрочитанной
+   (точку дальше несёт row.unread) или когда её прочитали после финиша — на этом
+   или другом устройстве (last_read_at новее метки). */
+function reconcileUnreadMarks(){
+  const m = loadUnreadMarks();
+  const rows = Array.isArray(fullRows) ? fullRows : [];
+  if (!rows.length) return;
+  let ch = false;
+  for (const [k, e] of Object.entries(m)){
+    if (!e){ delete m[k]; ch = true; continue; }
+    const row = rows.find(r => r && (r.id === k || r.lineage_root === k
+      || (Array.isArray(r.lineage_ids) && r.lineage_ids.includes(k)) || r.id === e.sid));
+    if (!row) continue;
+    if (row.unread === true){ delete m[k]; ch = true; continue; }
+    const lr = (typeof row.last_read_at === "number") ? row.last_read_at : null;
+    if (lr != null && lr * 1000 >= e.at - 2000){ delete m[k]; ch = true; }
+  }
+  if (ch) saveUnreadMarks(m);
+}
+function chatReadableNow(){
+  return !!S.sessionId && document.visibilityState === "visible"
+    && !$("drawer").classList.contains("open");
+}
+/* открытый на экране чат не показывает точку и держит серверную отметку «прочитано» */
+function ensureCurrentRead(){
+  if (!chatReadableNow()) return;
+  const sid = S.sessionId;
+  if (!sid) return;
+  const row = unreadRowOf(sid);
+  if (!row) return;
+  const mark = hasUnreadMark(sid, row);
+  if (!mark && unreadGuardValue(unreadKeyOf(sid, row), sid, row) === false) return;
+  if (row.unread === true || mark) setSessionUnread(sid, false, { force: true });
 }
 /* Изменения сессии на официальном REST — «с забором» версии: каждый PATCH/DELETE
    обязан нести request_id + expected_revision (+ expected_generation для существующей),
@@ -4416,107 +4487,87 @@ async function sessionWrite(sid, opts){
   }
   return lastErr;
 }
-async function setSessionUnread(sid, unread, opts){
-  if (!sid) return;
+/* Запись unread: оптимистично (guard) + по очереди на строку; при ошибке — откат
+   к серверному значению (страница списка вернёт правду). */
+function setSessionUnread(sid, unread, opts){
+  if (!sid) return Promise.resolve();
   const want = !!unread;
-  const d = UNREAD_DIRTY.get(sid);
-  if (!(opts && opts.force) && d && d.v === want && Date.now() - d.at < 1000) return;
-  if (want) UNREAD_SET.add(sid); else UNREAD_SET.delete(sid);
-  UNREAD_DIRTY.set(sid, { v: want, at: Date.now() });
+  const row = unreadRowOf(sid);
+  const key = unreadKeyOf(sid, row);
+  const prev = UNREAD_WRITES.get(key);
+  if (!(opts && opts.force) && prev && prev.value === want && (prev.pending || Date.now() - prev.at < 1000)) return Promise.resolve();
+  const entry = { value: want, at: Date.now(), pending: true, savedAt: 0, sid };
+  UNREAD_WRITES.set(key, entry);
+  if (want) setUnreadMark(key, sid); else clearUnreadMark(key, sid, row);
   refreshDots();
-  const attempt = async (n) => {
-    const cur = UNREAD_DIRTY.get(sid);
-    if (!cur || cur.v !== want) return;      /* состояние уже поменяли — старый запрос не нужен */
-    let r = null;
-    try { r = await sessionWrite(sid, { body: { unread: want } }); } catch {}
-    if (r && r.ok){
-      diagSend({ kind: "unread", sid: sid.slice(-8), want, ok: true, n, force: true });
-      return;
+  const applyRow = () => {
+    for (const arr of [fullRows, lastRows, projRows]){
+      if (!Array.isArray(arr)) continue;
+      for (const r of arr){
+        if (!r) continue;
+        if (r.id === sid || r.lineage_root === key || (Array.isArray(r.lineage_ids) && r.lineage_ids.includes(sid))){
+          r.unread = want;
+          r.last_read_at = want ? 0 : Date.now() / 1000;
+        }
+      }
     }
-    diagSend({ kind: "unread", sid: sid.slice(-8), want, ok: false, n, status: (r && r.status) || 0, force: true });
-    if (n < 2) setTimeout(() => attempt(n + 1), 600 * (n + 1));
   };
-  attempt(0);
-}
-async function refreshReadState(){
-  try {
-    if (!/^https?:$/.test(location.protocol)) return;
-    const r = await fetch(location.origin + "/read-state", { cache: "no-store" });
-    if (!r.ok) return;
-    const d = await r.json();
-    const now = Date.now();
-    UNREAD_SET.clear();
-    for (const [sid, v] of Object.entries((d && d.unread) || {})) if (v) UNREAD_SET.add(sid);
-    READ_LAST_AT.clear();
-    for (const [sid, ts] of Object.entries((d && d.last_read_at) || {})) READ_LAST_AT.set(sid, ts);
-    for (const [sid, dv] of [...UNREAD_DIRTY]){
-      if (now - dv.at > 5000) { UNREAD_DIRTY.delete(sid); continue; }
-      if (dv.v) UNREAD_SET.add(sid); else UNREAD_SET.delete(sid);
+  const run = async () => {
+    let ok = false;
+    for (let attempt = 0; attempt < 2 && !ok; attempt++){
+      if (UNREAD_WRITES.get(key) !== entry) return;   /* уже записано новое значение */
+      try { const r = await sessionWrite(sid, { body: { unread: want } }); ok = !!(r && r.ok); } catch {}
+      if (!ok && attempt === 0) await new Promise(res => setTimeout(res, 600));
     }
-    UNREAD_LOADED = true;
-    const curU = !!(S.sessionId && UNREAD_SET.has(S.sessionId));
-    if (curU !== window.__hlCurUnread){
-      window.__hlCurUnread = curU;
-      diagSend({ kind: "readstate", sid: (S.sessionId || "").slice(-8), curUnread: curU,
-        last: (READ_LAST_AT.get(S.sessionId) || 0), force: true });
+    if (UNREAD_WRITES.get(key) !== entry) return;
+    if (ok){
+      entry.pending = false; entry.savedAt = Date.now(); entry.at = Date.now();
+      applyRow();
+      if (want) clearUnreadMark(key, sid, row);
+      diagSend({ kind: "unread", sid: sid.slice(-8), want, ok: true, force: true });
+    } else {
+      UNREAD_WRITES.delete(key);
+      diagSend({ kind: "unread", sid: sid.slice(-8), want, ok: false, status: 0, force: true });
     }
     refreshDots();
-    /* открытый на экране чат нельзя считать непрочитанным: если сервер/сеть
-       оставили на нём зелёную точку (например, PATCH не дошёл) — дочитываем */
-    ensureCurrentRead();
-  } catch {}
+  };
+  const chain = UNREAD_QUEUES.get(key) || Promise.resolve();
+  const next = chain.then(run, run).finally(() => { if (UNREAD_QUEUES.get(key) === next) UNREAD_QUEUES.delete(key); });
+  UNREAD_QUEUES.set(key, next);
+  return next;
 }
-/* чат реально виден и список не загораживает его (шторка закрыта) */
-function chatReadableNow(){
-  return !!S.sessionId && document.visibilityState === "visible"
-    && !$("drawer").classList.contains("open");
-}
-function ensureCurrentRead(){
-  if (!chatReadableNow()) return;
-  const sid = S.sessionId;
-  if (resumeUnreadProtected(sid)) return;
-  if (serverUnread(sid)) setSessionUnread(sid, false);
-}
-let readStateSoonT = 0;
-function readStateSoon(){
-  if (readStateSoonT) return;
-  readStateSoonT = setTimeout(() => { readStateSoonT = 0; refreshReadState(); }, 250);
-}
-/* Не-watched финиш не должен вслепую писать unread:true (PATCH ставит last_read_at=0):
-   если ответ уже прочитали на другом устройстве (комп/планшет), запоздалый финиш
-   с другого клиента перетирал «прочитано» и оставлял зелёную точку навсегда.
-   Сервер сам выводит unread из last_read_at vs last_active; PATCH true нужен только
-   для никогда не открывавшихся сессий (last_read_at NULL). */
+/* Ход закончился, а чат не на экране: сразу метка (точка без ожидания списка),
+   затем проверяем, надо ли явно писать unread:true — только если сессию вообще
+   никогда не отмечали (last_read_at NULL), иначе гейтвей сам выведет unread из
+   last_active > last_read_at, а явный PATCH не перетрёт «прочитано» с телефона. */
 function noteFinishedUnread(sid){
   if (!sid) return;
-  const check = async () => {
-    try { await refreshReadState(); } catch { return; }
-    if (!sid || UNREAD_SET.has(sid)) return;
-    const d = UNREAD_DIRTY.get(sid);
-    if (d && Date.now() - d.at < 5000) return;
-    if (READ_LAST_AT.has(sid)) return;   /* сессию уже трекали — решает сервер */
-    setSessionUnread(sid, true, { force: true });
-  };
-  setTimeout(check, 700);    /* переждать 0.6с кеш /read-state */
-  setTimeout(check, 1800);
+  const row0 = unreadRowOf(sid);
+  const key = unreadKeyOf(sid, row0);
+  setUnreadMark(key, sid);
+  refreshDots();
+  setTimeout(async () => {
+    try {
+      const r = await api(`/api/sessions/${encodeURIComponent(sid)}`, { headers: authHeaders() });
+      if (!r || !r.ok) return;
+      const d = await r.json();
+      const meta = d.session || d;
+      if (!meta || meta.unread === true) return;
+      if (S.sessionId === sid && chatReadableNow()){ setSessionUnread(sid, false); return; }
+      const lr = (typeof meta.last_read_at === "number") ? meta.last_read_at : null;
+      const la = (typeof meta.last_active === "number") ? meta.last_active : 0;
+      if (lr != null && la && la <= lr){ clearUnreadMark(key, sid, row0); refreshDots(); return; }
+      if (lr === null) setSessionUnread(sid, true);
+    } catch {}
+  }, 900);
 }
 /* финал прогона (свой/подхваченный): метка + сразу снять busy, иначе точка осталась бы
    жёлтой «в работе», пока session.active_list не догонит (официальный делает так же) */
 function finishMark(sid, watched){
   if (sid === S.sessionId) clearPendingTyping();
   if (S.busy.has(sid)){ S.busy.delete(sid); if (S.busyPrev) S.busyPrev.delete(sid); }
-  if (watched && !resumeUnreadProtected(sid)){
-    markSeen(sid);
-    /* смотрели на экране → водарк «прочитано» на now */
-    setSessionUnread(sid, false, { force: true });
-  } else {
-    markDone(sid);
-    /* финиш — новое событие: старая локальная «прочитано» не должна 5 с глушить
-       свежий серверный unread (иначе зелёная точка опаздывает/пропадает) */
-    UNREAD_DIRTY.delete(sid);
-    noteFinishedUnread(sid);
-    readStateSoon();
-  }
+  if (watched && chatOnScreen()) setSessionUnread(sid, false, { force: true });
+  else noteFinishedUnread(sid);
   refreshDots();
 }
 async function runStatus(runId){
@@ -4825,9 +4876,15 @@ function refreshListIfOpen(){
 }
 function dotClass(sid, marks){
   if (S.runs.has(sid) || S.busy.has(sid)) return "dot run";
-  if (UNREAD_LOADED || UNREAD_DIRTY.has(sid)) return serverUnread(sid) ? "dot done" : "dot";
-  const m = (marks || loadMarks())[sid];
-  if (m && m.done && (!m.seen || m.seen < m.done)) return "dot done";
+  if (sid === S.sessionId && chatReadableNow()) return "dot";
+  const row = unreadRowOf(sid);
+  const key = unreadKeyOf(sid, row);
+  const g = unreadGuardValue(key, sid, row);
+  if (g === true) return "dot done";
+  /* локальная метка «финиш в фоне» новее старого guard=false (прочитано до финиша) */
+  if (hasUnreadMark(sid, row)) return "dot done";
+  if (g === false) return "dot";
+  if (row && row.unread === true) return "dot done";
   return "dot";
 }
 /* перерисовать только точки: список при этом не трогаем, прокрутка и тапы не страдают */
@@ -4841,7 +4898,7 @@ function bumpSessionRow(sid){
   refreshDots();
 }
 function refreshDots(){
-  const marks = loadMarks();   /* было: 60 JSON.parse на каждый опрос /live */
+  const marks = null;
   document.querySelectorAll("#sessions .srow").forEach(r => {
     const dot = r.querySelector(".dot");
     if (!dot || !r.dataset.sid) return;
@@ -5215,7 +5272,7 @@ async function loadSessionNow(id, opts){
   if (hardOpen) clearAttach();
   markCurrent();
   clearBusyMark();
-  if (hardOpen && document.visibilityState === "visible"){ clearResumeUnreadKeep(id); setSessionUnread(id, false, { force: true }); }
+  if (hardOpen && document.visibilityState === "visible") ensureCurrentRead();
   /* Осознанное переключение: старый чат убираем сразу, чтобы он не висел, пока грузится новый.
      Фоновые обновления (silent) ленту не трогают вообще. */
   if (hardOpen){
@@ -5386,8 +5443,7 @@ async function loadSessionNow(id, opts){
         if (silent) rememberHist(id, page, more && page.length > 0);
         return;
       }
-      markSeen(id);   /* история реально пришла — только теперь «прочитано» */
-      if (id === S.sessionId) ensureCurrentRead();
+      if (id === S.sessionId) ensureCurrentRead();   /* чат виден — снимаем серверный unread */
       /* болтливый чат (мало тул-колов): в 100 строках может быть >60 пузырей — старые
          отрезаем, их доберёт автодогрузка; смещение потом считается от histMsgs.length */
       if (page.filter(visibleRow).length > HIST_RENDER){
@@ -5926,6 +5982,14 @@ function wsRow(s){
     message_count: s.message_count || 0,
     running: false,                  /* «в работе» — отдельно, из session.active_list */
     model: s.model || null,
+    /* непрочитанное и линия сжатия — официальные поля строки списка */
+    unread: s.unread === true,
+    last_read_at: (typeof s.last_read_at === "number") ? s.last_read_at : null,
+    lineage_root: s._lineage_root_id || null,
+    lineage_ids: Array.isArray(s._lineage_ids) ? s._lineage_ids.slice() : null,
+    hidden: !!s.hidden,
+    pinned: !!s.pinned,
+    fetched_at: 0,                   /* когда получена эта строка (страница после нашей записи = правда) */
   };
 }
 async function fetchSessions(){
@@ -5935,30 +5999,45 @@ async function fetchSessions(){
       return { ok: true, data: { data: fullRows } };
     }
     try {
+      const t0 = Date.now();
       const r = await api("/api/sessions?" + SESSIONS_LIST_QUERY, { headers: authHeaders() });
       if (!r.ok) return { ok: false, status: r.status };
       const d = await r.json();
       const rows = (d.sessions || d.data || []).map(wsRow);
+      for (const x of rows) x.fetched_at = t0;
       fullRows = rows; wsFullAt = Date.now();
+      reconcileUnreadMarks();
+      ensureCurrentRead();
       return { ok: true, data: { data: rows } };
     } catch {}
     /* REST не ответил — старый путь через serve.py-кеш ниже */
   }
   try {
+    const t0 = Date.now();
     const r = await fetch("sessions", { cache: "no-store" });
     if (r.ok){
       const d = await r.json();
-      if (d && Array.isArray(d.data)) return { ok: true, data: d };
+      if (d && Array.isArray(d.data)){
+        const rows = d.data.map(x => { const w = wsRow(x); w.last_user_at = (typeof x.last_user_at === "number") ? x.last_user_at : 0; w.fetched_at = t0; return w; });
+        reconcileUnreadMarks();
+        ensureCurrentRead();
+        return { ok: true, data: Object.assign({}, d, { data: rows }) };
+      }
     } else if (r.status !== 404 && r.status !== 403){
       return { ok: false, status: r.status };
     }
   } catch {}
   /* открыли не через serve.py (или его кеш пуст) — идём в API напрямую */
   try {
+    const t0 = Date.now();
     const r = await api("/api/sessions?" + SESSIONS_LIST_QUERY, { headers: authHeaders() });
     if (!r.ok) return { ok: false, status: r.status };
     const d = await r.json();
-    return { ok: true, data: { data: (d.sessions || d.data || []).map(wsRow) } };
+    const rows = (d.sessions || d.data || []).map(wsRow);
+    for (const x of rows) x.fetched_at = t0;
+    reconcileUnreadMarks();
+    ensureCurrentRead();
+    return { ok: true, data: { data: rows } };
   } catch (e){ return { ok: false, error: e.message }; }
 }
 
@@ -6148,7 +6227,7 @@ function srowEl(s, marks, withTag){
     if (id === S.sessionId){      /* уже открытый чат: не перерисовываем ленту зря */
       /* клик по строке открытого чата = открыли его (шторка уже закрыта) — снять
          зелёную точку; раньше silent-перечитка её не трогала, индикатор залипал */
-      if (document.visibilityState === "visible"){ clearResumeUnreadKeep(id); setSessionUnread(id, false, { force: true }); }
+      if (document.visibilityState === "visible") ensureCurrentRead();
       if (!S.runs.has(id)) loadSession(id, { silent: true });
       return;
     }
@@ -6172,7 +6251,7 @@ function updateSrow(el, s, marks, withTag, animate){
    новые раскрываются, пропавшие схлопываются. При первом показе вида (и при
    boot) — без анимаций: просто заполняем список. */
 function paintRowList(box, rows, withTag, view){
-  const marks = loadMarks();
+  const marks = null;
   const hadRows = box._paintedView === view && !!box.querySelector(".srow[data-sid]");
   const animate = hadRows && !booting;
   const want = new Map(rows.map(r => [r.id, r]));
@@ -6548,7 +6627,6 @@ async function drawListView(rows){
   }
 }
 async function loadSessionList(){
-  readStateSoon();
   /* запрос уже в работе — второй не нужен: два ответа подряд дают мигание списка */
   if (listBusy) return;
   if (!S.listAt && !lastRows && listView === "all"){
@@ -6574,6 +6652,8 @@ async function loadSessionList(){
     S.listAt = Date.now();
     if (WST.up) wsActiveSoon();   /* «в работе» — дешёвый active_list */
     await drawListView(rows);
+    reconcileUnreadMarks();
+    ensureCurrentRead();
   } catch (e){
     S.listAt = Date.now();
     if (listView === "all"){
@@ -7088,8 +7168,6 @@ async function boot(){
   setInterval(() => {
     if (document.visibilityState === "visible" && WST.up) wsActiveSync();
   }, 30000);
-  refreshReadState();
-  setInterval(() => { if (document.visibilityState === "visible") refreshReadState(); }, 6000);
   loadSessionList();
 
   window.addEventListener("pageshow", (e) => diagSend({ kind: "pageshow", persisted: !!e.persisted, force: true }));
@@ -7118,32 +7196,12 @@ async function boot(){
       if (S.sessionId){
         const visSid = S.sessionId;
         const visHb = (hb && hb.sid === visSid) ? hb : null;
-        if (visHb) RESUME_UNREAD_HOLD.add(visSid);
         const loadP = loadSession(visSid, { silent: true, forceResume: true,
           revealFinal: visHb ? visHb : null });
-        if (visHb){
-          Promise.resolve(loadP).then(() => {
-            RESUME_UNREAD_HOLD.delete(visSid);
-            if (S.sessionId !== visSid) return;
-            const nowKey = assistantFinalKey(histMsgs);
-            if (nowKey && nowKey !== visHb.key){
-              /* финал пришёл, пока приложение было закрыто: зелёная точка должна
-                 остаться в списке, пока чат явно не откроют/не нажмут на него снова */
-              RESUME_UNREAD_KEEP.add(visSid);
-              refreshReadState();
-            } else {
-              RESUME_UNREAD_KEEP.delete(visSid);
-              setSessionUnread(visSid, false, { force: true });
-            }
-          }).catch(() => {
-            RESUME_UNREAD_HOLD.delete(visSid);
-            setSessionUnread(visSid, false, { force: true });
-          });
-        } else {
-          setSessionUnread(visSid, false, { force: true });
-        }
+        Promise.resolve(loadP).then(() => {
+          if (S.sessionId === visSid) ensureCurrentRead();
+        }).catch(() => {});
       }
-      readStateSoon();
     } else {
       /* запоминаем, какой финальный ответ был на экране до ухода в фон */
       hiddenBase = { sid: S.sessionId || "", key: assistantFinalKey(histMsgs) };
