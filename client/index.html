@@ -469,7 +469,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 175";
+const BUILD = "v: 176";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || (/^https?:$/.test(location.protocol) ? location.origin : "http://127.0.0.1:8080"),
@@ -2007,6 +2007,32 @@ function flushPendingReveals(ctx){
       revealLivePart(ctx, p, base);
   }
 }
+/* Страховка от «пустых строк»: .chip.pend — невидимый чип (opacity:0), ждущий возврата
+   чата на экран. Если прогон успел завершиться, пока чат был скрыт/в другом чате/под
+   шторкой, или reveal-путь не сработал, .pend мог остаться навсегда — на его месте
+   пустая строка. Показываем такие чипы, когда лента снова на экране (и раз в секунду
+   подчищаем, если что-то всё же застряло). */
+function revealLogPendingChips(animate){
+  try {
+    if (!log) return 0;
+    const chips = [...log.querySelectorAll(".chip.pend")];
+    if (!chips.length) return 0;
+    const canAnim = (animate !== false) && document.visibilityState === "visible" && histMotionOk();
+    chips.forEach((chip, i) => {
+      try {
+        chip.style.animation = "";
+        chip.style.animationDelay = canAnim ? (chipWaveDelay(i, chips.length) + "ms") : "";
+      } catch {}
+      chip.classList.remove("pend");
+      if (canAnim){
+        try { void chip.offsetWidth; } catch {}
+        chip.classList.add("fresh");
+        chip._freshAt = Date.now();
+      }
+    });
+    return chips.length;
+  } catch { return 0; }
+}
 /* Чипы последнего хода в истории (пришли, пока чат был закрыт/в фоне) появляются
    по очереди, как и чипы живого пузыря. Класс fresh не влияет на канонический ключ
    пузыря (histBubbleKey смотрит текст чипов), поэтому следующий soft-diff их не сотрёт. */
@@ -3020,6 +3046,9 @@ function syncBubbleNode(oldN, newN){
     if (hasReveal && sig(oldN) === sig(newN)){
       oldN.className = newN.className;
       oldN._hk = newN._hk;
+      /* в старой живой ленте чипы могли быть .pend (пришли в фоне) — в истории их
+         скрывать нечему, иначе на месте тулкола навсегда остаётся пустая строка */
+      try { oldN.querySelectorAll(".chip.pend").forEach(ch => ch.classList.remove("pend")); } catch {}
       return true;
     }
     oldN.className = newN.className;
@@ -5680,6 +5709,7 @@ async function loadSessionNow(id, opts){
     liveSetTyping(liveNow, true);
     if (wasDetachedCtx) wsCatchUpRun(liveNow);
   }
+  if (S.sessionId === id) revealLogPendingChips();   /* не оставлять .pend-чипы пустыми строками */
   /* Вернулись из фона, а финальный ответ успел сгенерироваться без нас: если последний
      ответ в истории изменился с момента ухода — плавно раскрываем его (живую часть
      либо пузырь истории), иначе текст просто «выскакивал» без анимации. */
@@ -5842,6 +5872,7 @@ function openDrawer(){
 function closeDrawer(){
   $("drawer").classList.remove("open");
   ensureCurrentRead();
+  revealLogPendingChips();   /* чат снова на экране: проявить чипы, пришедшие под шторкой */
 }
 
 /* ---------- поиск по чатам (спотлайт) ----------
@@ -7323,6 +7354,10 @@ async function boot(){
   setInterval(() => {
     if (document.visibilityState === "visible" && WST.up) wsActiveSync();
   }, 30000);
+  /* страховка от застрявших .pend-чипов (пустые строки вместо тулколов) */
+  setInterval(() => {
+    if (document.visibilityState === "visible"){ try { revealLogPendingChips(false); } catch {} }
+  }, 1000);
   loadSessionList();
 
   window.addEventListener("pageshow", (e) => diagSend({ kind: "pageshow", persisted: !!e.persisted, force: true }));
@@ -7338,6 +7373,7 @@ async function boot(){
         const c = S.runs.get(S.sessionId);
         if (c && !c.done) wsCatchUpRun(c);   /* догоняем события, пропущенные пока вкладка спала */
         if (c && !c.done) revealPendingChips(c);   /* .pend-чипы — сразу при возврате, без ожидания REST */
+        revealLogPendingChips();   /* и любые оставшиеся .pend (ход уже завершился, пока вкладка спала) */
       }
       /* вернулись из фона: висящий поток переустанавливаем */
       kickRuns(true);
@@ -7354,7 +7390,7 @@ async function boot(){
         const loadP = loadSession(visSid, { silent: true, forceResume: true,
           revealFinal: visHb ? visHb : null });
         Promise.resolve(loadP).then(() => {
-          if (S.sessionId === visSid) ensureCurrentRead();
+          if (S.sessionId === visSid){ ensureCurrentRead(); revealLogPendingChips(); }
         }).catch(() => {});
       }
     } else {

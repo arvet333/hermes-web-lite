@@ -4368,6 +4368,70 @@ async function s104_approval_cards_event_and_request() {
   dom.window.close();
 }
 
+async function s105_hidden_run_chips_not_lost() {
+  console.log("\n105. чипы тулколов не остаются скрытыми (.pend → пустые строки) под шторкой/в фоне");
+  const srv = makeServer();
+  srv.addSession("vis1", "Чат", { source: "local" });
+  srv.addMsg("vis1", { id: 1, role: "user", content: "старт", timestamp: 1000 });
+  const gw = makeGateway(srv);
+  let vis = "visible";
+  gw.afterPrompt = (sub) => {
+    const emit = (ev) => gw.emit(Object.assign({ session_id: sub.sid }, ev));
+    emit({ type: "message.start", seq: 1, payload: { turn_id: "t1" } });
+    emit({ type: "tool.start", seq: 2, payload: { tool_id: "c1", tool_name: "terminal", preview: "ls" } });
+    emit({ type: "tool.start", seq: 3, payload: { tool_id: "c2", tool_name: "read_file", preview: "a.txt" } });
+    emit({ type: "tool.start", seq: 4, payload: { tool_id: "c3", tool_name: "grep", preview: "x" } });
+  };
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "vis1", hl_sess: "vis1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" },
+    beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  Object.defineProperty(doc, "visibilityState", { configurable: true, get: () => vis });
+  const setVis = (v) => { vis = v; doc.dispatchEvent(new win.Event("visibilitychange")); };
+  await sleep(600);
+  const inp = doc.getElementById("input");
+  inp.textContent = "делай";
+  inp.dispatchEvent(new win.Event("input", { bubbles: true }));
+  win.eval("send().catch(()=>{}); 1");
+  let sid = ""; for (let i = 0; i < 40 && !sid; i++){ await sleep(100); sid = win.eval("S.sessionId"); }
+  await sleep(250);
+  let chips = [...doc.querySelectorAll("#log .chip")];
+  check(chips.length === 3, "3 чипа на экране в видимом режиме", chips.length);
+  /* открыли шторку списка (чат не на экране): пришедшие тулколы скрыты (.pend) */
+  win.eval("openDrawer(); 1");
+  await sleep(80);
+  gw.emit({ session_id: sid, type: "tool.start", seq: 9, payload: { tool_id: "c4", tool_name: "terminal", preview: "pwd" } });
+  gw.emit({ session_id: sid, type: "tool.start", seq: 10, payload: { tool_id: "c5", tool_name: "terminal", preview: "whoami" } });
+  await sleep(250);
+  chips = [...doc.querySelectorAll("#log .chip")];
+  const pendHidden = chips.filter(c => c.classList.contains("pend")).length;
+  check(chips.length === 5 && pendHidden === 2, "под шторкой 2 новых чипа скрыты (.pend)", { total: chips.length, pend: pendHidden });
+  /* ход завершается, пока чат не на экране */
+  gw.emit({ session_id: sid, type: "tool.complete", seq: 11, payload: { tool_id: "c4" } });
+  gw.emit({ session_id: sid, type: "tool.complete", seq: 12, payload: { tool_id: "c5" } });
+  gw.emit({ session_id: sid, type: "message.complete", seq: 13, payload: { text: "готово", status: "complete" } });
+  await sleep(400);
+  /* вернулись в чат (закрыли шторку) — ВСЕ чипы обязаны стать видимыми */
+  win.eval("closeDrawer(); 1");
+  await sleep(350);
+  chips = [...doc.querySelectorAll("#log .chip")];
+  let hiddenNow = chips.filter(c => c.classList.contains("pend")).map(c => c.textContent.trim());
+  check(chips.length === 5 && hiddenNow.length === 0, "после возврата в чат все 5 чипов видимы", { total: chips.length, hidden: hiddenNow });
+  const emptyRows = [...doc.querySelectorAll("#log .tools")].filter(b => !b.textContent.trim()).length;
+  check(emptyRows === 0, "пустых .tools-строк нет", emptyRows);
+  /* страховка: застрявший .pend в видимой ленте уходит в течение секунды (и при возврате из фона) */
+  const box = doc.querySelector("#log .tools");
+  const stuck = doc.createElement("div"); stuck.className = "chip pend"; stuck.textContent = "⚙stuck";
+  box.appendChild(stuck);
+  await sleep(1300);
+  check(!stuck.classList.contains("pend"), "застрявший .pend снят фоновой страховкой", stuck.className);
+  const stuck2 = doc.createElement("div"); stuck2.className = "chip pend"; stuck2.textContent = "⚙stuck2";
+  box.appendChild(stuck2);
+  setVis("hidden"); await sleep(50); setVis("visible"); await sleep(80);
+  check(!stuck2.classList.contains("pend"), "при возврате из фона .pend снимается сразу", stuck2.className);
+  dom.window.close();
+}
+
 async function s103_prompt_suggestion_ghost() {
   console.log("\n103. prompt.suggestion: ghost-подсказка после хода — Tab/→/тап заполняет черновик (не отправляет), Esc скрывает, чужой turn_id игнорируется");
   const srv = makeServer();
@@ -4872,6 +4936,7 @@ async function s97_session_list_animations() {
   await s102_direct_ws_no_rest_facade();
   await s103_prompt_suggestion_ghost();
   await s104_approval_cards_event_and_request();
+  await s105_hidden_run_chips_not_lost();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
