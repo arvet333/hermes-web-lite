@@ -469,7 +469,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 176";
+const BUILD = "v: 177";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || (/^https?:$/.test(location.protocol) ? location.origin : "http://127.0.0.1:8080"),
@@ -7167,36 +7167,152 @@ $("btn-back").addEventListener("click", async () => {
 });
 $("btn-close-drawer").addEventListener("click", closeDrawer);
 
-/* ---------- свайпы: слева-к центру открывает список, влево по списку закрывает ---------- */
+/* ---------- свайпы: шторка идёт за пальцем, отпустил — доезжает или возвращается ----------
+   Открытие — от левого края (EDGE), закрытие — влево в любом месте открытой шторки.
+   Направление определяем по первым ~7 px: вертикаль отдаём прокрутке, горизонталь тянем сами.
+   Скорость берём по последним ~110 мс движения: короткий резкий флик решает исход, иначе — половина пути. */
 (() => {
-  const EDGE = 28;      /* откуда считается «край экрана» */
-  const FAR = 60;       /* сколько надо протащить */
-  let startX = 0, startY = 0, tracking = false, fromEdge = false;
+  const EDGE = 28;        /* откуда начинается открывающий жест (край экрана) */
+  const LOCK = 7;         /* сдвиг пальца, после которого решаем: тянем шторку или скроллим */
+  const FLICK = 0.35;     /* скорость флика, px/мс */
+  const SNAP_MS = 240;    /* длительность докатывания на полную ширину */
+  const drawer = $("drawer");
+  let tracking = false, mode = null, wasOpen = false;
+  let startX = 0, startY = 0, baseX = 0, curX = 0, width = 0;
+  let samples = [], settling = false, cleanupT = 0;
+  let swallowClick = false, swT = 0;
   const desktop = () => !!(window.matchMedia && window.matchMedia("(min-width: 900px)").matches);
-  const isOpen = () => $("drawer").classList.contains("open");
+  const isOpen = () => drawer.classList.contains("open");
   const touch = (e) => (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]) || null;
+  const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+  const now = () => (window.performance && performance.now ? performance.now() : Date.now());
+
+  /* сдвиг шторки сейчас: во время докатывания — из вычисленного стиля, иначе край/ноль */
+  function visibleX(){
+    try {
+      const m = getComputedStyle(drawer).transform;
+      if (m && m !== "none"){
+        let mm = m.match(/matrix\(([^)]+)\)/);
+        if (mm) return parseFloat(mm[1].split(",")[4]) || 0;
+        mm = m.match(/translateX\((-?[\d.]+)px\)/);
+        if (mm) return parseFloat(mm[1]) || 0;
+      }
+    } catch {}
+    return isOpen() ? 0 : -(width || drawer.offsetWidth || window.innerWidth || 360);
+  }
+  function cleanupSettle(){
+    if (cleanupT){ clearTimeout(cleanupT); cleanupT = 0; }
+    if (mode === "drag") return;
+    settling = false;
+    drawer.style.transition = "";
+    drawer.style.transform = "";
+  }
+  drawer.addEventListener("transitionend", (e) => {
+    if (e.target !== drawer || e.propertyName !== "transform") return;
+    if (settling && mode !== "drag") cleanupSettle();
+  });
+
+  function settle(open, x, w, ms){
+    if (cleanupT){ clearTimeout(cleanupT); cleanupT = 0; }
+    const target = open ? 0 : -w;
+    if (open) openDrawer();
+    else if (isOpen()) closeDrawer();
+    drawer.classList.toggle("open", open);
+    settling = true;
+    drawer.style.transition = "none";
+    drawer.style.transform = `translateX(${x}px)`;
+    void drawer.offsetWidth;    /* зафиксировать старт перехода именно от позиции под пальцем */
+    drawer.style.transition = `transform ${ms}ms cubic-bezier(.2,.9,.3,1)`;
+    drawer.style.transform = `translateX(${target}px)`;
+    cleanupT = setTimeout(cleanupSettle, ms + 80);
+  }
 
   addEventListener("touchstart", (e) => {
     if (desktop() || e.touches.length !== 1) return;
     const t = touch(e); if (!t) return;
-    tracking = true;
+    wasOpen = isOpen();
+    if (!wasOpen && t.clientX > EDGE) return;
+    tracking = true; mode = null;
     startX = t.clientX; startY = t.clientY;
-    fromEdge = startX <= EDGE;
+    width = drawer.offsetWidth || window.innerWidth || 360;
+    samples = [{ x: startX, t: now() }];
+    if (settling){
+      /* шторка ещё доезжала — подхватываем с того места, где она на экране */
+      curX = visibleX();
+      if (cleanupT){ clearTimeout(cleanupT); cleanupT = 0; }
+      settling = false;
+      drawer.style.transition = "none";
+      drawer.style.transform = `translateX(${curX}px)`;
+    } else {
+      curX = wasOpen ? 0 : -width;
+    }
   }, { passive: true });
 
-  addEventListener("touchend", (e) => {
+  addEventListener("touchmove", (e) => {
     if (!tracking) return;
-    tracking = false;
-    if (desktop()) return;
     const t = touch(e); if (!t) return;
     const dx = t.clientX - startX, dy = t.clientY - startY;
-    if (Math.abs(dy) > Math.abs(dx)) return;            /* вертикальная прокрутка — не наше */
-    if (Math.abs(dx) < FAR) return;
-    if (!isOpen() && fromEdge && dx > 0){ openDrawer(); return; }
-    if (isOpen() && dx < 0){ closeDrawer(); }
-  }, { passive: true });
+    if (mode === null){
+      if (Math.abs(dx) < LOCK && Math.abs(dy) < LOCK) return;
+      if (Math.abs(dy) >= Math.abs(dx)){ tracking = false; mode = "scroll"; return; }
+      if (!wasOpen && dx <= 0){ tracking = false; mode = "scroll"; return; }
+      if (wasOpen && dx >= 0){ tracking = false; mode = "scroll"; return; }
+      mode = "drag"; baseX = curX;
+      drawer.style.transition = "none";
+      swallowClick = true;
+    }
+    if (mode !== "drag") return;
+    if (e.cancelable) e.preventDefault();
+    curX = clamp(baseX + dx, -width, 0);
+    drawer.style.transform = `translateX(${curX}px)`;
+    const tt = now();
+    samples.push({ x: t.clientX, t: tt });
+    while (samples.length > 2 && tt - samples[0].t > 110) samples.shift();
+  }, { passive: false });
 
-  addEventListener("touchcancel", () => { tracking = false; }, { passive: true });
+  function endDrag(e, cancelled){
+    const wasDrag = mode === "drag";
+    tracking = false; mode = null;
+    if (!wasDrag) return;
+    const tt = now();
+    const t = cancelled ? null : touch(e);
+    if (t && samples.length){
+      const last = samples[samples.length - 1];
+      if (last.x !== t.clientX) samples.push({ x: t.clientX, t: tt });
+    }
+    let v = 0;
+    if (samples.length >= 2){
+      /* скорость — по последнему короткому отрезку; если палец перед отпусканием замер — не флик */
+      const a = samples[samples.length - 2], b = samples[samples.length - 1];
+      const dt = b.t - a.t;
+      if (dt > 0 && tt - b.t <= 120) v = (b.x - a.x) / dt;
+    }
+    const x = curX;
+    const openProgress = (x + width) / width;
+    let targetOpen;
+    if (cancelled) targetOpen = wasOpen;
+    else if (v > FLICK) targetOpen = true;
+    else if (v < -FLICK) targetOpen = false;
+    else targetOpen = openProgress > 0.5;
+    const dist = Math.abs((targetOpen ? 0 : -width) - x);
+    const ms = Math.max(120, Math.round(SNAP_MS * dist / Math.max(1, width)));
+    settle(targetOpen, x, width, ms);
+    if (swallowClick){
+      clearTimeout(swT);
+      swT = setTimeout(() => { swallowClick = false; swT = 0; }, 120);
+    }
+  }
+  addEventListener("touchend", (e) => endDrag(e, false), { passive: true });
+  addEventListener("touchcancel", (e) => endDrag(e, true), { passive: true });
+
+  /* после протягивания браузер может дослать click по строке под пальцем — гасим один */
+  addEventListener("click", (e) => {
+    if (!swallowClick) return;
+    swallowClick = false;
+    if (swT){ clearTimeout(swT); swT = 0; }
+    e.preventDefault();
+    e.stopPropagation();
+  }, true);
 })();
 
 /* ---------- старт ---------- */

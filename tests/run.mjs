@@ -4834,6 +4834,159 @@ async function s97_session_list_animations() {
   dom.window.close();
 }
 
+async function s106_drawer_swipe_follows_finger() {
+  console.log("\n106. шторка списка тянется за пальцем (свайп), отпустил — доезжает или возвращается");
+  const srv = makeServer();
+  srv.addSession("dr1", "Шторка", { source: "telegram" });
+  srv.addMsg("dr1", { id: 1, role: "user", content: "привет", timestamp: 1000 });
+  srv.addMsg("dr1", { id: 2, role: "assistant", content: "ответ", timestamp: 1001 });
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "dr1", hl_srv: "http://127.0.0.1:8080", hl_key: "" } });
+  const win = W(dom), doc = win.document;
+  await sleep(150);
+  const drawer = doc.getElementById("drawer");
+  const WIDTH = win.innerWidth;                    /* 1024 в jsdom */
+  let clock = 1000;
+  Object.defineProperty(win.performance, "now", { configurable: true, value: () => clock });
+  const tev = (type, x, y = 400) => {
+    const e = new win.Event(type, { bubbles: true, cancelable: true });
+    const t = { clientX: x, clientY: y, identifier: 1 };
+    Object.defineProperty(e, "touches", { value: (type === "touchend" || type === "touchcancel") ? [] : [t] });
+    Object.defineProperty(e, "changedTouches", { value: [t] });
+    win.dispatchEvent(e);
+    return e;
+  };
+  const state = () => ({ open: drawer.classList.contains("open"),
+    transform: drawer.style.transform, transition: drawer.style.transition });
+
+  /* закрыто → тянем от края вправо: шторка едет ровно за пальцем (без CSS-перехода) */
+  clock = 1000;
+  tev("touchstart", 10);
+  clock = 1020;
+  tev("touchmove", 60);
+  let st = state();
+  check(st.open === false && st.transform === `translateX(${-(WIDTH - 50)}px)` && st.transition === "none",
+    "шторка идёт за пальцем: сдвиг = палец (50 px)", st);
+  clock = 1040;
+  tev("touchmove", 300);
+  st = state();
+  check(st.transform === `translateX(${-(WIDTH - 290)}px)`, "движение продолжает следовать за пальцем (290 px)", st);
+  clock = 1080;
+  tev("touchmove", 600);                           /* 590 px — больше половины */
+  clock = 1400;                                    /* палец замер перед отпусканием — не флик */
+  tev("touchend", 600);
+  st = state();
+  check(st.open === true && st.transform === "translateX(0px)" && /^transform \d+ms /.test(st.transition),
+    "отпустил за половиной — шторка доезжает и открывается", st);
+  await sleep(320);
+  st = state();
+  check(st.open === true && st.transform === "" && st.transition === "",
+    "после докатывания инлайн-стили сняты, класс open остался", st);
+
+  /* резкий короткий флик открывает, даже не доходя до половины */
+  win.eval("closeDrawer(); 1");
+  clock = 2000;
+  tev("touchstart", 10);
+  clock = 2020;
+  tev("touchmove", 20);
+  clock = 2040;
+  tev("touchmove", 80);
+  clock = 2050;
+  tev("touchend", 100);                            /* 90 px, скорость 2 px/мс */
+  st = state();
+  check(st.open === true && st.transform === "translateX(0px)", "короткий резкий флик открывает шторку", st);
+  await sleep(320);
+
+  /* открыто → тянем влево: едет за пальцем; меньше половины и без флика — возвращается */
+  clock = 3000;
+  tev("touchstart", 500);
+  clock = 3020;
+  const mv = tev("touchmove", 450);
+  st = state();
+  check(st.open === true && st.transform === "translateX(-50px)", "открытая шторка едет влево за пальцем", st);
+  check(mv.defaultPrevented === true, "горизонтальное движение пальца гасит прокрутку", mv.defaultPrevented);
+  clock = 3040;
+  tev("touchmove", 380);                           /* 120 px из 1024 */
+  clock = 3300;
+  tev("touchend", 380);
+  st = state();
+  check(st.open === true && st.transform === "translateX(0px)", "меньше половины и без флика — шторка возвращается", st);
+  await sleep(320);
+
+  /* протянул влево больше половины — закрывается */
+  clock = 4000;
+  tev("touchstart", 700);
+  clock = 4020;
+  tev("touchmove", 600);
+  clock = 4040;
+  tev("touchmove", 50);                            /* 650 px из 1024 */
+  clock = 4300;
+  tev("touchend", 50);
+  st = state();
+  check(st.open === false && st.transform === `translateX(${-WIDTH}px)`,
+    "протянул влево больше половины — шторка закрывается", st);
+  await sleep(340);
+  st = state();
+  check(st.open === false && st.transform === "" && st.transition === "",
+    "после закрытия инлайн-стили сняты", st);
+
+  /* из середины экрана закрытая шторка не выезжает */
+  clock = 5000;
+  tev("touchstart", 400);
+  clock = 5020;
+  tev("touchmove", 700);
+  clock = 5040;
+  tev("touchend", 700);
+  st = state();
+  check(st.open === false && st.transform === "", "из середины экрана закрытая шторка не выезжает", st);
+
+  /* от края, но вертикально — не свайп, прокрутку не гасим */
+  clock = 6000;
+  tev("touchstart", 10, 400);
+  clock = 6020;
+  const vm = tev("touchmove", 14, 480);
+  clock = 6040;
+  tev("touchend", 14, 480);
+  st = state();
+  check(st.open === false && st.transform === "" && vm.defaultPrevented === false,
+    "вертикальный жест не тянет шторку и не гасит прокрутку", { ...st, prevented: vm.defaultPrevented });
+
+  /* touchcancel возвращает шторку туда, где она была */
+  clock = 7000;
+  tev("touchstart", 10);
+  clock = 7020;
+  tev("touchmove", 50);
+  clock = 7040;
+  tev("touchmove", 300);
+  tev("touchcancel", 300);
+  st = state();
+  check(st.open === false && st.transform === `translateX(${-WIDTH}px)`,
+    "отмена жеста (touchcancel) возвращает шторку на место", st);
+  await sleep(320);
+
+  /* click, случайно прилетевший по строке под пальцем после свайпа, гасится один раз */
+  const row = doc.querySelector('#sessions .srow[data-sid="dr1"]');
+  let rowClicks = 0;
+  row.addEventListener("click", () => { rowClicks++; });
+  clock = 8000;
+  tev("touchstart", 10);
+  clock = 8020;
+  tev("touchmove", 60);
+  clock = 8040;
+  tev("touchmove", 400);
+  clock = 8060;
+  tev("touchmove", 700);
+  tev("touchend", 700);
+  const clickEv = new win.MouseEvent("click", { bubbles: true, cancelable: true });
+  row.dispatchEvent(clickEv);
+  check(rowClicks === 0 && clickEv.defaultPrevented === true,
+    "click сразу после свайпа погашен", { rowClicks, prevented: clickEv.defaultPrevented });
+  await sleep(160);
+  row.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true }));
+  check(rowClicks === 1, "обычный клик после свайпа работает", rowClicks);
+  await sleep(350);
+  dom.window.close();
+}
+
 (async () => {
   await s98_media_directives_render();
   await s97_session_list_animations();
@@ -4937,6 +5090,7 @@ async function s97_session_list_animations() {
   await s103_prompt_suggestion_ghost();
   await s104_approval_cards_event_and_request();
   await s105_hidden_run_chips_not_lost();
+  await s106_drawer_swipe_follows_finger();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
