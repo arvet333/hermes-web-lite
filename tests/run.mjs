@@ -5230,6 +5230,32 @@ async function s109_unseen_animate_seen_instant() {
   }
 }
 
+async function s110_hidden_compaction_row_not_rendered() {
+  console.log("\n110. display_kind=hidden (сводка компактизации в конце выдачи истории) не рисуется как сообщение");
+  const srv = makeServer();
+  srv.addSession("hid1", "Чат со сводкой компактизации");
+  srv.addMsg("hid1", { id: 1, role: "user", content: "вопрос", timestamp: 1000 });
+  srv.addMsg("hid1", { id: 2, role: "assistant", content: "нормальный ответ", timestamp: 1010 });
+  /* как отдаёт гейтвей: hidden-строка приходит после обычных сообщений, роль assistant */
+  srv.addMsg("hid1", { id: 3, role: "assistant", timestamp: 1050, display_kind: "hidden",
+    content: "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted...\nмного служебных строк" });
+  srv.addMsg("hid1", { id: 4, role: "user", timestamp: 1060, display_kind: "hidden", content: "скрытый служебный промпт" });
+  srv.resumeFor = () => ({ running: false, pending: [] });
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "hid1", hl_sess: "hid1",
+    hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom);
+  await sleep(700);
+  await win.eval("loadSession('hid1')");
+  await sleep(450);
+  const logText = win.document.getElementById("log").textContent || "";
+  check(logText.includes("нормальный ответ"), "обычный ответ на месте");
+  check(!logText.includes("CONTEXT COMPACTION") && !logText.includes("много служебных строк"),
+    "сводка компактизации (hidden) не показана в ленте");
+  check(!logText.includes("скрытый служебный промпт"), "hidden-строка пользователя тоже скрыта");
+  check(win.document.querySelectorAll("#log .msg.agent").length === 1, "в ленте один пузырь ассистента");
+  dom.window.close();
+}
+
 (async () => {
   await s98_media_directives_render();
   await s97_session_list_animations();
@@ -5337,6 +5363,7 @@ async function s109_unseen_animate_seen_instant() {
   await s107_tools_text_spacing_equal();
   await s108_new_chat_failure_toast_after_switch();
   await s109_unseen_animate_seen_instant();
+  await s110_hidden_compaction_row_not_rendered();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

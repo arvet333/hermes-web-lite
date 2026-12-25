@@ -2110,3 +2110,22 @@ ctx; тулкол сразу fresh), 93 (syncBubbleNode не обрывает `.
   0/70 мс, текст после них), s89/s94–s96/s105; полный прогон 726 ok, 0 fail; Chrome:
   возврат в середине хода — волна только по невиденным чипам (replays seen = 0), нет
   `sendPop`; возврат после финала — один cache-рендер, повторных рендеров и моргания нет.
+
+
+## v: 185: в ленте больше не показывается сводка компактизации (display_kind=hidden)
+
+- Симптом (25.12): после перезапуска приложения при входе в чат последним сообщением
+  ассистента показывалась сводка компактизации контекста (`[CONTEXT COMPACTION —
+  REFERENCE ONLY] …`, куча служебных строк). После перехода в другую сессию и обратно
+  пропадала: в первом рендере строки шли в порядке выдачи REST (hidden-строка приезжает
+  в конце, после обычных сообщений, с ролью assistant), а при повторном входе
+  `mergeMsgs` пересортировывал по timestamp и строка уходила вверх в историю.
+- Причина: gateway пишет model-facing строки с `display_kind="hidden"` (сводка
+  компактизации, служебные решения композера; `gateway/session_display.HIDDEN`,
+  compaction_display), официальный клиент их не рисует; у нас `machineryRow` скрывал
+  только internal_notification/process_complete/async_delegation_complete.
+- Фикс: `"hidden"` добавлен в `MACHINERY_KINDS` → отфильтровано в `visibleRow`,
+  `turnAfterIdOf`, `assistantFinalKey/Ts`, `snapCompact` (снимок тоже), событиях
+  `message.start` (`wsForeignAdopt`, `wsPendingAdmission`).
+- Проверено: тест 110 (hidden-сводка и hidden-строка пользователя не рисуются, обычный
+  ответ на месте, один пузырь ассистента); полный прогон 730 ok, 0 fail.

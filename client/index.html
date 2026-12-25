@@ -470,7 +470,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 184";
+const BUILD = "v: 185";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || (/^https?:$/.test(location.protocol) ? location.origin : "http://127.0.0.1:8080"),
@@ -5531,7 +5531,12 @@ const HIST_VISIBLE = 30;   /* видимых пузырей добираем з�
    человека: гейтвей пишет их role=user с display_kind, REST отдаёт это поле. В ленте им
    не место (в чат «подтянулось [IMPORTANT: Background process …]»). Набор — как в
    agent/turn_empty_response.py::_MACHINERY_DISPLAY_KINDS. */
-const MACHINERY_KINDS = new Set(["internal_notification", "process_complete", "async_delegation_complete"]);
+const MACHINERY_KINDS = new Set(["internal_notification", "process_complete", "async_delegation_complete", "hidden"]);
+/* display_kind=hidden — строки «только для модели» (сводка компактизации контекста,
+   служебные решения композера; gateway session_display.HIDDEN): клиент официально их
+   не рисует. В истории они могут прийти в конце выдачи (и как assistant с кучей строк
+   «[CONTEXT COMPACTION…]») — без этого фильтра после перезапуска они показывались как
+   последнее сообщение ассистента. */
 function machineryRow(m){ return !!(m && m.display_kind && MACHINERY_KINDS.has(String(m.display_kind))); }
 function visibleRow(m){
   if (!m || (m.role !== "user" && m.role !== "assistant")) return false;
