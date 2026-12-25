@@ -5153,6 +5153,83 @@ async function s108_new_chat_failure_toast_after_switch() {
   dom.window.close();
 }
 
+async function s109_unseen_animate_seen_instant() {
+  console.log("\n109. правило «видел → сразу, не видел → плавно»: чипы и текст истории по hl_tool_seen/hl_text_seen");
+  const tsHash = (t) => {
+    const s = String(t || "").replace(/\s+/g, " ").trim();
+    let h = 5381;
+    for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+    return h.toString(36) + ":" + s.length;
+  };
+  const finalText = "Готово: все три шага проверены, ответ записан в историю пока чат был закрыт.";
+  const mkSrv = () => {
+    const srv = makeServer();
+    srv.addSession("o109", "Другой");
+    srv.addMsg("o109", { id: 1, role: "user", content: "тут", timestamp: 900 });
+    srv.addSession("h109", "Фон-финал");
+    const t109 = Date.now() / 1000 - 2;
+    srv.addMsg("h109", { id: 1, role: "user", content: "сделай", timestamp: t109 });
+    for (let i = 1; i <= 3; i++){
+      srv.addMsg("h109", { id: 10 + i, role: "assistant", content: "", timestamp: t109 + i,
+        tool_calls: [{ id: "k109" + i, function: { name: "terminal", arguments: JSON.stringify({ command: "echo " + i }) } }] });
+      srv.addMsg("h109", { id: 20 + i, role: "tool", tool_call_id: "k109" + i, tool_name: "terminal",
+        content: '{"status":"ok"}', timestamp: t109 + i + 0.1 });
+    }
+    srv.addMsg("h109", { id: 30, role: "assistant", content: finalText, timestamp: t109 + 5 });
+    srv.resumeFor = () => ({ running: false, pending: [] });
+    return srv;
+  };
+  /* (а) всё уже видел: чипы и текст сразу, без fresh/.rw */
+  {
+    const srv = mkSrv();
+    const dom = await boot(srv, { prefillLocalStorage: { hl_session: "o109", hl_sess: "o109",
+      hl_srv: "http://127.0.0.1:8642", hl_key: "testkey",
+      hl_tool_seen: JSON.stringify({ h109: ["k1091", "k1092", "k1093"] }),
+      hl_text_seen: JSON.stringify({ h109: [tsHash(finalText)] }) } });
+    const win = W(dom);
+    await sleep(700);
+    await win.eval("loadSession('h109')");
+    await sleep(450);
+    const o = JSON.parse(win.eval(`JSON.stringify((() => {
+      const chips = [...document.querySelectorAll('#log .msg.agent[data-hist="1"] .chip')];
+      return { n: chips.length, fresh: chips.filter(c => c.classList.contains("fresh")).length,
+        delays: chips.map(c => c.style.animationDelay || ""),
+        rw: document.querySelectorAll('#log .msg.agent[data-hist="1"] .rw').length };
+    })())`));
+    check(o.n === 3 && o.fresh === 0 && o.rw === 0, "виденные чипы и текст показаны сразу (без fresh/.rw)", o);
+    check(o.delays.every(d => !d), "у виденных чипов нет задержек-каскада", o.delays);
+    dom.window.close();
+  }
+  /* (б) видел только первый чип: он сразу, два других — волной; текст — кусками после них */
+  {
+    const srv = mkSrv();
+    const dom = await boot(srv, { prefillLocalStorage: { hl_session: "o109", hl_sess: "o109",
+      hl_srv: "http://127.0.0.1:8642", hl_key: "testkey",
+      hl_tool_seen: JSON.stringify({ h109: ["k1091"] }) } });
+    const win = W(dom);
+    await sleep(700);
+    await win.eval("loadSession('h109')");
+    await sleep(450);
+    const o = JSON.parse(win.eval(`JSON.stringify((() => {
+      const chips = [...document.querySelectorAll('#log .msg.agent[data-hist="1"] .chip')];
+      const rws = [...document.querySelectorAll('#log .msg.agent[data-hist="1"] .rw')];
+      return { n: chips.length,
+        seenFresh: chips[0].classList.contains("fresh"),
+        unseenFresh: chips.slice(1).map(c => c.classList.contains("fresh")),
+        d1: chips[1].style.animationDelay, d2: chips[2].style.animationDelay,
+        rw: rws.length, rwMin: rws.length ? Math.min(...rws.map(e => parseFloat(e.style.animationDelay) || 0)) : -1,
+        seenTools: JSON.parse(localStorage.getItem("hl_tool_seen") || "{}").h109 || [] };
+    })())`));
+    check(o.n === 3 && o.seenFresh === false && o.unseenFresh.every(Boolean),
+      "виденный чип сразу, невиденные — с fresh-волной", o);
+    check(o.d1 === "0ms" && o.d2 === "70ms", "невиденные чипы идут по очереди (0, 70 мс)", [o.d1, o.d2]);
+    check(o.rw > 0 && o.rwMin >= 490, "текст раскрывается кусками .rw после чипов", { rw: o.rw, rwMin: o.rwMin });
+    check(o.seenTools.includes("k1092") && o.seenTools.includes("k1093"),
+      "показанные чипы помечены увиденными (повторно не анимируются)", o.seenTools);
+    dom.window.close();
+  }
+}
+
 (async () => {
   await s98_media_directives_render();
   await s97_session_list_animations();
@@ -5259,6 +5336,7 @@ async function s108_new_chat_failure_toast_after_switch() {
   await s106_drawer_swipe_follows_finger();
   await s107_tools_text_spacing_equal();
   await s108_new_chat_failure_toast_after_switch();
+  await s109_unseen_animate_seen_instant();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

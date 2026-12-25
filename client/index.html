@@ -470,7 +470,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 182";
+const BUILD = "v: 184";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || (/^https?:$/.test(location.protocol) ? location.origin : "http://127.0.0.1:8080"),
@@ -1010,7 +1010,13 @@ async function wsForeignFinish(ctx, runId, textEl, toolsEl, typingEl){
       loadSession(sid, { silent: true });
     }, 1200);
   } else {
-    if (sid !== S.sessionId) prefetchHistCache(sid, true);
+    if (sid !== S.sessionId){
+      prefetchHistCache(sid, true);
+      /* финальная строка могла лечь в базу чуть позже события финиша — повторяем
+         обновление кэша, иначе при открытии чата сперва покажется старый кэш, а
+         потом дорисуется последний ответ */
+      refreshHistCache(sid, 1500);
+    }
     if (ctx.whenDone) ctx.whenDone();
   }
   updateSendButton();
@@ -1971,6 +1977,7 @@ function revealLivePart(ctx, part, baseMs){
   /* уже раскрыт и .rw на месте — не перезапускаем; если spans затёрли (sync/repaint) — раскрываем заново */
   if (part._revealed && part.el.querySelectorAll(".rw").length) return;
   part._pendingReveal = false;
+  if (part.el.textContent) markTextSeen(ctx && (ctx.sid || S.sessionId) || S.sessionId, part.el.textContent);
   try { part.el.classList.remove("fresh"); part.el.classList.add("revealHost"); } catch {}
   /* текст — после чипов этого пузыря (сверху вниз: сначала тулколы, потом текст) */
   revealDoneText(part.el, Math.max(baseMs || 0, chipRevealTailMs(ctx)));
@@ -2014,14 +2021,29 @@ function revealPendingChips(ctx){
     if (p && p.t === "tool" && p.el && p.el.isConnected
         && (p._pendingChipReveal || (p.el.classList && p.el.classList.contains("pend")))) pend.push(p);
   if (!pend.length) return 0;
-  let n = 0;
-  const total = pend.length;
+  /* видел → сразу, не видел → плавно: уже показанный тулкол (из прошлого захода)
+     просто открываем без fresh, новые (пришли в фоне) — волной */
+  const sid = ctx.sid || S.sessionId;
+  const unseen = pend.filter(p => {
+    const tid = (p.el.dataset && p.el.dataset.tid) || p.id || "";
+    return !(tid && toolWasSeen(sid, tid));
+  });
   for (const p of pend){
-    applyChipFresh(ctx, p.el, chipWaveDelay(n, total));
     p._pendingChipReveal = false;
+    const tid = (p.el.dataset && p.el.dataset.tid) || p.id || "";
+    if (unseen.indexOf(p) >= 0) continue;
+    try { p.el.classList.remove("pend"); } catch {}
+    if (tid) markToolSeen(sid, tid);
+  }
+  let n = 0;
+  const total = unseen.length;
+  for (const p of unseen){
+    const tid = (p.el.dataset && p.el.dataset.tid) || p.id || "";
+    applyChipFresh(ctx, p.el, chipWaveDelay(n, total));
+    if (tid) markToolSeen(sid, tid);
     n++;
   }
-  diagSend({ kind: "reveal", action: "chips", sid: String(ctx.sid || "").slice(-8), n, force: true });
+  if (n) diagSend({ kind: "reveal", action: "chips", sid: String(sid || "").slice(-8), n, force: true });
   return chipWaveTailMs(total);
 }
 function flushPendingReveals(ctx){
@@ -2042,51 +2064,80 @@ function revealLogPendingChips(animate){
     if (!log) return 0;
     const chips = [...log.querySelectorAll(".chip.pend")];
     if (!chips.length) return 0;
+    const sid = S.sessionId || "";
     const canAnim = (animate !== false) && document.visibilityState === "visible" && histMotionOk();
-    chips.forEach((chip, i) => {
+    /* видел → сразу; не видел (пришёл в фоне) → плавно волной */
+    const unseen = chips.filter(ch => {
+      const tid = ch.dataset && ch.dataset.tid;
+      return !(tid && toolWasSeen(sid, tid));
+    });
+    chips.forEach((chip) => {
+      const tid = chip.dataset && chip.dataset.tid;
+      const anim = canAnim && unseen.indexOf(chip) >= 0;
       try {
         chip.style.animation = "";
-        chip.style.animationDelay = canAnim ? (chipWaveDelay(i, chips.length) + "ms") : "";
+        chip.style.animationDelay = anim ? (chipWaveDelay(unseen.indexOf(chip), unseen.length) + "ms") : "";
       } catch {}
       chip.classList.remove("pend");
-      if (canAnim){
+      if (anim){
         try { void chip.offsetWidth; } catch {}
         chip.classList.add("fresh");
         chip._freshAt = Date.now();
       }
+      if (tid) markToolSeen(sid, tid);
     });
     return chips.length;
   } catch { return 0; }
 }
-/* Чипы последнего хода в истории (пришли, пока чат был закрыт/в фоне) появляются
-   по очереди, как и чипы живого пузыря. Класс fresh не влияет на канонический ключ
-   пузыря (histBubbleKey смотрит текст чипов), поэтому следующий soft-diff их не сотрёт. */
+/* Чипы последнего хода в истории: невиденные (пришли, пока чат был закрыт/в фоне)
+   появляются по очереди, как и чипы живого пузыря; уже виденные — сразу, без волны.
+   Класс fresh не влияет на канонический ключ пузыря (histBubbleKey смотрит текст чипов),
+   поэтому следующий soft-diff их не сотрёт. */
 function revealHistoryChips(agentEl){
   try {
     if (!agentEl || !agentEl.querySelectorAll) return 0;
+    const sid = S.sessionId || "";
     const chips = [...agentEl.querySelectorAll(".tools .chip")];
-    chips.forEach((chip, i) => applyChipFresh(null, chip, chipWaveDelay(i, chips.length)));
-    if (chips.length) diagSend({ kind: "reveal", action: "history_chips",
-      sid: String(S.sessionId || "").slice(-8), n: chips.length, force: true });
-    return chipWaveTailMs(chips.length);   /* сколько ждать до старта текста */
+    const unseen = chips.filter(chip => {
+      const tid = chip.dataset && chip.dataset.tid;
+      return !(tid && toolWasSeen(sid, tid));
+    });
+    unseen.forEach((chip, i) => {
+      applyChipFresh(null, chip, chipWaveDelay(i, unseen.length));
+      const tid = chip.dataset && chip.dataset.tid;
+      if (tid) markToolSeen(sid, tid);
+    });
+    if (unseen.length) diagSend({ kind: "reveal", action: "history_chips",
+      sid: String(sid).slice(-8), n: unseen.length, force: true });
+    return chipWaveTailMs(unseen.length);   /* сколько ждать до старта текста */
   } catch { return 0; }
 }
 function revealLastHistoryFinal(){
   try {
     const agents = [...log.querySelectorAll('.msg.agent[data-hist="1"]')];
+    const sid = S.sessionId || "";
     for (let i = agents.length - 1; i >= 0; i--){
       const el = agents[i];
       const parts = [...el.children].filter(c => c.classList && !c.classList.contains("tools")
         && String(c.textContent || "").trim());
-      const target = parts[parts.length - 1];
-      if (!target) continue;
-      if (target._revealing) return false;
-      /* сверху вниз: сначала чипы тулколов, после них — финальный текст */
-      const chipsTail = revealHistoryChips(el);
-      revealDoneText(target, chipsTail);
-      diagSend({ kind: "reveal", action: "history", chars: String(target.textContent || "").length,
-        rw: target.querySelectorAll(".rw").length, force: true });
-      return true;
+      if (!parts.length) continue;
+      const lastTarget = parts[parts.length - 1];
+      if (lastTarget._revealing) return false;
+      /* сверху вниз: сначала невиденные чипы тулколов (виденные стоят на месте),
+         затем невиденные текстовые части кусками .rw (виденные — сразу) */
+      let base = revealHistoryChips(el);
+      let any = false;
+      for (const part of parts){
+        if (textWasSeen(sid, part.textContent)) continue;
+        if (part._revealing) continue;
+        revealDoneText(part, base);
+        markTextSeen(sid, part.textContent);
+        diagSend({ kind: "reveal", action: "history", chars: String(part.textContent || "").length,
+          rw: part.querySelectorAll(".rw").length, force: true });
+        any = true;
+        base += 650;
+      }
+      return any || true;
     }
   } catch {}
   return false;
@@ -2209,6 +2260,80 @@ function liveFinalAlreadyShown(sid, msgs){
   const t = assistantFinalNorm(msgs);
   return !!(t && liveFinalSeenText.get(sid) === t);
 }
+
+/* ── Правило показа: «видел → сразу, не видел → плавно» ────────────────────────────
+   Тулкол и текст, пришедшие, пока приложение было в фоне / открыт другой чат,
+   появляются с анимацией; всё, что человек уже видел на экране, — сразу, без повтора.
+   Храним по сессии id увиденных тулколов (data-tid на чипе) и хэши показанных текстов
+   ассистента. localStorage, как hl_final_seen: переживает перезагрузки. */
+const TOOL_SEEN_LS = "hl_tool_seen";
+const TEXT_SEEN_LS = "hl_text_seen";
+function _loadSeenMap(key){
+  try { const o = JSON.parse(localStorage.getItem(key) || "{}"); return (o && typeof o === "object" && !Array.isArray(o)) ? o : {}; }
+  catch { return {}; }
+}
+let _seenMap = { tools: _loadSeenMap(TOOL_SEEN_LS), texts: _loadSeenMap(TEXT_SEEN_LS) };
+let _seenSaveT = 0;
+function _seenSave(){
+  if (_seenSaveT) return;
+  _seenSaveT = setTimeout(() => {
+    _seenSaveT = 0;
+    try {
+      for (const [k, m] of [["tools", _seenMap.tools], ["texts", _seenMap.texts]]){
+        const ids = Object.keys(m);
+        while (ids.length > 60) delete m[ids.shift()];
+        localStorage.setItem(k === "tools" ? TOOL_SEEN_LS : TEXT_SEEN_LS, JSON.stringify(m));
+      }
+    } catch {}
+  }, 300);
+}
+function _seenAdd(mapName, sid, val){
+  const k = String(sid || ""), v = String(val || "");
+  if (!k || !v) return false;
+  const m = _seenMap[mapName];
+  const l = Array.isArray(m[k]) ? m[k] : (m[k] = []);
+  if (l.indexOf(v) >= 0){ delete m[k]; m[k] = l; return false; }   /* освежить ключ */
+  l.push(v);
+  if (l.length > 400) l.splice(0, l.length - 400);
+  delete m[k]; m[k] = l;
+  _seenSave();
+  return true;
+}
+function _seenHas(mapName, sid, val){
+  const k = String(sid || ""), v = String(val || "");
+  if (!k || !v) return false;
+  const l = _seenMap[mapName][k];
+  return Array.isArray(l) && l.indexOf(v) >= 0;
+}
+function toolWasSeen(sid, tid){ return _seenHas("tools", sid, tid); }
+function markToolSeen(sid, tid){ _seenAdd("tools", sid, tid); }
+function textSeenNorm(t){ return String(t || "").replace(/\s+/g, " ").trim(); }
+function textSeenHash(t){
+  const s = textSeenNorm(t);
+  if (!s) return "";
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+  return h.toString(36) + ":" + s.length;
+}
+function textWasSeen(sid, text){ return _seenHas("texts", sid, textSeenHash(text)); }
+function markTextSeen(sid, text){ _seenAdd("texts", sid, textSeenHash(text)); }
+/* Всё, что сейчас реально на экране, человек увидел: после отрисовки/раскрытия
+   помечаем, чтобы при следующем открытии это не анимировалось заново. */
+function markLogChipsSeen(sid){
+  if (!sid || !log) return;
+  for (const chip of log.querySelectorAll(".chip")){
+    const tid = chip.dataset && chip.dataset.tid;
+    if (tid) markToolSeen(sid, tid);
+  }
+}
+function markLogTextSeen(sid){
+  if (!sid || !log) return;
+  for (const el of log.querySelectorAll('.msg.agent > div:not(.tools):not(.typing)')){
+    const t = el.textContent || "";
+    if (textSeenNorm(t)) markTextSeen(sid, t);
+  }
+}
+
 
 /* Чипы берём из самой истории: API отдаёт у ассистентских сообщений tool_calls, а у
    tool-сообщений — результат и tool_call_id. Никаких записей в localStorage: они
@@ -2649,7 +2774,7 @@ function wsSyncCtxChips(ctx, msgs){
         let chip = p.el && inHost(p.el) ? p.el : null;
         if (!chip){
           const tmp = document.createElement("div");
-          tmp.innerHTML = chipHtml({ name: p.name, pv: p.pv, ok: p.ok });
+          tmp.innerHTML = chipHtml({ id: p.id, name: p.name, pv: p.pv, ok: p.ok });
           chip = tmp.firstElementChild;
           const prev = merged[idx - 1];
           if (prev && prev.t === "tool" && prev.el && inHost(prev.el)
@@ -2660,8 +2785,10 @@ function wsSyncCtxChips(ctx, msgs){
             curBox = document.createElement("div"); curBox.className = "tools";
             placeNew(curBox, idx);
           }
-          if (textPartInView(ctx)) freshClass(chip);
-          else { p._pendingChipReveal = true; chip.classList.add("pend"); }
+          if (textPartInView(ctx)){
+            freshClass(chip);
+            if (p.id) markToolSeen(ctx.sid || S.sessionId, p.id);
+          } else { p._pendingChipReveal = true; chip.classList.add("pend"); }
           curBox.appendChild(chip);
           p.el = chip;
         } else {
@@ -2711,11 +2838,11 @@ function wsSyncCtxChips(ctx, msgs){
     } else {
       if (!curBox){ curBox = document.createElement("div"); curBox.className = "tools"; host.appendChild(curBox); }
       const hadEl = !!p.el;
-      curBox.insertAdjacentHTML("beforeend", chipHtml({ name: p.name, pv: p.pv, ok: p.ok }));
+      curBox.insertAdjacentHTML("beforeend", chipHtml({ id: p.id, name: p.name, pv: p.pv, ok: p.ok }));
       p.el = curBox.lastElementChild;
       if (p._pendingChipReveal || (!hadEl && !textPartInView(ctx))){
         p._pendingChipReveal = true; p.el.classList.add("pend");
-      }
+      } else if (p.id) markToolSeen(ctx.sid || S.sessionId, p.id);
       ctx.tools.push(p);
       if (p.id) ctx.toolIds.add(p.id);
     }
@@ -2834,6 +2961,36 @@ function prefetchHistCache(id, force){
       }
     } catch {}
   }, 120));
+}
+/* После своего хода (или фонового в другом чате) строки хода уже лежат в базе, а кэш/
+   сигнатура ленты ещё старые: возврат показывал устаревший кэш, и через полсекунды
+   пузырь молча подменялся свежим (моргание, скачок). Обновляем только данные ленты
+   (кэш/снимок/историю в памяти), не трогая экран. */
+const histRefreshT = new Map();
+function refreshHistCache(sid, delay){
+  if (!sid) return;
+  const old = histRefreshT.get(sid);
+  if (old) clearTimeout(old);
+  histRefreshT.set(sid, setTimeout(async () => {
+    histRefreshT.delete(sid);
+    try {
+      const r = await fetchMessagesJson(`/api/sessions/${encodeURIComponent(sid)}/messages?limit=${HIST_OPEN}&order=latest&include_compacted=1&tool_preview_chars=${HIST_TOOL_PREVIEW}`);
+      if (!r || !r.ok) return;
+      const d = r.data || {};
+      const page = d.messages || d.data || [];
+      if (!page.length) return;
+      const cur = histCache.get(sid);
+      const live = S.sessionId === sid && histSid === sid && Array.isArray(histMsgs) && histMsgs.length;
+      const base = live ? histMsgs : (cur && cur.msgs) || [];
+      const merged = base.length ? mergeMsgs(base, page) : page;
+      rememberHist(sid, merged, cur ? cur.more : false, cur ? cur.cursor : "");
+      const rc = S.runs.get(sid);
+      if (live && !(rc && !rc.done) && S.sessionId === sid && logOwner === sid){
+        histMsgs = mergeLocalPendingUsers(sid, merged.slice());
+        histSig[sid] = histSigFor(sid, histMsgs);
+      }
+    } catch {}
+  }, delay == null ? 120 : delay));
 }
 function rememberHist(sid, msgs, more, cursor){
   if (!sid || !msgs || !msgs.length) return;
@@ -3056,8 +3213,28 @@ function histBubbleKey(el){
   return k;
 }
 function histKeyOf(el){ return (el && el._hk) || histBubbleKey(el); }
+function _patchChipInPlace(ax, bx){
+  /* тот же чип, только статус/класс мог поменяться (… → ✓/✗): обновляем текст
+     метки и классы на месте, не пересоздавая узел (никаких морганий) */
+  try {
+    const ca = [...ax.children], cb = [...bx.children];
+    if (ca.length === cb.length){
+      for (let i = 0; i < cb.length; i++){
+        if (ca[i].className !== cb[i].className) ca[i].className = cb[i].className;
+        if (ca[i].textContent !== cb[i].textContent) ca[i].textContent = cb[i].textContent;
+      }
+    } else {
+      ax.innerHTML = bx.innerHTML;
+    }
+    if (ax.className !== bx.className) ax.className = bx.className;
+    if (bx.dataset && bx.dataset.tid && ax.dataset.tid !== bx.dataset.tid) ax.dataset.tid = bx.dataset.tid;
+    return true;
+  } catch { return false; }
+}
 function syncBubbleNode(oldN, newN){
   try {
+    /* тот же канонический ключ — пузырь не изменился, только атрибуты/класс */
+    if (oldN._hk && newN._hk && oldN._hk === newN._hk){ oldN.className = newN.className; return true; }
     /* в живом пузыре идёт раскрытие финала (.revealHost/.rw), а из истории пришла та же
        версия без анимации: не затираем innerHTML, иначе .rw-спаны исчезают на середине
        и текст резко становится видимым (обрыв красивого появления) */
@@ -3075,6 +3252,40 @@ function syncBubbleNode(oldN, newN){
          скрывать нечему, иначе на месте тулкола навсегда остаётся пустая строка */
       try { oldN.querySelectorAll(".chip.pend").forEach(ch => ch.classList.remove("pend")); } catch {}
       return true;
+    }
+    /* Невидимое обновление на месте: та же структура детей (tools-коробка + текстовые
+       части) — обновляем только изменившееся, узлы и порядок остаются прежними.
+       Перерисовка innerHTML всего пузыря = скачок высоты, сброс выделения/details и
+       «моргание» на глазах у читающего. */
+    const kidsA = [...oldN.children], kidsB = [...newN.children];
+    if (kidsA.length === kidsB.length){
+      let ok = true;
+      for (let i = 0; i < kidsA.length && ok; i++){
+        const ka = kidsA[i], kb = kidsB[i];
+        const aT = ka.classList.contains("tools"), bT = kb.classList.contains("tools");
+        const aTyp = ka.classList.contains("typing"), bTyp = kb.classList.contains("typing");
+        if (aT !== bT || aTyp !== bTyp) { ok = false; break; }
+        if (bT && ka.children.length !== kb.children.length) { ok = false; break; }
+      }
+      if (ok){
+        for (let i = 0; i < kidsA.length; i++){
+          const ka = kidsA[i], kb = kidsB[i];
+          if (kb.classList.contains("typing")) continue;
+          if (kb.classList.contains("tools")){
+            for (let k = 0; k < ka.children.length; k++) _patchChipInPlace(ka.children[k], kb.children[k]);
+          } else {
+            const at = String(ka._srcText != null ? ka._srcText : ka.textContent);
+            const bt = String(kb._srcText != null ? kb._srcText : kb.textContent);
+            if (at !== bt || ka.innerHTML !== kb.innerHTML){
+              ka._srcText = kb._srcText;
+              ka.innerHTML = kb.innerHTML;
+            }
+          }
+        }
+        oldN.className = newN.className;
+        oldN._hk = newN._hk;
+        return true;
+      }
     }
     oldN.className = newN.className;
     for (const a of [...oldN.attributes]) if (a.name !== "class") oldN.removeAttribute(a.name);
@@ -3265,8 +3476,9 @@ function renderHistory(msgs, animate, more, why){
     try { (window.__hlRenderLog = window.__hlRenderLog || []).push({ t: Date.now(), sid: S.sessionId, full: true, old: 0, newer: newHist.length, keptLive: !!liveKept }); if (window.__hlRenderLog.length > 80) window.__hlRenderLog.shift(); } catch {}
     /* пузыри истории въезжают каждый со своей стороны (как раньше) только когда лента
        собрана с сервера (пустой экран → история): с кэша чат показывается мгновенно и
-       без анимаций; boot и фоновую сборку тоже не трогаем */
-    if (!booting && animate && newHist.length) popHistoryBubbles(newHist);
+       без анимаций; boot и фоновую сборку тоже не трогаем. В чате с идущим ходом
+       (живой пузырь уже на экране или сейчас вернётся) пузыри уже видел — не pop-аем. */
+    if (!booting && animate && newHist.length && !(liveCtx && !liveCtx.done)) popHistoryBubbles(newHist);
     if (!booting) diagSend({ kind: "render", full: true, old: 0, newer: newHist.length, keptLive: !!liveKept, anim: !!(animate), hadAnyMsg, why: why || "", stack: shortStack(3), force: true });
   } else {
     prevScrollTop = log.scrollTop; prevScrollH = log.scrollHeight;
@@ -3297,7 +3509,9 @@ function renderHistory(msgs, animate, more, why){
           oldN.dataset.hist = "1";
           newHist.splice(i, 1);
           adoptedAny = true;
-          adoptedAnim.push([oldN, oh, nh]);
+          /* текст тот же (совпал по histTextKey) и высота не поменялась — усыновление
+             визуально ничего не меняет, проявлять (fade) нечего */
+          if (Math.abs(nh - oh) > 1) adoptedAnim.push([oldN, oh, nh]);
           if (!adoptedRef) adoptedRef = oldN;
         }
         break;
@@ -3323,7 +3537,9 @@ function renderHistory(msgs, animate, more, why){
        (это вне экрана) и сохраняем позицию чтения по дельте высоты — иначе лента
        прыгает/моргает на ровном месте. Только хвост (новые сообщения) анимируем. */
     const tailOnly = (p + oldMid.length >= O.length);
-    preserveView = !tailOnly;
+    /* Если читатель не у нижнего края (листает выше), любое изменение ленты делаем
+       незаметным по скроллу: компенсируем дельту высоты, ничего не прыгает вниз. */
+    preserveView = !tailOnly || !wasAtBottom;
     if (!oldMid.length && !newMid.length){
       domChanged = adoptedAny;      /* лента визуально та же — вообще не трогаем DOM */
       for (const [el, oh, nh] of adoptedAnim) histAnimSettle(el, oh, nh, preserveView || quietAfterCache);
@@ -3856,6 +4072,7 @@ function liveShowTextPart(ctx, text, opts){
   ctx.textEl = part.el;
   const inView = textPartInView(ctx);
   paintText(part.el, raw, true);          /* финальный рендер markdown, из кэша mdCached */
+  if (inView) markTextSeen(ctx.sid || S.sessionId, part.el.textContent || raw);
   const reveal = o.reveal != null ? o.reveal : !!o.final;
   if (reveal){
     if (inView){ revealLivePart(ctx, part, 0); if (o.final) markLiveFinalShown(ctx.sid, raw); }
@@ -3957,6 +4174,7 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
         try { growOldH = (growHost && growHost.isConnected) ? (growHost.getBoundingClientRect().height || 0) : 0; } catch {}
         const chip = document.createElement("div");
         chip.className = "chip";
+        if (tid) chip.dataset.tid = tid;
         chip.innerHTML = `<span>⚙</span><b>${escapeHtml(ev.tool || ev.tool_name || "tool")}</b>` +
           `<span class="pv">${escapeHtml(ev.preview || "")}</span><span class="mark">…</span>`;
         box.appendChild(chip); scrollBottom();
@@ -3966,6 +4184,7 @@ async function streamEvents(runId, textEl, toolsEl, typingEl, ctx){
         ctx.tools.push(tp);
         if (textPartInView(ctx)){
           queueChipFresh(ctx, chip);
+          if (tid) markToolSeen(ctx.sid || S.sessionId, tid);
           animateBubbleGrowth(growHost, growOldH);
         } else {
           /* пришло, пока приложение скрыто / пузырь не на экране: не проигрываем
@@ -4184,6 +4403,11 @@ async function launchRun(ctx, sid, text, att){
       scrollBottom();
       refreshTitle();
       setTimeout(refreshTitle, 4000);
+      /* строки хода пишутся в базу по шагам: обновляем кэш/историю в памяти после финала
+         (как чужой ход в wsForeignFinish), не трогая экран. Возврат в чат сразу покажет
+         свежую ленту, а не устаревший кэш с подменой пузыря через полсекунды.
+         После раскрытия финала кусками .rw ждём, пока анимация доиграет. */
+      refreshHistCache(sid, ctx._revealFinalShown ? 2600 : 1200);
     } else {
 
       S.finishedAt.set(sid, Date.now());
@@ -5104,7 +5328,7 @@ function clearRun(sid){
 /* ---------- чипы вызовов инструментов ---------- */
 function chipHtml(t){
   const bad = t.ok === false;
-  return `<div class="chip"><span>⚙</span><b>${escapeHtml(t.name || "tool")}</b>` +
+  return `<div class="chip"${t.id ? ` data-tid="${escapeHtml(t.id)}"` : ""}><span>⚙</span><b>${escapeHtml(t.name || "tool")}</b>` +
     `<span class="pv">${escapeHtml(t.pv || "")}</span>` +
     `<span class="${bad ? "err" : "tick"}">${bad ? "✗" : "✓"}</span></div>`;
 }
@@ -5789,6 +6013,12 @@ async function loadSessionNow(id, opts){
     const _lcSeen = S.runs.get(id);
     const _fkSeen = assistantFinalKey(histMsgs);
     if (_fkSeen && !(_lcSeen && !_lcSeen.done)) markFinalSeen(id, _fkSeen);
+  }
+  /* всё, что сейчас на экране, человек увидел: в следующий раз — сразу, без анимации */
+  if (S.sessionId === id && document.visibilityState === "visible"
+      && !($("drawer") && $("drawer").classList.contains("open"))){
+    markLogChipsSeen(id);
+    markLogTextSeen(id);
   }
   updateSendButton();
   /* ответы/вопросы, ждущие ответа: resume отдаёт prompts (событийные local/gui) и
