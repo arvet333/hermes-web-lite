@@ -2025,3 +2025,13 @@ ctx; тулкол сразу fresh), 93 (syncBubbleNode не обрывает `.
   707 ok, 0 fail. Реальный Chrome 390×844 (demo.py): `md()` с тем же текстом даёт
   `<a class="sent-file" href="/media?path=%2Froot%2Fwork%2Fga_billing_map.csv"
   download="ga_billing_map.csv">📎 ga_billing_map.csv</a>`, сырого MEDIA нет.
+
+## v: 180: отступ у файл-плашки `.sent-file` симметричный
+
+- Было `margin:0 0 6px` — под плашкой 6 px, сверху 0 (в одиночном пузыре замер
+  Chrome: сверху 11 px от края пузыря, снизу 17 px). Теперь `margin:6px 0`:
+  одиночная плашка в пузыре — 17/17 px; после текста — 15.6/17 px (разница из-за
+  `p` margin-bottom .6em у предыдущего абзаца).
+- Проверено: jsdom-тест 107 дополнен (`marginTop`/`marginBottom` = 6px), полный
+  прогон 708 ok, 0 fail; реальный Chrome (demo.py 390×844) — `spaceAbove 17 =
+  spaceBelow 17`.

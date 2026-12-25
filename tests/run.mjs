@@ -4801,6 +4801,18 @@ async function s107_tools_text_spacing_equal() {
   check(o.first[0] === "0px" && o.second[1] === "0px", "у крайних чипов внешние отступы нулевые", { first: o.first, second: o.second });
   check(o.p[0] === "0px" && o.p[1] === "0px", "у абзаца текста нет собственных отступов", o.p);
   check(gapAbove === gapBelow && gapAbove > 0, "отступ над текстом равен отступу под ним", { gapAbove, gapBelow });
+  /* плашка файла: сверху и снизу одинаково (было margin:0 0 6px — снизу больше) */
+  const f = JSON.parse(win.eval(`(() => {
+    const host = document.createElement("div"); host.className = "msg agent";
+    host.innerHTML = '<div><p><a class="sent-file" href="/x">📎 f.csv</a></p></div>';
+    document.getElementById("log").appendChild(host);
+    const a = host.querySelector("a.sent-file");
+    const cs = getComputedStyle(a);
+    const r = { mt: cs.marginTop, mb: cs.marginBottom, pt: cs.paddingTop, pb: cs.paddingBottom };
+    host.remove();
+    return JSON.stringify(r);
+  })()`));
+  check(f.mt === "6px" && f.mb === "6px" && f.pt === f.pb, "у файл-плашки отступ сверху равен отступу снизу", f);
   dom.window.close();
 }
 

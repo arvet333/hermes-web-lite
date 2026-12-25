@@ -184,7 +184,7 @@ button.act.bad{color:var(--bad)}
 #attach-file{display:flex;align-items:center;gap:6px;max-width:230px;padding:8px 10px;border:1px solid var(--line);
   border-radius:12px;background:var(--panel);font-size:13px;color:var(--text)}
 #attach-file span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.msg .sent-file{display:inline-flex;align-items:center;gap:6px;padding:6px 9px;margin:0 0 6px;
+.msg .sent-file{display:inline-flex;align-items:center;gap:6px;padding:6px 9px;margin:6px 0;
   border:1px solid var(--line);border-radius:10px;background:var(--panel2);font-size:13px;word-break:break-word}
 #attach-clear{width:26px;height:26px;border-radius:50%;border:1px solid var(--line);background:var(--panel);
   color:var(--dim);display:grid;place-items:center}
@@ -470,7 +470,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 179";
+const BUILD = "v: 180";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || (/^https?:$/.test(location.protocol) ? location.origin : "http://127.0.0.1:8080"),
