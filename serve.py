@@ -72,7 +72,9 @@ INLINE_MEDIA_TYPES = {
     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
     ".gif": "image/gif", ".webp": "image/webp", ".avif": "image/avif", ".bmp": "image/bmp",
     ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime",
-    ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".wav": "audio/wav", ".ogg": "audio/ogg", ".flac": "audio/flac",
+    ".m4v": "video/mp4", ".ogv": "video/ogg",
+    ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".wav": "audio/wav", ".ogg": "audio/ogg",
+    ".oga": "audio/ogg", ".flac": "audio/flac", ".aac": "audio/aac", ".opus": "audio/opus",
 }
 _BAD_MEDIA_NAME = re.compile(r"^(\.env(\..*)?|\.envrc|.*\.(pem|key|db|sqlite|sqlite3))$", re.I)
 
@@ -85,7 +87,7 @@ def media_payload(raw_path: str):
     roots = list(MEDIA_ALLOW_ROOTS)
     extra = os.environ.get("HERMES_MEDIA_ALLOW_DIRS", "")
     roots += [os.path.realpath(os.path.expanduser(x.strip()))
-              for x in extra.split(os.pathsep) if x.strip()]
+              for x in extra.replace(",", os.pathsep).split(os.pathsep) if x.strip()]
     if not any(real == r or real.startswith(r.rstrip("/") + "/") for r in roots):
         return None, 403, "not allowed"
     if _BAD_MEDIA_NAME.match(os.path.basename(real)):

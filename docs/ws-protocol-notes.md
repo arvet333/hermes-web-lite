@@ -1993,3 +1993,35 @@ ctx; тулкол сразу fresh), 93 (syncBubbleNode не обрывает `.
   открывающего драга `boxShadow` = `rgba(0, 0, 0, 0.35) 0px 0px 40px 0px`,
   `dragging=true`; после отпускания transition `transform 260ms ...`, computed
   tx −77 → −8 → `none`; флик 90 px открылся за 260 мс. Полный прогон: 699 ok, 0 fail.
+
+## v: 179: MEDIA внутри фразы, /media из /root/work, ровные отступы вокруг текста
+
+- Симптом: ответ агента «… — в CSV: MEDIA:/root/work/ga_billing_map.csv» показал
+  сырой путь, а не файл. Причины две: (1) `expandMediaDirectives` понимал только
+  строку, целиком состоящую из `MEDIA:…`; (2) `/root/work` не входил в разрешённые
+  корни `/media` (403 not allowed).
+- Клиент: `expandMediaDirectives` теперь находит `MEDIA:/abs/path` и внутри фразы
+  (после `MEDIA:` пробел допустим, хвостовая пунктуация `.,;:!?` не съедает путь),
+  пропускает ``` и `инлайн-код`. Отдельная строка — как раньше абзацем; картинка/
+  видео/аудио внутри фразы — отдельным блоком; файл-карточка (`a.sent-file` с
+  `download`) — ссылкой в строке. `mediaDirectiveHtml(path, inline)`.
+  Типы: img png/jpg/jpeg/gif/webp/avif/bmp; video mp4/webm/mov/m4v/ogv; audio
+  mp3/m4a/wav/ogg/oga/flac/aac/opus; остальное (csv/pdf/txt/md/xlsx/docx/zip/…)
+  — файл-карточка. Те же расширения добавлены в `INLINE_MEDIA_TYPES` serve.py.
+- Сервер: drop-in `/etc/systemd/system/hermes-lite-web.service.d/media-dirs.conf`:
+  `Environment=HERMES_MEDIA_ALLOW_DIRS=/root/work` (+ daemon-reload/restart).
+  `/media` по-прежнему local-only, realpath внутри разрешённых корней, .env/.key/
+  .db/... — 403, не-media отдаётся attachment. Разбор `HERMES_MEDIA_ALLOW_DIRS`
+  теперь принимает и запятые (как в README), не только `:`.
+  Проверено curl: `/root/work/ga_billing_map.csv` → 200 text/csv attachment;
+  `/root/work/c-serenity.png` → 200 image/png inline; `/root/work/.../report.txt`
+  → attachment; `/root/.hermes/credentials/cloudflare.md` и `/etc/passwd` → 403.
+- Отступы: `.tools` был `margin:0 0 6px` — сверху от текста был отступ (margin-bottom
+  чипов), снизу до следующих чипов 0. Теперь `.tools{margin:6px 0}`; у крайних
+  `.tools` внешние margin обнуляют `.msg>*:first-child/last-child`, у абзаца текста
+  margin'ы 0. Реальный Chrome: gap над текстом 6 px = gap под текстом 6 px.
+- Проверено: jsdom s98 расширен (inline CSV/картинка, инлайн-код, хвостовая точка,
+  таблица всех расширений), новый s107 (вычисленные margin'ы); полный прогон
+  707 ok, 0 fail. Реальный Chrome 390×844 (demo.py): `md()` с тем же текстом даёт
+  `<a class="sent-file" href="/media?path=%2Froot%2Fwork%2Fga_billing_map.csv"
+  download="ga_billing_map.csv">📎 ga_billing_map.csv</a>`, сырого MEDIA нет.

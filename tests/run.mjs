@@ -4709,7 +4709,7 @@ async function s98_media_directives_render() {
   const dom = await boot(srv, { prefillLocalStorage: { hl_sess: "md1", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
   await ev(dom, "loadSession('md1')");
   await sleep(500);
-  const doc = W(dom).document;
+  const win = W(dom), doc = win.document;
   const bubble = [...doc.querySelectorAll("#log .msg.agent")].pop();
   check(!!bubble, "пузырь агента отрисован");
   const img = bubble && bubble.querySelector("img.md-img");
@@ -4736,6 +4736,71 @@ async function s98_media_directives_render() {
   /* самодостаточность md(): то же в чистом вызове (кэш/живой финал идут через md) */
   const direct = W(dom).eval("md('текст\\n\\nMEDIA:/root/.hermes/cache/images/a.webp\\n')");
   check(/<img class="md-img" src="\/media\?path=[^"]*a\.webp"/.test(direct), "md() сам разворачивает MEDIA-директиву", direct);
+
+  /* MEDIA внутри фразы (симптом из чата: «… — в CSV: MEDIA:/root/work/ga_billing_map.csv») */
+  const mdOf = (t) => win.eval(`md(${JSON.stringify(t)})`);
+  const csvHtml = mdOf("Полная история по всем аккаунтам — в CSV: MEDIA:/root/work/ga_billing_map.csv");
+  check(csvHtml.includes(`<a class="sent-file" href="/media?path=${encodeURIComponent("/root/work/ga_billing_map.csv")}"`)
+    && csvHtml.includes(`download="ga_billing_map.csv"`) && csvHtml.includes("📎 ga_billing_map.csv")
+    && !csvHtml.includes("MEDIA:"), "MEDIA-файл внутри фразы — карточка-ссылка, а не сырой текст", csvHtml);
+  const inlineImg = mdOf("Вот график: MEDIA:/root/work/chart.png и всё");
+  check(inlineImg.includes(`<img class="md-img" src="/media?path=${encodeURIComponent("/root/work/chart.png")}"`)
+    && !inlineImg.includes("MEDIA:"), "MEDIA-картинка внутри фразы становится <img>", inlineImg);
+  const codeSpan = mdOf("Пример в строке: `MEDIA:/root/work/x.csv` не трогаем");
+  check(codeSpan.includes("MEDIA:/root/work/x.csv") && !codeSpan.includes("sent-file"),
+    "MEDIA внутри `инлайн-кода` остаётся текстом", codeSpan);
+  const trailed = mdOf("файл: MEDIA:/root/work/a.csv.");
+  check(trailed.includes(`download="a.csv"`) && !trailed.includes("MEDIA:"),
+    "точка после пути не съедает расширение файла", trailed);
+  /* таблица типов: картинки/видео/аудио/файл (в т.ч. новые расширения) */
+  const kinds = [
+    ["png","img"],["jpg","img"],["jpeg","img"],["gif","img"],["webp","img"],["avif","img"],["bmp","img"],
+    ["mp4","video"],["webm","video"],["mov","video"],["m4v","video"],["ogv","video"],
+    ["mp3","audio"],["m4a","audio"],["wav","audio"],["ogg","audio"],["oga","audio"],
+    ["flac","audio"],["aac","audio"],["opus","audio"],
+    ["csv","file"],["pdf","file"],["txt","file"],["md","file"],["xlsx","file"],["docx","file"],["zip","file"],["bin","file"],
+  ];
+  const wrong = [];
+  for (const [ext, kind] of kinds){
+    const h = mdOf(`MEDIA:/root/work/test.${ext}`);
+    const got = /<img class="md-img"/.test(h) ? "img" : /<video class="md-video"/.test(h) ? "video"
+      : /<audio class="md-audio"/.test(h) ? "audio" : /class="sent-file"/.test(h) ? "file" : "none";
+    if (got !== kind) wrong.push(ext + ":" + got);
+  }
+  check(wrong.length === 0, "все расширения разворачиваются в свой тип (img/video/audio/файл)", wrong);
+  dom.window.close();
+}
+
+async function s107_tools_text_spacing_equal() {
+  console.log("\n107. чипы → текст → чипы: одинаковый отступ сверху и снизу от текста");
+  const srv = makeServer();
+  srv.addSession("k1", "Отступы", { source: "telegram" });
+  srv.addMsg("k1", { id: 1, role: "user", content: "привет", timestamp: 1000 });
+  srv.addMsg("k1", { id: 2, role: "assistant", content: "готово", timestamp: 1001 });
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "k1", hl_srv: "http://127.0.0.1:8080", hl_key: "" } });
+  const win = W(dom), doc = win.document;
+  await sleep(150);
+  const o = JSON.parse(win.eval(`(() => {
+    const host = document.createElement("div");
+    host.className = "msg agent";
+    host.innerHTML = '<div class="tools"><div class="chip">a</div></div><div><p>текст</p></div><div class="tools"><div class="chip">b</div></div>';
+    document.getElementById("log").appendChild(host);
+    const t = host.querySelectorAll(".tools");
+    const p = host.querySelector("p");
+    const chips = host.querySelectorAll(".chip");
+    const cs = (el) => getComputedStyle(el);
+    return JSON.stringify({
+      first: [cs(t[0]).marginTop, cs(t[0]).marginBottom],
+      second: [cs(t[1]).marginTop, cs(t[1]).marginBottom],
+      p: [cs(p).marginTop, cs(p).marginBottom],
+      chipPad: [cs(chips[0]).paddingTop, cs(chips[0]).paddingBottom],
+    });
+  })()`));
+  const gapAbove = parseFloat(o.first[1]) + parseFloat(o.chipPad[1]);
+  const gapBelow = parseFloat(o.second[0]) + parseFloat(o.chipPad[0]);
+  check(o.first[0] === "0px" && o.second[1] === "0px", "у крайних чипов внешние отступы нулевые", { first: o.first, second: o.second });
+  check(o.p[0] === "0px" && o.p[1] === "0px", "у абзаца текста нет собственных отступов", o.p);
+  check(gapAbove === gapBelow && gapAbove > 0, "отступ над текстом равен отступу под ним", { gapAbove, gapBelow });
   dom.window.close();
 }
 
@@ -5110,6 +5175,7 @@ async function s106_drawer_swipe_follows_finger() {
   await s104_approval_cards_event_and_request();
   await s105_hidden_run_chips_not_lost();
   await s106_drawer_swipe_follows_finger();
+  await s107_tools_text_spacing_equal();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

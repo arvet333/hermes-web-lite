@@ -108,7 +108,7 @@ header{display:flex;align-items:center;gap:4px;
 .msg th{background:var(--panel2);font-weight:600}
 .msg strong{font-weight:650}
 
-.tools{margin:0 0 6px}
+.tools{margin:6px 0}
 .chip{display:flex;gap:7px;align-items:baseline;min-width:0;font-size:12px;color:var(--dim);
   font-family:ui-monospace,Menlo,monospace;padding:2px 0}
 .chip b{color:var(--text);font-weight:600;opacity:.8;flex:0 0 auto}
@@ -470,7 +470,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 178";
+const BUILD = "v: 179";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || (/^https?:$/.test(location.protocol) ? location.origin : "http://127.0.0.1:8080"),
@@ -1704,30 +1704,36 @@ function safeHTML(html){
    пропускает, safeHTML фильтрует как обычно. Внутри ```/~~~ и в inline-коде
    не трогаем — там MEDIA: может быть примером в тексте. */
 const MEDIA_IMG_EXT = new Set(["png","jpg","jpeg","gif","webp","avif","bmp"]);
-const MEDIA_VID_EXT = new Set(["mp4","webm","mov"]);
-const MEDIA_AUD_EXT = new Set(["mp3","m4a","wav","ogg","flac"]);
-function mediaDirectiveHtml(path){
+const MEDIA_VID_EXT = new Set(["mp4","webm","mov","m4v","ogv"]);
+const MEDIA_AUD_EXT = new Set(["mp3","m4a","wav","ogg","oga","flac","aac","opus"]);
+function mediaDirectiveHtml(path, inline){
   const p = String(path || "").trim();
-  if (!/^\/[^\s"'<>]+$/.test(p)) return "";
+  if (!/^\/[^\s"'<>`]+$/.test(p)) return "";
   const u = "/media?path=" + encodeURIComponent(p);
   const base = p.slice(p.lastIndexOf("/") + 1) || "файл";
   const dot = base.lastIndexOf(".");
   const ext = dot > 0 ? base.slice(dot + 1).toLowerCase() : "";
   const name = escapeHtml(base);
+  let html;
   if (MEDIA_IMG_EXT.has(ext))
-    return `<p><a class="md-media-link" href="${u}" target="_blank"><img class="md-img" src="${u}" alt="${name}" loading="lazy"></a></p>`;
-  if (MEDIA_VID_EXT.has(ext))
-    return `<p><video class="md-video" src="${u}" controls preload="metadata" playsinline></video></p>`;
-  if (MEDIA_AUD_EXT.has(ext))
-    return `<p><audio class="md-audio" src="${u}" controls preload="metadata"></audio></p>`;
-  return `<p><a class="sent-file" href="${u}" download="${name}">📎 ${name}</a></p>`;
+    html = `<a class="md-media-link" href="${u}" target="_blank"><img class="md-img" src="${u}" alt="${name}" loading="lazy"></a>`;
+  else if (MEDIA_VID_EXT.has(ext))
+    html = `<video class="md-video" src="${u}" controls preload="metadata" playsinline></video>`;
+  else if (MEDIA_AUD_EXT.has(ext))
+    html = `<audio class="md-audio" src="${u}" controls preload="metadata"></audio>`;
+  else
+    html = `<a class="sent-file" href="${u}" download="${name}">📎 ${name}</a>`;
+  return inline ? html : `<p>${html}</p>`;
 }
+/* MEDIA: может стоять как отдельной строкой, так и внутри строки («… — в CSV: MEDIA:/…»).
+   Отдельная строка / медиа-блок (картинка, видео, аудио) — абзацем; файл-карточка
+   внутри фразы остаётся ссылкой в строке. В ``` и `инлайн-коде` не трогаем — там пример. */
 function expandMediaDirectives(text){
   const s = String(text || "");
-  if (s.indexOf("MEDIA:") < 0) return s;       /* быстрый выход: у большинства ответов тегов нет */
+  if (s.indexOf("MEDIA:") < 0) return s;
   const lines = s.split("\n");
   const out = [];
-  let fence = null;                            /* символ открытого ``` / ~~~ */
+  let fence = null;
   for (const line of lines){
     const fm = line.match(/^\s*(`{3,}|~{3,})/);
     if (fm){
@@ -1736,14 +1742,37 @@ function expandMediaDirectives(text){
       out.push(line);
       continue;
     }
-    if (!fence){
-      const m = line.match(/^\s*MEDIA:\s*(\/\S+)\s*$/);
-      if (m){
-        const html = mediaDirectiveHtml(m[1]);
-        if (html){ out.push("", html, ""); continue; }
+    if (fence || line.indexOf("MEDIA:") < 0){ out.push(line); continue; }
+    const segs = line.split(/(`+[^`]*`+)/);
+    let produced = "", changed = false, whole = "";
+    for (let i = 0; i < segs.length; i++){
+      const seg = segs[i];
+      if (i % 2 === 1 || seg.indexOf("MEDIA:") < 0){ produced += seg; continue; }
+      const re = /MEDIA:\s*(\/[^\s"'<>`)\]]+)/g;
+      let last = 0, m;
+      while ((m = re.exec(seg))){
+        let path = m[1];
+        const tail = (path.match(/[.,;:!?]+$/) || [""])[0];
+        if (tail) path = path.slice(0, path.length - tail.length);
+        const before = seg.slice(0, m.index), after = seg.slice(m.index + m[0].length);
+        const solo = segs.length === 1 && !before.trim() && !after.trim() && !tail;
+        produced += seg.slice(last, m.index);
+        if (solo){
+          whole = mediaDirectiveHtml(path, false);
+        } else {
+          const html = mediaDirectiveHtml(path, true);
+          if (/^(<a class="md-media-link"|<video |<audio )/.test(html))
+            produced += `\n\n${html}\n\n`;
+          else produced += html + tail;
+        }
+        changed = true;
+        last = m.index + m[0].length;
       }
+      produced += seg.slice(last);
     }
-    out.push(line);
+    if (!changed){ out.push(line); continue; }
+    if (whole) out.push("", whole, "");
+    else out.push(produced);
   }
   return out.join("\n");
 }
