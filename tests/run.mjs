@@ -219,13 +219,19 @@ function makeGateway(srv) {
       }, 5);
     }
     _deliver(text) { setTimeout(() => { if (this.onmessage) this.onmessage({ data: text }); }, 5); }
-    _reply(id, result) { this._deliver(JSON.stringify({ jsonrpc: "2.0", id, result })); }
+    _reply(id, result, error) { this._deliver(JSON.stringify(error ? { jsonrpc: "2.0", id, error } : { jsonrpc: "2.0", id, result })); }
     send(text) {
       const m = JSON.parse(text);
       G.sent.push(m);
       if (m.result !== undefined || m.error !== undefined) { G.resps.push(m); return; }   /* ответ на запрос сервера */
       if (m.method === "client.capabilities") return this._reply(m.id, { server_requests: ["clarify", "approval"] });
       if (m.method === "session.create") {
+        if (G.createFail) {
+          /* сбой/таймаут создания: ошибка RPC (по умолчанию сразу, с задержкой — «ответ пришёл уже после ухода в другой чат») */
+          const fail = () => this._reply(m.id, undefined, { code: 4001, message: G.createFail });
+          if (G.createFailDelay) return setTimeout(fail, G.createFailDelay);
+          return fail();
+        }
         const sid = "local-ws" + (G.adm + 1);
         if (srv) srv.addSession(sid, null, { started_at: Date.now() / 1000, last_active: Date.now() / 1000 });
         const reply = () => this._reply(m.id, { session_id: sid, stored_session_id: sid, message_count: 0, messages: [], info: {} });
@@ -5088,6 +5094,65 @@ async function s106_drawer_swipe_follows_finger() {
   dom.window.close();
 }
 
+/* v182: ошибка создания нового чата видна и после ухода в другой чат (тост + diag sendFail) */
+async function s108_new_chat_failure_toast_after_switch() {
+  console.log("\n108. сбой создания новой сессии виден тостом и после ухода в другой чат (+ sendFail в diag)");
+  const srv = makeServer();
+  srv.addSession("oldchat", "Старый чат", { source: "telegram" });
+  srv.addMsg("oldchat", { id: 1, role: "user", content: "старый вопрос", timestamp: 1000 });
+  srv.addMsg("oldchat", { id: 2, role: "assistant", content: "старый ответ", timestamp: 1001 });
+  const gw = makeGateway(srv);
+  const dom = await boot(srv, { url: "http://127.0.0.1:8080/",
+    prefillLocalStorage: { hl_session: "oldchat", hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" }, beforeParse: gw.install });
+  const win = W(dom), doc = win.document;
+  await sleep(900);
+  check(doc.getElementById("h-title").textContent === "Старый чат", "открыт старый чат");
+  /* создание сессии «висит» и отвечает ошибкой уже после того, как человек переключился */
+  gw.createFail = "timeout: session.create";
+  gw.createFailDelay = 350;
+  win.eval("newSession(); 1");
+  await sleep(80);
+  const inp = doc.getElementById("input");
+  inp.textContent = "потеряшка";
+  inp.dispatchEvent(new win.Event("input", { bubbles: true }));
+  await sleep(40);
+  doc.getElementById("send").click();
+  await sleep(60);
+  check((doc.getElementById("log").textContent.match(/потеряшка/g) || []).length === 1,
+    "в новом чате пузырь сообщения показан сразу");
+  check(gw.sent.some(m => m.method === "session.create"), "session.create ушёл");
+  await win.eval("loadSession('oldchat')");          /* человек ушёл в другой чат, не дождавшись */
+  await sleep(500);
+  const toastText = doc.getElementById("toast").textContent || "";
+  check(toastText.includes("Не удалось создать сессию") && toastText.includes("timeout: session.create"),
+    "тост с причиной показан, хотя мы уже в другом чате", toastText);
+  const diag = (win.eval("window.__hlDiag || []") || []).filter(e => e.kind === "sendFail");
+  check(diag.length === 1 && diag[0].step === "session.create" &&
+    /timeout: session.create/.test(String(diag[0].err || "")) && diag[0].current === false,
+    "в diag записан sendFail (шаг, текст ошибки, что уже не в новом окне)", JSON.stringify(diag));
+  check(win.eval("S.sessionId") === "oldchat", "остались в старом чате", win.eval("S.sessionId"));
+  check(doc.getElementById("log").textContent.includes("старый ответ"), "лента старого чата на месте");
+  check(!(doc.getElementById("input").textContent || "").includes("потеряшка"),
+    "текст не улетел в поле другого чата", doc.getElementById("input").textContent);
+  check(!gw.sent.some(m => m.method === "prompt.submit"), "prompt.submit не уходил");
+  /* тот же сбой, но мы всё ещё в новом окне: текст возвращается в поле (как раньше) */
+  gw.createFailDelay = 0;
+  win.eval("newSession(); 1");
+  await sleep(80);
+  const inp2 = doc.getElementById("input");
+  inp2.textContent = "верни меня";
+  inp2.dispatchEvent(new win.Event("input", { bubbles: true }));
+  await sleep(40);
+  doc.getElementById("send").click();
+  await sleep(180);
+  check((doc.getElementById("input").textContent || "").includes("верни меня"),
+    "в новом окне текст вернулся в поле", doc.getElementById("input").textContent);
+  const diag2 = (win.eval("window.__hlDiag || []") || []).filter(e => e.kind === "sendFail");
+  check(diag2.length === 2 && diag2[1].step === "session.create" && diag2[1].current === true,
+    "второй сбой тоже в diag, уже с current:true", JSON.stringify(diag2));
+  dom.window.close();
+}
+
 (async () => {
   await s98_media_directives_render();
   await s97_session_list_animations();
@@ -5193,6 +5258,7 @@ async function s106_drawer_swipe_follows_finger() {
   await s105_hidden_run_chips_not_lost();
   await s106_drawer_swipe_follows_finger();
   await s107_tools_text_spacing_equal();
+  await s108_new_chat_failure_toast_after_switch();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();

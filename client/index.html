@@ -470,7 +470,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 181";
+const BUILD = "v: 182";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || (/^https?:$/.test(location.protocol) ? location.origin : "http://127.0.0.1:8080"),
@@ -4124,21 +4124,24 @@ async function launchRun(ctx, sid, text, att){
     let res;
     /* сеть могла отвалиться уже после того, как сервер принял запрос — один повтор безопасен */
     try { res = await startRun(); }
-    catch { await new Promise(r => setTimeout(r, 700)); res = await startRun(); }
+    catch (e1){ diagSend({ kind: "sendFail", step: "retry", err: String((e1 && e1.message) || e1), force: true });
+      await new Promise(r => setTimeout(r, 700)); res = await startRun(); }
     started = true;
     ctx.runId = res.runId; saveRun(sid, res.runId);
     clearBusyMark(); bumpSessionRow(sid);
     await streamUntilDone(ctx, res.runId, textEl, toolsEl, typingEl);
   } catch (e){
+    const em = String((e && e.message) || e);
+    diagSend({ kind: "sendFail", step: started ? "stream" : "prompt.submit", err: em, force: true });
     if (!started){
       /* прогон не начался: пузыри убираем, текст и вложение возвращаем в композер */
       userEl.remove(); agentEl.remove();
       if (text && !getText()){ input.innerText = text; autoGrow(); }
       if (att && !pending){ pending = att; showAttach(); }
-      if (!String(e.message || "").includes("start failed")) toast("Ошибка: " + (e.message || e));
+      toast("Ошибка: " + em);
       return;
     }
-    toast("Ошибка: " + (e.message || e));
+    toast("Ошибка: " + em);
   } finally {
     ctx.done = true;
     dropCards(ctx);
@@ -4216,12 +4219,18 @@ async function send(){
     if (!(s && s.id)){
       try { ctx.userEl.remove(); ctx.agentEl.remove(); } catch {}
       if (newPending === me) newPending = null;
+      const em = (err && err.message) || "нет id сессии";
+      /* Ошибку показываем ВСЕГДА, даже если человек уже ушёл в другой чат: раньше тост был
+         только в новом окне, и при переключении сообщение пропадало молча (таймаут
+         session.create на загруженном гейтвее — 25.12, сессия осталась пустой). */
+      diagSend({ kind: "sendFail", step: "session.create", err: em,
+        current: !!me.current, force: true });
+      toast("Не удалось создать сессию: " + em);
       if (me.current && S.sessionId === ""){
         if (!getText()){ input.innerText = text; autoGrow(); }
         if (att && !pending){ pending = att; showAttach(); }
         newChatCtx = draft;              /* можно повторить отправку */
         setRunning(false);
-        toast("Не удалось создать сессию: " + ((err && err.message) || "ошибка"));
       }
       updateSendButton();
       return;
