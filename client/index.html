@@ -222,6 +222,7 @@ button.act.bad{color:var(--bad)}
   transition:transform .24s cubic-bezier(.2,.9,.3,1);will-change:transform;
   padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}
 #drawer.open{transform:none;box-shadow:0 0 40px rgba(0,0,0,.35)}
+#drawer.dragging{box-shadow:0 0 40px rgba(0,0,0,.35)}
 #drawer .dhead{display:flex;align-items:center;gap:6px;padding:10px 10px 8px;border-bottom:1px solid var(--line)}
 #drawer .dhead .t{flex:1;font-weight:650;font-size:16px}
 #sessions{flex:1;overflow-y:auto;padding:6px 0 4px}
@@ -469,7 +470,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 177";
+const BUILD = "v: 178";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || (/^https?:$/.test(location.protocol) ? location.origin : "http://127.0.0.1:8080"),
@@ -7174,8 +7175,10 @@ $("btn-close-drawer").addEventListener("click", closeDrawer);
 (() => {
   const EDGE = 28;        /* откуда начинается открывающий жест (край экрана) */
   const LOCK = 7;         /* сдвиг пальца, после которого решаем: тянем шторку или скроллим */
-  const FLICK = 0.35;     /* скорость флика, px/мс */
-  const SNAP_MS = 240;    /* длительность докатывания на полную ширину */
+  const FLICK = 0.55;     /* скорость флика, px/мс (ниже — спокойнее, без резких рывков) */
+  const FLICK_MIN = 0.08; /* какую долю ширины надо протащить, чтобы флик вообще засчитался */
+  const SNAP_MS = 320;    /* полный путь на всю ширину */
+  const SNAP_MIN = 260;   /* короче не докатывать: короткий флик иначе выглядит резко */
   const drawer = $("drawer");
   let tracking = false, mode = null, wasOpen = false;
   let startX = 0, startY = 0, baseX = 0, curX = 0, width = 0;
@@ -7204,6 +7207,7 @@ $("btn-close-drawer").addEventListener("click", closeDrawer);
     if (cleanupT){ clearTimeout(cleanupT); cleanupT = 0; }
     if (mode === "drag") return;
     settling = false;
+    drawer.classList.remove("dragging");
     drawer.style.transition = "";
     drawer.style.transform = "";
   }
@@ -7222,7 +7226,7 @@ $("btn-close-drawer").addEventListener("click", closeDrawer);
     drawer.style.transition = "none";
     drawer.style.transform = `translateX(${x}px)`;
     void drawer.offsetWidth;    /* зафиксировать старт перехода именно от позиции под пальцем */
-    drawer.style.transition = `transform ${ms}ms cubic-bezier(.2,.9,.3,1)`;
+    drawer.style.transition = `transform ${ms}ms cubic-bezier(.22,.61,.36,1)`;
     drawer.style.transform = `translateX(${target}px)`;
     cleanupT = setTimeout(cleanupSettle, ms + 80);
   }
@@ -7259,6 +7263,7 @@ $("btn-close-drawer").addEventListener("click", closeDrawer);
       if (wasOpen && dx >= 0){ tracking = false; mode = "scroll"; return; }
       mode = "drag"; baseX = curX;
       drawer.style.transition = "none";
+      drawer.classList.add("dragging");
       swallowClick = true;
     }
     if (mode !== "drag") return;
@@ -7276,6 +7281,8 @@ $("btn-close-drawer").addEventListener("click", closeDrawer);
     if (!wasDrag) return;
     const tt = now();
     const t = cancelled ? null : touch(e);
+    /* отпущенный палец мог уйти дальше последнего touchmove — берём финальную точку */
+    if (t) curX = clamp(baseX + (t.clientX - startX), -width, 0);
     if (t && samples.length){
       const last = samples[samples.length - 1];
       if (last.x !== t.clientX) samples.push({ x: t.clientX, t: tt });
@@ -7291,11 +7298,11 @@ $("btn-close-drawer").addEventListener("click", closeDrawer);
     const openProgress = (x + width) / width;
     let targetOpen;
     if (cancelled) targetOpen = wasOpen;
-    else if (v > FLICK) targetOpen = true;
-    else if (v < -FLICK) targetOpen = false;
+    else if (v > FLICK && openProgress >= FLICK_MIN) targetOpen = true;
+    else if (v < -FLICK && openProgress <= 1 - FLICK_MIN) targetOpen = false;
     else targetOpen = openProgress > 0.5;
     const dist = Math.abs((targetOpen ? 0 : -width) - x);
-    const ms = Math.max(120, Math.round(SNAP_MS * dist / Math.max(1, width)));
+    const ms = Math.max(SNAP_MIN, Math.round(SNAP_MS * dist / Math.max(1, width)));
     settle(targetOpen, x, width, ms);
     if (swallowClick){
       clearTimeout(swT);

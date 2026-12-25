@@ -4866,6 +4866,8 @@ async function s106_drawer_swipe_follows_finger() {
   let st = state();
   check(st.open === false && st.transform === `translateX(${-(WIDTH - 50)}px)` && st.transition === "none",
     "шторка идёт за пальцем: сдвиг = палец (50 px)", st);
+  check(drawer.classList.contains("dragging") && /#drawer\.dragging\{box-shadow/.test(html),
+    "во время протягивания у шторки есть тень (.dragging)");
   clock = 1040;
   tev("touchmove", 300);
   st = state();
@@ -4877,9 +4879,12 @@ async function s106_drawer_swipe_follows_finger() {
   st = state();
   check(st.open === true && st.transform === "translateX(0px)" && /^transform \d+ms /.test(st.transition),
     "отпустил за половиной — шторка доезжает и открывается", st);
-  await sleep(320);
+  const ms1 = parseInt((st.transition.match(/(\d+)ms/) || [])[1] || "0", 10);
+  check(ms1 >= 260, "докатывание не короче 260 мс (плавно)", ms1);
+  await sleep(420);
   st = state();
-  check(st.open === true && st.transform === "" && st.transition === "",
+  check(st.open === true && st.transform === "" && st.transition === ""
+    && !drawer.classList.contains("dragging"),
     "после докатывания инлайн-стили сняты, класс open остался", st);
 
   /* резкий короткий флик открывает, даже не доходя до половины */
@@ -4894,9 +4899,23 @@ async function s106_drawer_swipe_follows_finger() {
   tev("touchend", 100);                            /* 90 px, скорость 2 px/мс */
   st = state();
   check(st.open === true && st.transform === "translateX(0px)", "короткий резкий флик открывает шторку", st);
-  await sleep(320);
+  await sleep(420);
+  win.eval("closeDrawer(); 1");
+
+  /* слишком короткий быстрый мазок (<8% ширины) не считается фликом */
+  clock = 2500;
+  tev("touchstart", 10);
+  clock = 2520;
+  tev("touchmove", 30);
+  clock = 2540;
+  tev("touchend", 55);                             /* 45 px = 4.4% ширины, но быстро */
+  st = state();
+  check(st.open === false && st.transform === `translateX(${-WIDTH}px)`,
+    "мазок меньше 8% ширины фликом не считается — шторка возвращается", st);
+  await sleep(420);
 
   /* открыто → тянем влево: едет за пальцем; меньше половины и без флика — возвращается */
+  win.eval("openDrawer(); 1");
   clock = 3000;
   tev("touchstart", 500);
   clock = 3020;
@@ -4910,7 +4929,7 @@ async function s106_drawer_swipe_follows_finger() {
   tev("touchend", 380);
   st = state();
   check(st.open === true && st.transform === "translateX(0px)", "меньше половины и без флика — шторка возвращается", st);
-  await sleep(320);
+  await sleep(420);
 
   /* протянул влево больше половины — закрывается */
   clock = 4000;
@@ -4924,7 +4943,7 @@ async function s106_drawer_swipe_follows_finger() {
   st = state();
   check(st.open === false && st.transform === `translateX(${-WIDTH}px)`,
     "протянул влево больше половины — шторка закрывается", st);
-  await sleep(340);
+  await sleep(420);
   st = state();
   check(st.open === false && st.transform === "" && st.transition === "",
     "после закрытия инлайн-стили сняты", st);
@@ -4961,7 +4980,7 @@ async function s106_drawer_swipe_follows_finger() {
   st = state();
   check(st.open === false && st.transform === `translateX(${-WIDTH}px)`,
     "отмена жеста (touchcancel) возвращает шторку на место", st);
-  await sleep(320);
+  await sleep(420);
 
   /* click, случайно прилетевший по строке под пальцем после свайпа, гасится один раз */
   const row = doc.querySelector('#sessions .srow[data-sid="dr1"]');
