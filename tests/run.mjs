@@ -5256,6 +5256,46 @@ async function s110_hidden_compaction_row_not_rendered() {
   dom.window.close();
 }
 
+async function s111_late_history_response_does_not_yank_scroll() {
+  console.log("\n111. открытие чата из кэша: поздний ответ REST не швыряет читающего вниз");
+  const srv = makeServer();
+  srv.addSession("cur186", "Текущий");
+  srv.addMsg("cur186", { id: 1, role: "user", content: "тут", timestamp: 900 });
+  srv.addSession("slow186", "Медленный");
+  for (let i = 1; i <= 4; i++) srv.addMsg("slow186", { id: i, role: i % 2 ? "user" : "assistant", content: "сообщение " + i, timestamp: 1000 + i * 10 });
+  srv.resumeFor = () => ({ running: false, pending: [] });
+  const dom = await boot(srv, { prefillLocalStorage: { hl_session: "cur186", hl_sess: "cur186",
+    hl_srv: "http://127.0.0.1:8642", hl_key: "testkey" } });
+  const win = W(dom);
+  await sleep(700);
+  await win.eval("loadSession('slow186')"); await sleep(300);
+  await win.eval("loadSession('cur186')"); await sleep(300);
+  const origFetch = srv.fetch;
+  srv.fetch = async (url, opts) => {
+    if (String(url).includes("/api/sessions/slow186/messages")) await sleep(400);
+    return origFetch(url, opts);
+  };
+  win.eval(`window.__st111 = 0;
+    try {
+      Object.defineProperty(document.getElementById('log'), 'scrollHeight', { get(){ return 3000; }, configurable: true });
+      Object.defineProperty(document.getElementById('log'), 'clientHeight', { get(){ return 600; }, configurable: true });
+      Object.defineProperty(document.getElementById('log'), 'scrollTop', { get(){ return window.__st111; }, set(v){ window.__st111 = v; }, configurable: true });
+    } catch {}
+    window.__hlScrollLog = []; 1`);
+  win.eval("loadSession('slow186'); 1");
+  await sleep(40);
+  const afterOpen = JSON.parse(win.eval("JSON.stringify({ st: window.__st111, jumps: (window.__hlScrollLog||[]).filter(e=>e.kind==='jumpBottom').length, msgs: document.querySelectorAll('#log .msg').length })"));
+  check(afterOpen.st === 3000 && afterOpen.jumps >= 1 && afterOpen.msgs >= 3,
+    "открытие прокручивает вниз сразу, из кэша, не дожидаясь REST", afterOpen);
+  win.eval("window.__st111 = 300; S.stick = false; window.__hlScrollLog = []; 1");
+  await sleep(650);
+  const afterRest = JSON.parse(win.eval("JSON.stringify({ st: window.__st111, stick: S.stick, jumps: (window.__hlScrollLog||[]).filter(e=>e.kind==='jumpBottom').length, msgs: document.querySelectorAll('#log .msg').length })"));
+  check(afterRest.msgs >= 3, "история с сервера подставилась");
+  check(afterRest.st === 300, "поздний ответ REST не сдвинул позицию чтения (scrollTop остался 300)", afterRest);
+  check(afterRest.jumps === 0 && afterRest.stick === false, "скролл к низу не дёргается, свойство чтения сохранено", afterRest);
+  dom.window.close();
+}
+
 (async () => {
   await s98_media_directives_render();
   await s97_session_list_animations();
@@ -5364,6 +5404,7 @@ async function s110_hidden_compaction_row_not_rendered() {
   await s108_new_chat_failure_toast_after_switch();
   await s109_unseen_animate_seen_instant();
   await s110_hidden_compaction_row_not_rendered();
+  await s111_late_history_response_does_not_yank_scroll();
   console.log(`\nитого: ok ${passed}, fail ${failed}`);
   if (failed) { console.log("провалено: " + fails.join("; ")); process.exit(1); }
 })();
