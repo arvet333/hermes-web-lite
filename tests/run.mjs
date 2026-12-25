@@ -4743,6 +4743,11 @@ async function s98_media_directives_render() {
   check(csvHtml.includes(`<a class="sent-file" href="/media?path=${encodeURIComponent("/root/work/ga_billing_map.csv")}"`)
     && csvHtml.includes(`download="ga_billing_map.csv"`) && csvHtml.includes("📎 ga_billing_map.csv")
     && !csvHtml.includes("MEDIA:"), "MEDIA-файл внутри фразы — карточка-ссылка, а не сырой текст", csvHtml);
+  /* вложение вынесено своим абзацем: и текст сверху, и текст снизу — отдельные <p> */
+  const inlineSplit = mdOf("До плашки MEDIA:/root/work/ga_billing_map.csv после плашки");
+  check(/<p>До плашки\s*<\/p>\s*<p><a class="sent-file"/.test(inlineSplit)
+    && /<\/a><\/p>\s*<p>\s*после плашки<\/p>/.test(inlineSplit),
+    "карточка из фразы — отдельный абзац между текстом сверху и снизу", inlineSplit);
   const inlineImg = mdOf("Вот график: MEDIA:/root/work/chart.png и всё");
   check(inlineImg.includes(`<img class="md-img" src="/media?path=${encodeURIComponent("/root/work/chart.png")}"`)
     && !inlineImg.includes("MEDIA:"), "MEDIA-картинка внутри фразы становится <img>", inlineImg);

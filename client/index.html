@@ -470,7 +470,7 @@ function diagSend(ev){
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).catch(() => {});
   } catch {}
 }
-const BUILD = "v: 180";
+const BUILD = "v: 181";
 const qs = new URLSearchParams(location.search);
 const S = {
   srv: localStorage.getItem(LS.srv) || (/^https?:$/.test(location.protocol) ? location.origin : "http://127.0.0.1:8080"),
@@ -1706,7 +1706,7 @@ function safeHTML(html){
 const MEDIA_IMG_EXT = new Set(["png","jpg","jpeg","gif","webp","avif","bmp"]);
 const MEDIA_VID_EXT = new Set(["mp4","webm","mov","m4v","ogv"]);
 const MEDIA_AUD_EXT = new Set(["mp3","m4a","wav","ogg","oga","flac","aac","opus"]);
-function mediaDirectiveHtml(path, inline){
+function mediaDirectiveHtml(path){
   const p = String(path || "").trim();
   if (!/^\/[^\s"'<>`]+$/.test(p)) return "";
   const u = "/media?path=" + encodeURIComponent(p);
@@ -1714,20 +1714,19 @@ function mediaDirectiveHtml(path, inline){
   const dot = base.lastIndexOf(".");
   const ext = dot > 0 ? base.slice(dot + 1).toLowerCase() : "";
   const name = escapeHtml(base);
-  let html;
   if (MEDIA_IMG_EXT.has(ext))
-    html = `<a class="md-media-link" href="${u}" target="_blank"><img class="md-img" src="${u}" alt="${name}" loading="lazy"></a>`;
-  else if (MEDIA_VID_EXT.has(ext))
-    html = `<video class="md-video" src="${u}" controls preload="metadata" playsinline></video>`;
-  else if (MEDIA_AUD_EXT.has(ext))
-    html = `<audio class="md-audio" src="${u}" controls preload="metadata"></audio>`;
-  else
-    html = `<a class="sent-file" href="${u}" download="${name}">📎 ${name}</a>`;
-  return inline ? html : `<p>${html}</p>`;
+    return `<p><a class="md-media-link" href="${u}" target="_blank"><img class="md-img" src="${u}" alt="${name}" loading="lazy"></a></p>`;
+  if (MEDIA_VID_EXT.has(ext))
+    return `<p><video class="md-video" src="${u}" controls preload="metadata" playsinline></video></p>`;
+  if (MEDIA_AUD_EXT.has(ext))
+    return `<p><audio class="md-audio" src="${u}" controls preload="metadata"></audio></p>`;
+  return `<p><a class="sent-file" href="${u}" download="${name}">📎 ${name}</a></p>`;
 }
 /* MEDIA: может стоять как отдельной строкой, так и внутри строки («… — в CSV: MEDIA:/…»).
-   Отдельная строка / медиа-блок (картинка, видео, аудио) — абзацем; файл-карточка
-   внутри фразы остаётся ссылкой в строке. В ``` и `инлайн-коде` не трогаем — там пример. */
+   Всегда выносим вложение отдельным абзацем с равными отступами сверху и снизу:
+   если оставить карточку inline в абзаце, отступ под ней складывается из её margin
+   и margin-bottom абзаца, а сверху остаётся только межстрочный интервал (сверху
+   визуально меньше). В ``` и `инлайн-коде` не трогаем — там пример. */
 function expandMediaDirectives(text){
   const s = String(text || "");
   if (s.indexOf("MEDIA:") < 0) return s;
@@ -1754,17 +1753,13 @@ function expandMediaDirectives(text){
         let path = m[1];
         const tail = (path.match(/[.,;:!?]+$/) || [""])[0];
         if (tail) path = path.slice(0, path.length - tail.length);
+        const html = mediaDirectiveHtml(path);
         const before = seg.slice(0, m.index), after = seg.slice(m.index + m[0].length);
         const solo = segs.length === 1 && !before.trim() && !after.trim() && !tail;
         produced += seg.slice(last, m.index);
-        if (solo){
-          whole = mediaDirectiveHtml(path, false);
-        } else {
-          const html = mediaDirectiveHtml(path, true);
-          if (/^(<a class="md-media-link"|<video |<audio )/.test(html))
-            produced += `\n\n${html}\n\n`;
-          else produced += html + tail;
-        }
+        if (!html){ last = m.index + m[0].length; continue; }
+        if (solo) whole = html;
+        else produced += `\n\n${html}\n\n`;
         changed = true;
         last = m.index + m[0].length;
       }
